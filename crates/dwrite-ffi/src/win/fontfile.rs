@@ -135,8 +135,10 @@ pub(crate) fn file_ref_path(bytes: Arc<Vec<u8>>, path: &std::path::Path) -> IDWr
 /// system-font key form (filename under the fonts dir) — exact for a fonts-dir file, which is all the
 /// corpus references; a font elsewhere would need its directory kept too.
 pub(crate) fn file_from_path(path: &str) -> WResult<IDWriteFontFile> {
-    let bytes = std::fs::read(path).map_err(|_| windows_core::Error::from(E_INVALIDARG))?;
-    Ok(FontFileObj { bytes: Arc::new(bytes), key: local_key(std::path::Path::new(path)), local: true, remote: false }.into())
+    let bytes = super::fonts::FontSource::Path(std::path::PathBuf::from(path))
+        .read()
+        .ok_or_else(|| windows_core::Error::from(E_INVALIDARG))?;
+    Ok(FontFileObj { bytes, key: local_key(std::path::Path::new(path)), local: true, remote: false }.into())
 }
 
 /// `CreateCustomFontFileReference(key, loader)`: read the bytes through the app loader now (so the
@@ -188,12 +190,23 @@ pub(crate) struct LocalLoaderObj;
 /// file is unreadable. On Windows this reproduces the NTFS file time native's GetLastWriteTime returns.
 pub(crate) fn path_write_time(path: &str) -> u64 {
     const EPOCH_1601_TO_1970: u128 = 116_444_736_000_000_000; // 100 ns ticks between the two epochs
-    std::fs::metadata(path)
+    static WRITE_TIME_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    > = std::sync::OnceLock::new();
+    let cache = WRITE_TIME_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(&t) = cache.lock().unwrap().get(path) {
+        return t;
+    }
+    let t = std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| (d.as_nanos() / 100 + EPOCH_1601_TO_1970) as u64)
-        .unwrap_or(0)
+        .unwrap_or(0);
+    if t != 0 {
+        cache.lock().unwrap().insert(path.to_string(), t);
+    }
+    t
 }
 
 fn filetime(ticks: u64) -> FILETIME {
@@ -222,8 +235,8 @@ fn read_key(key: *const core::ffi::c_void, size: u32) -> (u64, String) {
 
 /// Read a font file, falling back to a case-insensitive match in its directory (a compact key stores
 /// the uppercase filename; Windows/Wine resolve it directly, a case-sensitive host needs the scan).
-fn read_font_path(path: &str) -> WResult<Vec<u8>> {
-    if let Ok(b) = std::fs::read(path) {
+fn read_font_path(path: &str) -> WResult<Arc<Vec<u8>>> {
+    if let Some(b) = super::fonts::FontSource::Path(std::path::PathBuf::from(path)).read() {
         return Ok(b);
     }
     let p = std::path::Path::new(path);
@@ -231,7 +244,7 @@ fn read_font_path(path: &str) -> WResult<Vec<u8>> {
         if let Ok(rd) = std::fs::read_dir(dir) {
             for de in rd.flatten() {
                 if de.file_name().eq_ignore_ascii_case(name) {
-                    if let Ok(b) = std::fs::read(de.path()) {
+                    if let Some(b) = super::fonts::FontSource::Path(de.path()).read() {
                         return Ok(b);
                     }
                 }
@@ -244,7 +257,7 @@ fn read_font_path(path: &str) -> WResult<Vec<u8>> {
 impl IDWriteFontFileLoader_Impl for LocalLoaderObj_Impl {
     fn CreateStreamFromKey(&self, key: *const core::ffi::c_void, keysize: u32) -> WResult<IDWriteFontFileStream> {
         let (wt, path) = read_key(key, keysize);
-        Ok(StreamObj { bytes: Arc::new(read_font_path(&path)?), write: wt }.into())
+        Ok(StreamObj { bytes: read_font_path(&path)?, write: wt }.into())
     }
 }
 

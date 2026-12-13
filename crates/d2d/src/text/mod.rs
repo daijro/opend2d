@@ -692,6 +692,7 @@ fn render_glyph_run_fg(
     let mut rtl = Vec::new();
     let run = &drawn_ltr(&run, if mode == MODE_OUTLINE { &IDENTITY } else { device_transform }, &mut rtl);
     if mode == MODE_OUTLINE {
+        invalidate_mask_rec();
         return via_bgra8(target, |t| {
             fill_outline(t, device_transform, run, &font, &fg, params.blend, text_aa_mode == AA_ALIASED, params.raster_clip);
             true
@@ -748,6 +749,7 @@ fn fill_hinted_geometry(target: &mut PixelBuffer, dt: &[f64; 6], run: &GlyphRun,
     }
     let alpha = blend::AlphaTexture { bytes: &tex.data, bounds: [tex.left, tex.top, tex.right, tex.bottom] };
     let thin = thin_font_boost(run.font_data, run.face_index);
+    record_cached_mask(AA_GRAYSCALE, [tex.left, tex.top, tex.right, tex.bottom], &tex.data, params.gamma, params.grayscale_contrast, thin);
     match fg {
         TextFg::Solid(color) => {
             let mut bp = blend::BlendParams::resolve(*color, params.gamma, params.grayscale_contrast, params.cleartype_level);
@@ -1001,6 +1003,7 @@ fn render_analysis(
         let contrast = if compatible { 0.0 } else if aa == AA_CLEARTYPE { params.enhanced_contrast } else { params.grayscale_contrast };
         match fg {
             TextFg::Solid(color) => {
+                record_cached_mask(aa, [tex.left, tex.top, tex.right, tex.bottom], &tex.data, gamma, contrast, thin);
                 let mut bp = blend::BlendParams::resolve(color, gamma, contrast, params.cleartype_level);
                 (bp.contrast, bp.enhanced_contrast) = (bp.contrast + thin, bp.enhanced_contrast + thin);
                 if aa == AA_CLEARTYPE {
@@ -2292,7 +2295,7 @@ fn laid_out_em(base: f32, len: usize, formats: &[FormatFace]) -> f32 {
             }
             return true;
         }
-        let Some(font) = shaping::Font::from_bytes(font_data.to_vec(), face_index) else { return false };
+        let Some(font) = shaping::Font::from_slice_cached(font_data, face_index, &[]) else { return false };
         let (origin, w, h) = normalize_layout_rect(rect);
         // A GDI measuring mode (1/2) must feed the layout its GDI-compatible advances + VDMX line
         // metrics, so a DrawText through here matches the fallback-resolving layout path the suite
@@ -2402,6 +2405,7 @@ fn laid_out_em(base: f32, len: usize, formats: &[FormatFace]) -> f32 {
     fn draw_oriented(&mut self, r: &layout::GlyphRun, gr: &GlyphRun, mut draw: impl FnMut(&mut Self, &GlyphRun) -> bool) -> bool {
         match r.orient {
             1 => {
+                invalidate_mask_rec();
                 let saved = self.get_transform();
                 let p = gr.baseline_origin;
                 self.set_transform(crate::geometry::mat_mul(&[0.0, 1.0, -1.0, 0.0, p[0] + p[1], p[1] - p[0]], &saved));
@@ -2410,6 +2414,7 @@ fn laid_out_em(base: f32, len: usize, formats: &[FormatFace]) -> f32 {
                 ok
             }
             2 => {
+                invalidate_mask_rec();
                 let Ok(font) = FontRef::from_index(gr.font_data, gr.face_index) else { return false };
                 let upem = font.metrics(Size::unscaled(), LocationRef::default()).units_per_em as f32;
                 let scale = gr.em_size / upem;
@@ -2643,7 +2648,7 @@ fn laid_out_em(base: f32, len: usize, formats: &[FormatFace]) -> f32 {
         brush: &crate::PixelBrush,
         params: &RenderingParams,
     ) -> bool {
-        let Some(font) = shaping::Font::from_bytes(font_data.to_vec(), face_index) else { return false };
+        let Some(font) = shaping::Font::from_slice_cached(font_data, face_index, &[]) else { return false };
         let opts = layout::LayoutOpts { measuring, pixels_per_dip: if self.get_unit_mode() == 0 { self.get_dpi().0 / 96.0 } else { 1.0 }, transform: Some(self.text_transform()), ..Default::default() };
         let lay = layout::layout_ex(&font, fmt, text, (rect[2] - rect[0]).max(0.0), (rect[3] - rect[1]).max(0.0), &opts);
         self.draw_layout_brush(&lay, [rect[0], rect[1]], font_data, face_index, measuring, brush, params, false, 0, &[], &[])
@@ -2748,7 +2753,112 @@ fn laid_out_em(base: f32, len: usize, formats: &[FormatFace]) -> f32 {
             }
             return true;
         }
-        let Some(base_font) = shaping::Font::from_bytes_var(base_bytes.to_vec(), base_index, shaper_vars) else { return false };
+        let dt = self.device_transform();
+        let can_cache = self.ready_to_draw()
+            && self.check_domain(brush.domain)
+            && self.recording.is_none()
+            && formats.is_empty()
+            && features.is_empty()
+            && inline.is_empty()
+            && trimming.is_none()
+            && underline.is_empty()
+            && strikethrough.is_empty()
+            && coords.is_empty()
+            && shaper_vars.is_empty()
+            && !enable_color
+            && self.get_primitive_blend() == 0
+            && self.raster_clip().is_none()
+            && dt[0] == 1.0
+            && dt[1] == 0.0
+            && dt[2] == 0.0
+            && dt[3] == 1.0
+            && dt[4].is_finite()
+            && dt[5].is_finite()
+            && origin[0].is_finite()
+            && origin[1].is_finite()
+            && self.target.as_ref().is_some_and(|t| matches!(t.desc.format.0, 28 | 87));
+
+        let mut cache_miss_key: Option<(TextMaskKey, i32, i32)> = None;
+        if can_cache {
+            let ox_f = origin[0].floor();
+            let oy_f = origin[1].floor();
+            let dx_f = dt[4].floor();
+            let dy_f = dt[5].floor();
+            let sx = ox_f as i32 + dx_f as i32;
+            let sy = oy_f as i32 + dy_f as i32;
+            let ppd = pixels_per_dip.unwrap_or(if self.get_unit_mode() == 0 { self.get_dpi().0 / 96.0 } else { 1.0 });
+            let t = self.target.as_ref().unwrap();
+            let color = brush_rgba(brush);
+            let dpi = self.get_dpi();
+            let key = TextMaskKey {
+                text: text.to_string(),
+                font_len: base_bytes.len(),
+                base_index,
+                font_fp: shaping::Font::fingerprint(base_bytes),
+                locale: locale.to_string(),
+                em_bits: fmt.em.to_bits(),
+                base_rtl: fmt.base_rtl,
+                align: fmt.align,
+                wrap: fmt.wrap,
+                para: fmt.para,
+                flow: fmt.flow,
+                ls_method: fmt.line_spacing.0,
+                ls_val_bits: fmt.line_spacing.1.to_bits(),
+                ls_base_bits: fmt.line_spacing.2.to_bits(),
+                measuring,
+                max_w_bits: max_width.to_bits(),
+                max_h_bits: max_height.to_bits(),
+                sims,
+                ppd_bits: ppd.to_bits(),
+                dpi_bits: (dpi.0.to_bits(), dpi.1.to_bits()),
+                unit_mode: self.get_unit_mode(),
+                subpixel_phase: (
+                    (origin[0] - ox_f).to_bits(),
+                    (origin[1] - oy_f).to_bits(),
+                    (dt[4] as f32 - dx_f as f32).to_bits(),
+                    (dt[5] as f32 - dy_f as f32).to_bits(),
+                ),
+                text_aa_mode: self.text_aa_for_draw(),
+                target_format: t.desc.format.0,
+                target_alpha_mode: t.desc.alpha_mode.0,
+                rasterizer: params.rasterizer as u8,
+                rendering_mode: params.rendering_mode,
+                grid_fit: params.grid_fit,
+                pixel_geometry: params.pixel_geometry,
+                no_snap: params.no_snap,
+                gamma_bits: params.gamma.to_bits(),
+                ec_bits: params.enhanced_contrast.to_bits(),
+                gc_bits: params.grayscale_contrast.to_bits(),
+                ct_bits: params.cleartype_level.to_bits(),
+                brush_opaque: color[3] == 1.0,
+            };
+            if let Some(masks) = lookup_text_mask(&key) {
+                let Some(target) = self.target.as_mut() else { return true };
+                for m in masks.iter() {
+                    if m.rel_bounds[2] <= m.rel_bounds[0] || m.rel_bounds[3] <= m.rel_bounds[1] {
+                        continue;
+                    }
+                    let bounds = [
+                        m.rel_bounds[0] + sx,
+                        m.rel_bounds[1] + sy,
+                        m.rel_bounds[2] + sx,
+                        m.rel_bounds[3] + sy,
+                    ];
+                    let alpha = blend::AlphaTexture { bytes: &m.bytes, bounds };
+                    let mut bp = blend::BlendParams::resolve(color, m.gamma, m.contrast, params.cleartype_level);
+                    (bp.contrast, bp.enhanced_contrast) = (bp.contrast + m.thin, bp.enhanced_contrast + m.thin);
+                    if m.aa == AA_CLEARTYPE {
+                        blend::blend_cleartype(target, alpha, color, &bp, crate::pixels::Blend::SourceOver);
+                    } else {
+                        blend::blend_grayscale(target, alpha, color, &bp, m.aa, crate::pixels::Blend::SourceOver);
+                    }
+                }
+                return true;
+            }
+            cache_miss_key = Some((key, sx, sy));
+        }
+
+        let Some(base_font) = shaping::Font::from_slice_cached(base_bytes, base_index, shaper_vars) else { return false };
         // The per-range format faces (a face whose bytes fail to parse is dropped: the base/fallback face then
         // applies there), then the fallback resolved against them, as `assemble_spans` orders the spans.
         let fmt_fonts: Vec<FmtFont> = formats.iter()
@@ -2770,7 +2880,21 @@ fn laid_out_em(base: f32, len: usize, formats: &[FormatFace]) -> f32 {
         // layout_ex; DrawText passes them empty. Box size stays max_width/max_height (main's origin split).
         let opts = layout::LayoutOpts { fonts: &font_spans, features, trimming, inline, underline, strikethrough, measuring, pixels_per_dip: pixels_per_dip.unwrap_or(if self.get_unit_mode() == 0 { self.get_dpi().0 / 96.0 } else { 1.0 }), base_bold_delta_du: bold_delta, transform: pixels_per_dip.is_none().then(|| self.text_transform()) };
         let lay = layout::layout_ex(&base_font, fmt, text, max_width, max_height, &opts);
-        self.draw_layout(&lay, origin, base_bytes, base_index, measuring, brush, params, enable_color, sims, &face_spans, coords)
+        let record_active = cache_miss_key.as_ref().is_some_and(|_| lay.decorations.is_empty());
+        if let Some((_, sx, sy)) = cache_miss_key.as_ref().filter(|_| record_active) {
+            begin_mask_rec(*sx, *sy);
+        }
+        let ok = self.draw_layout(&lay, origin, base_bytes, base_index, measuring, brush, params, enable_color, sims, &face_spans, coords);
+        if let Some((key, _, _)) = cache_miss_key {
+            if record_active {
+                if let Some(masks) = end_mask_rec() {
+                    if ok {
+                        insert_text_mask(key, std::sync::Arc::new(masks));
+                    }
+                }
+            }
+        }
+        ok
     }
 
     /// [`draw_text_fallback`] with a gradient/bitmap/image brush (see [`draw_layout_brush`]).
@@ -2849,7 +2973,7 @@ fn laid_out_em(base: f32, len: usize, formats: &[FormatFace]) -> f32 {
             }
             return true;
         }
-        let Some(base_font) = shaping::Font::from_bytes_var(base_bytes.to_vec(), base_index, shaper_vars) else { return false };
+        let Some(base_font) = shaping::Font::from_slice_cached(base_bytes, base_index, shaper_vars) else { return false };
         // The per-range format faces (a face whose bytes fail to parse is dropped: the base/fallback face then
         // applies there), then the fallback resolved against them, as `assemble_spans` orders the spans.
         let fmt_fonts: Vec<FmtFont> = formats.iter()
@@ -3565,5 +3689,164 @@ mod integer_ppem_flag {
             let min_y = c.iter().flat_map(|(p, _)| p.iter().map(|q| q[1])).fold(f64::INFINITY, f64::min);
             assert_eq!(-min_y * 64.0, top, "{file}");
         }
+    }
+}
+
+struct CachedMask {
+    aa: u32,
+    rel_bounds: [i32; 4],
+    bytes: Vec<u8>,
+    gamma: f32,
+    contrast: f32,
+    thin: f32,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct TextMaskKey {
+    text: String,
+    font_len: usize,
+    base_index: u32,
+    font_fp: (u64, u64),
+    locale: String,
+    em_bits: u32,
+    base_rtl: bool,
+    align: u8,
+    wrap: u8,
+    para: u8,
+    flow: u8,
+    ls_method: u8,
+    ls_val_bits: u32,
+    ls_base_bits: u32,
+    measuring: u32,
+    max_w_bits: u32,
+    max_h_bits: u32,
+    sims: u32,
+    ppd_bits: u32,
+    dpi_bits: (u32, u32),
+    unit_mode: u32,
+    subpixel_phase: (u32, u32, u32, u32),
+    text_aa_mode: u32,
+    target_format: i32,
+    target_alpha_mode: i32,
+    rasterizer: u8,
+    rendering_mode: u32,
+    grid_fit: u32,
+    pixel_geometry: u32,
+    no_snap: bool,
+    gamma_bits: u32,
+    ec_bits: u32,
+    gc_bits: u32,
+    ct_bits: u32,
+    brush_opaque: bool,
+}
+
+struct MaskRecorder {
+    sx: i32,
+    sy: i32,
+    valid: bool,
+    masks: Vec<CachedMask>,
+}
+
+std::thread_local! {
+    static MASK_REC: std::cell::RefCell<Option<MaskRecorder>> = const { std::cell::RefCell::new(None) };
+}
+
+fn begin_mask_rec(sx: i32, sy: i32) {
+    MASK_REC.with(|c| *c.borrow_mut() = Some(MaskRecorder { sx, sy, valid: true, masks: Vec::new() }));
+}
+
+fn invalidate_mask_rec() {
+    MASK_REC.with(|c| {
+        if let Some(r) = c.borrow_mut().as_mut() {
+            r.valid = false;
+        }
+    });
+}
+
+fn record_cached_mask(aa: u32, bounds: [i32; 4], bytes: &[u8], gamma: f32, contrast: f32, thin: f32) {
+    MASK_REC.with(|c| {
+        if let Some(r) = c.borrow_mut().as_mut() {
+            if !r.valid {
+                return;
+            }
+            r.masks.push(CachedMask {
+                aa,
+                rel_bounds: [bounds[0] - r.sx, bounds[1] - r.sy, bounds[2] - r.sx, bounds[3] - r.sy],
+                bytes: bytes.to_vec(),
+                gamma,
+                contrast,
+                thin,
+            });
+        }
+    });
+}
+
+fn end_mask_rec() -> Option<Vec<CachedMask>> {
+    MASK_REC.with(|c| c.borrow_mut().take().filter(|r| r.valid).map(|r| r.masks))
+}
+
+fn text_mask_cache() -> &'static std::sync::Mutex<std::collections::HashMap<TextMaskKey, std::sync::Arc<Vec<CachedMask>>>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<TextMaskKey, std::sync::Arc<Vec<CachedMask>>>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn lookup_text_mask(key: &TextMaskKey) -> Option<std::sync::Arc<Vec<CachedMask>>> {
+    text_mask_cache().lock().unwrap().get(key).cloned()
+}
+
+fn insert_text_mask(key: TextMaskKey, masks: std::sync::Arc<Vec<CachedMask>>) {
+    let mut g = text_mask_cache().lock().unwrap();
+    if g.len() >= 256 {
+        g.clear();
+    }
+    g.insert(key, masks);
+}
+
+#[cfg(test)]
+mod text_cache_tests {
+    use super::*;
+
+    #[test]
+    fn cached_draw_text_fallback_matches_uncached() {
+        let Some(bytes) = d2d_reference::fonts_dir().and_then(|d| std::fs::read(d.join("arial.ttf")).ok()) else {
+            return;
+        };
+        let dev = crate::Factory::new(false).create_device();
+        let mut dc_cached = dev.create_device_context();
+        let mut dc_fresh = dev.create_device_context();
+        let buf_c = crate::bitmap_target(200, 80, 96.0);
+        let buf_f = crate::bitmap_target(200, 80, 96.0);
+        dc_cached.set_target_bitmap(buf_c);
+        dc_fresh.set_target_bitmap(buf_f);
+        dc_cached.begin_draw();
+        dc_fresh.begin_draw();
+        let fmt = layout::TextFormat {
+            em: 16.0,
+            base_rtl: false,
+            align: 0,
+            wrap: 0,
+            para: 0,
+            flow: 0,
+            line_spacing: (0, 0.0, 0.0),
+        };
+        let params = RenderingParams::default();
+        let brush = dc_cached.create_solid_color_brush([0.9, 0.7, 0.2, 1.0], None);
+        let brush_f = dc_fresh.create_solid_color_brush([0.9, 0.7, 0.2, 1.0], None);
+        let no_load = |_: &str, _: usize, _: char| None;
+
+        // First call populates cache; second call with shifted integer rect hits cache.
+        assert!(dc_cached.draw_text_fallback("Hello World!", &bytes, 0, "en-us", &fmt, 0, [10.25, 12.5, 190.25, 52.5], &brush, &params, false, 0, &[], &[], &[], None, &[], &[], &[], &[], no_load));
+        assert!(dc_cached.draw_text_fallback("Hello World!", &bytes, 0, "en-us", &fmt, 0, [15.25, 22.5, 195.25, 62.5], &brush, &params, false, 0, &[], &[], &[], None, &[], &[], &[], &[], no_load));
+
+        // Compare against uncached path (via non-1.0 scale or primitive blend? Use unique string with spaces/different rect on miss vs direct draw_layout)
+        let font = shaping::Font::from_bytes(bytes.clone(), 0).unwrap();
+        let opts = layout::LayoutOpts { pixels_per_dip: 1.0, transform: Some([1.0, 0.0, 0.0, 1.0]), ..Default::default() };
+        let lay = layout::layout_ex(&font, &fmt, "Hello World!", 180.0, 40.0, &opts);
+        assert!(dc_fresh.draw_layout(&lay, [10.25, 12.5], &bytes, 0, 0, &brush_f, &params, false, 0, &[], &[]));
+        assert!(dc_fresh.draw_layout(&lay, [15.25, 22.5], &bytes, 0, 0, &brush_f, &params, false, 0, &[], &[]));
+
+        let _ = dc_cached.end_draw();
+        let _ = dc_fresh.end_draw();
+        assert_eq!(dc_cached.target_bitmap().unwrap().data, dc_fresh.target_bitmap().unwrap().data);
     }
 }

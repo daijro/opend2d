@@ -435,6 +435,21 @@ pub(crate) fn draw_bitmap_with(
     blend: crate::pixels::Blend,
     aa: crate::pixels::Aa,
 ) {
+    draw_bitmap_with_opaque(target, bitmap, dest, source, opacity, interpolation, blend, aa, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_bitmap_with_opaque(
+    target: &mut PixelBuffer,
+    bitmap: &Bitmap,
+    dest: [f32; 4],
+    source: [f32; 4],
+    opacity: f32,
+    interpolation: u32,
+    blend: crate::pixels::Blend,
+    aa: crate::pixels::Aa,
+    opaque_hint: bool,
+) {
     // The sampled modes map the source as native's DrawBitmap affine does: per axis [min, max], the min held
     // at >= 0 and the max at <= the bitmap's size, so a source wholly past an edge keeps a reversed span and
     // samples the clamped edge backwards (r24 29713: rows (3.81, 1) of a 1-high bitmap).
@@ -449,7 +464,7 @@ pub(crate) fn draw_bitmap_with(
         crate::float::draw_sampled_bitmap(target, bitmap, dest, source, opacity, interpolation, blend, aa);
         return;
     }
-    blit(target, bitmap, dest, source, opacity, filter_of(interpolation), Composite::SourceOver, Extend::Clamp, false, blend, aa);
+    blit_opt(target, bitmap, dest, source, opacity, filter_of(interpolation), Composite::SourceOver, Extend::Clamp, false, blend, aa, opaque_hint);
 }
 
 /// Realize a DrawImage source sub-rect into `target` with SOURCE_OVER, using DrawImage's NEAREST
@@ -831,6 +846,23 @@ fn blit(
     filter: Filter,
     mode: Composite,
     ex: Extend,
+    point: bool,
+    blend: crate::pixels::Blend,
+    aa: crate::pixels::Aa,
+) {
+    blit_opt(target, bitmap, dest, source, opacity, filter, mode, ex, point, blend, aa, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_opt(
+    target: &mut PixelBuffer,
+    bitmap: &Bitmap,
+    dest: [f32; 4],
+    source: [f32; 4],
+    opacity: f32,
+    filter: Filter,
+    mode: Composite,
+    ex: Extend,
     // NEAREST edge rule: DrawImage point-samples at the pixel centre (full/none, no fractional edge AA
     // — VM di-* probes), while DrawBitmap anti-aliases the fractional rect edge (11-bitmap-nearest,
     // sampling-01/02). Only affects the NEAREST fractional-edge pixels; LINEAR ignores it.
@@ -843,6 +875,7 @@ fn blit(
     // `[l, r) × [t, b)` (r5 5672; 21 aliased probes, ties and 1/10000-px edges included; the C API
     // fuzz's 10.5123/63.5214 edges, which 28.4 rounds onto the pixel centres).
     aa: crate::pixels::Aa,
+    opaque_hint: bool,
 ) {
     let [dl, dt, dr, db] = dest;
     let snap = |v: f32| (256.0 * v + 0.5).floor() / 256.0;
@@ -938,12 +971,101 @@ fn blit(
         });
         q
     });
+    let (dl8, dr8, dt8, db8) = (
+        (dl * 256.0).round_ties_even() as i32,
+        (dr * 256.0).round_ties_even() as i32,
+        (dt * 256.0).round_ties_even() as i32,
+        (db * 256.0).round_ties_even() as i32,
+    );
+
+    if huge.is_none()
+        && aliased.is_none()
+        && !brush_path
+        && huge_origin.is_none()
+        && blend == crate::pixels::Blend::SourceOver
+        && mode == Composite::SourceOver
+        && x0 < x1
+        && y0 < y1
+        && step_x == 65536
+        && step_y == 65536
+        && (filter == Filter::Linear || (filter == Filter::Nearest && !point))
+        && (x0 * 256 + 16 >= dl8 && (x1 - 1) * 256 + 240 < dr8 && y0 * 256 + 16 >= dt8 && (y1 - 1) * 256 + 240 < db8)
+        && tex.data.len() >= (tex.width as usize * tex.height as usize * 4)
+    {
+        let ux0 = base_x.wrapping_add(x0.wrapping_mul(step_x));
+        let uy0 = base_y.wrapping_add(y0.wrapping_mul(step_y));
+        let exact_grid = if filter == Filter::Linear {
+            ((ux0 >> 8) & 0xff) == 0 && ((uy0 >> 8) & 0xff) == 0
+        } else {
+            true
+        };
+        if exact_grid {
+            let sx0 = if filter == Filter::Nearest { ux0.wrapping_add(0x7f80) >> 16 } else { ux0 >> 16 };
+            let sy0 = if filter == Filter::Nearest { uy0.wrapping_add(0x7f80) >> 16 } else { uy0 >> 16 };
+            let span_w = x1 - x0;
+            let span_h = y1 - y0;
+            if sx0 >= 0 && sy0 >= 0 && sx0 + span_w <= tex.width as i32 && sy0 + span_h <= tex.height as i32 {
+                let tw = tex.width as usize;
+                let row_bytes = span_w as usize * 4;
+                for row in 0..span_h as usize {
+                    let py = y0 as usize + row;
+                    let sy = sy0 as usize + row;
+                    let src_off = (sy * tw + sx0 as usize) * 4;
+                    let dst_off = py * target.stride + x0 as usize * 4;
+                    let src_row = &tex.data[src_off..src_off + row_bytes];
+                    let dst_row = &mut target.data[dst_off..dst_off + row_bytes];
+                    if op8 == 255 {
+                        if bitmap.alpha == D2D1_ALPHA_MODE_IGNORE || opaque_hint {
+                            dst_row.copy_from_slice(src_row);
+                        } else {
+                            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                                if s[3] == 255 {
+                                    d.copy_from_slice(s);
+                                } else if s != [0, 0, 0, 0] {
+                                    let ia = 255 - s[3] as i32;
+                                    for c in 0..4 {
+                                        d[c] = (s[c] as i32 + unorm_mul(d[c] as i32, ia)).min(255) as u8;
+                                    }
+                                }
+                            }
+                        }
+                    } else if op8 > 0 {
+                        for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                            if s != [0, 0, 0, 0] {
+                                let sc0 = unorm_mul(s[0] as i32, op8);
+                                let sc1 = unorm_mul(s[1] as i32, op8);
+                                let sc2 = unorm_mul(s[2] as i32, op8);
+                                let sc3 = unorm_mul(s[3] as i32, op8);
+                                let ia = 255 - sc3;
+                                d[0] = (sc0 + unorm_mul(d[0] as i32, ia)).min(255) as u8;
+                                d[1] = (sc1 + unorm_mul(d[1] as i32, ia)).min(255) as u8;
+                                d[2] = (sc2 + unorm_mul(d[2] as i32, ia)).min(255) as u8;
+                                d[3] = (sc3 + unorm_mul(d[3] as i32, ia)).min(255) as u8;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    let sub_axis = |lo8: i32, hi8: i32, p: i32| -> i32 {
+        let p256 = p * 256;
+        if p256 + 16 >= lo8 && p256 + 240 < hi8 {
+            8
+        } else {
+            (0..8).filter(|k| { let s = p256 + 32 * k + 16; s >= lo8 && s < hi8 }).count() as i32
+        }
+    };
+
     for py in y0..y1 {
         let cy = py as f32 + 0.5;
         let cov_y = (db.min(py as f32 + 1.0) - dt.max(py as f32)).clamp(0.0, 1.0);
         if cov_y <= 0.0 && huge.is_none() {
             continue;
         }
+        let sub_y = sub_axis(dt8, db8, py);
         // WARP's 16.16 texcoord DDA is i32 and wraps on overflow (imul/add); match it explicitly so a
         // huge/degenerate dest (r21 26668) wraps instead of panicking in a debug build.
         let uy = match huge_origin { Some((_, oy)) => oy, None => base_y.wrapping_add(py.wrapping_mul(step_y)) };
@@ -966,40 +1088,11 @@ fn blit(
                 // DrawImage NEAREST point sample: full iff the centre is (strictly) inside the rect.
                 if cx > dl && cx < dr && cy > dt && cy < db { 255 } else { 0 }
             } else if matches!(filter, Filter::Nearest | Filter::Linear) {
-                // DrawBitmap draws the rect as two triangles through WARP's 8×-supersampled rasterizer,
-                // so each axis' edge coverage is the count of the 8 sub-samples (at `p + (k+0.5)/8`,
-                // k = 0..8) inside the half-open device span `[lo, hi)`, and the pixel coverage is their
-                // product over 64. Both sub-samples and edges are evaluated in 8.8 fixed-point (×256):
-                // the sub-sample is `p·256 + 32k + 16`, the edges `round(·256)`. The fixed grid avoids
-                // the float instability when a device edge lands right on a sub-sample — e.g. a bottom
-                // edge at 44.1875410 (sampling-02) whose f32 is 44.1875076, just ABOVE sub-sample
-                // 44.1875, which float `s < hi` wrongly includes (2/8 vs native 1/8); ×256 snaps it to
-                // 44.1875 and excludes it. 1/16 was too coarse (mis-snapped a 5.2 top edge to 5.1875).
-                // Byte-exact against clean probes at dpi 96/120/192 (top 2.6→3/8, left 3.3→6/8, right
-                // 15.3→2/8, dpi-192 top 5.2→6/8, sampling-02 bottom 44.1875→1/8).
-                let sub = |lo: f32, hi: f32, p: i32| {
-                    let (lo8, hi8) = ((lo * 256.0).round_ties_even() as i32, (hi * 256.0).round_ties_even() as i32);
-                    (0..8).filter(|k| { let s = p * 256 + 32 * k + 16; s >= lo8 && s < hi8 }).count() as i32
-                };
-                (sub(dl, dr, px) * sub(dt, db, py) * 255 + 32) / 64
+                (sub_axis(dl8, dr8, px) * sub_y * 255 + 32) / 64
             } else {
                 (cov_x * cov_y * 255.0).round_ties_even() as i32
             };
             let ux = match huge_origin { Some((ox, _)) => ox, None => base_x.wrapping_add(px.wrapping_mul(step_x)) };
-            // Sample → UNORM8, then the fixed-point colour-texturing pipeline: × opacity, × coverage.
-            // Nearest and linear read WARP's rasterized 16.16 texcoord DDA (`base + px·step`) directly,
-            // so the texel is bit-exact to native at any device scale (a per-pixel float `floor(u·dim)`
-            // picked a neighbouring texel at a texel boundary under dpi 120 = ×1.25); cubic samples from
-            // the float texel-space centre (it re-quantises to its own 8-bit fraction).
-            let sample = match filter {
-                Filter::Linear => tex.sample_fixed([ex; 2], ux, uy),
-                Filter::Nearest => tex.sample_fixed_nearest([ex; 2], ux, uy),
-                _ => {
-                    let tx = source[0] + (cx - dl) / dw * (source[2] - source[0]);
-                    tex.sample(filter, [ex; 2], tx, ty)
-                }
-            };
-            let s = sample.map(|v| (v * 255.0).round_ties_even() as i32);
             let so: [i32; 4] = if brush_path {
                 let (qx, qy) = match &float_q {
                     Some(q) => {
@@ -1011,6 +1104,14 @@ fn blit(
                 let v = tex.bilinear_v128_all([ex; 2], qx, qy);
                 v.map(|v| ((crate::sampling::norm_v128(v) * 255.0) * opacity.max(0.0)).round_ties_even() as i32)
             } else {
+                let s = match filter {
+                    Filter::Linear => tex.sample_fixed_u8([ex; 2], ux, uy),
+                    Filter::Nearest => tex.sample_fixed_nearest_u8([ex; 2], ux, uy),
+                    _ => {
+                        let tx = source[0] + (cx - dl) / dw * (source[2] - source[0]);
+                        tex.sample(filter, [ex; 2], tx, ty).map(|v| (v * 255.0).round_ties_even() as i32)
+                    }
+                };
                 s.map(|v| unorm_mul(v, op8))
             };
             let i = py as usize * target.stride + px as usize * 4;
@@ -1136,5 +1237,60 @@ mod tests {
         assert_eq!(norm_source([1.0, 2.0, 3.0, 4.0], 4.0, 6.0), [1.0, 2.0, 3.0, 4.0]); // forward in-bounds: unchanged
         assert_eq!(norm_source([3.0, 4.0, 1.0, 2.0], 4.0, 6.0), [1.0, 2.0, 3.0, 4.0]); // flipped both axes
         assert_eq!(norm_source([6.0, 0.0, -2.0, 1.0], 4.0, 6.0), [0.0, 0.0, 4.0, 1.0]); // clamp x to [0,4]
+    }
+
+    #[test]
+    fn fast_1to1_blit_matches_composite() {
+        // Test opaque, translucent, zero, and premul-additive (alpha=0, rgb>0) texels with op=1.0 and 0.5
+        let src_px: Vec<u8> = vec![
+            0, 0, 0, 0,
+            10, 20, 30, 255,
+            50, 80, 120, 128,
+            0, 40, 20, 0,
+            255, 255, 255, 255,
+            15, 30, 45, 90,
+        ];
+        let bmp = Bitmap {
+            width: 3,
+            height: 2,
+            premul_bgra: src_px,
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alpha: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            dpi: (96.0, 96.0),
+        };
+        let mut init = Vec::new();
+        for i in 0..4 * 4 * 4 {
+            init.push(((i * 29 + 7) % 256) as u8);
+        }
+        for interp in [0u32, 1u32] {
+            for opacity in [1.0f32, 0.5f32, 0.0f32] {
+                let mut tgt = PixelBuffer {
+                    desc: d2d_types::contracts::ImageDesc {
+                        width: 4, height: 4, format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alpha_mode: D2D1_ALPHA_MODE_PREMULTIPLIED, dpi_x: 96.0, dpi_y: 96.0,
+                    },
+                    stride: 16,
+                    data: init.clone(),
+                };
+                let mut expected = init.clone();
+                let op8 = (opacity * 255.0).round_ties_even().clamp(0.0, 255.0) as i32;
+                for row in 0..2 {
+                    for col in 0..3 {
+                        let si = (row * 3 + col) * 4;
+                        let di = ((row + 1) * 4 + (col + 1)) * 4;
+                        let sc = [
+                            unorm_mul(bmp.premul_bgra[si] as i32, op8),
+                            unorm_mul(bmp.premul_bgra[si + 1] as i32, op8),
+                            unorm_mul(bmp.premul_bgra[si + 2] as i32, op8),
+                            unorm_mul(bmp.premul_bgra[si + 3] as i32, op8),
+                        ];
+                        let dst = [expected[di], expected[di + 1], expected[di + 2], expected[di + 3]];
+                        expected[di..di + 4].copy_from_slice(&composite(sc, dst, Composite::SourceOver));
+                    }
+                }
+                draw_bitmap(&mut tgt, &bmp, [1.0, 1.0, 4.0, 3.0], [0.0, 0.0, 3.0, 2.0], opacity, interp);
+                assert_eq!(tgt.data, expected, "interp={interp} opacity={opacity}");
+            }
+        }
     }
 }

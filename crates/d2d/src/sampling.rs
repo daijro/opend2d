@@ -371,6 +371,11 @@ impl Texture<'_> {
         self.filtered(ex, ux >> 16, (ux >> 8) & 0xff, uy >> 16, (uy >> 8) & 0xff)
     }
 
+    /// Integer-channel variant of [`Self::sample_fixed`] returning `[B, G, R, A]` in `0..=255`.
+    pub fn sample_fixed_u8(&self, ex: [Extend; 2], ux: i32, uy: i32) -> [i32; 4] {
+        self.filtered_u8(ex, ux >> 16, (ux >> 8) & 0xff, uy >> 16, (uy >> 8) & 0xff)
+    }
+
     /// NEAREST from WARP's rasterized 16.16 texcoord DDA (`base + px·step`, same [`axis_fixed`] as
     /// [`sample_fixed`]). The texel is `floor` of the UNBIASED coordinate: [`axis_fixed`] folds a
     /// `−0x7f80` half-texel bias in for linear's sub-texel weight, so nearest adds it back before the
@@ -382,6 +387,13 @@ impl Texture<'_> {
         let xi = ux.wrapping_add(0x7f80) >> 16;
         let yi = uy.wrapping_add(0x7f80) >> 16;
         self.texel(xi, yi, ex).map(|c| c as f32 / 255.0)
+    }
+
+    /// Integer-channel variant of [`Self::sample_fixed_nearest`] returning `[B, G, R, A]` in `0..=255`.
+    pub fn sample_fixed_nearest_u8(&self, ex: [Extend; 2], ux: i32, uy: i32) -> [i32; 4] {
+        let xi = ux.wrapping_add(0x7f80) >> 16;
+        let yi = uy.wrapping_add(0x7f80) >> 16;
+        self.texel(xi, yi, ex)
     }
 
     /// The alpha-blit bilinear at a Q8 address (texel `q >> 8`, weight `q & 0xff`, the −½-texel bias
@@ -396,9 +408,8 @@ impl Texture<'_> {
         core::array::from_fn(|ch| lerp8(lerp8(c00[ch], c10[ch], fx), lerp8(c01[ch], c11[ch], fx), fy))
     }
 
-    /// The 2×2 bilinear of WARP's emitted sampler: vertical lerp of each column, then horizontal.
-    /// `x0`/`y0` are the lower texel indices, `fx8`/`fy8` the 8-bit sub-texel weights.
-    fn filtered(&self, ex: [Extend; 2], x0: i32, fx8: i32, y0: i32, fy8: i32) -> [f32; 4] {
+    /// The 2×2 bilinear of WARP's emitted sampler returning `[i32; 4]` in `0..=255`.
+    pub(crate) fn filtered_u8(&self, ex: [Extend; 2], x0: i32, fx8: i32, y0: i32, fy8: i32) -> [i32; 4] {
         let c00 = self.texel(x0, y0, ex);
         let c10 = self.texel(x0 + 1, y0, ex);
         let c01 = self.texel(x0, y0 + 1, ex);
@@ -406,8 +417,14 @@ impl Texture<'_> {
         core::array::from_fn(|ch| {
             let col0 = lerp8(c00[ch], c01[ch], fy8);
             let col1 = lerp8(c10[ch], c11[ch], fy8);
-            lerp8(col0, col1, fx8) as f32 / 255.0
+            lerp8(col0, col1, fx8)
         })
+    }
+
+    /// The 2×2 bilinear of WARP's emitted sampler: vertical lerp of each column, then horizontal.
+    /// `x0`/`y0` are the lower texel indices, `fx8`/`fy8` the 8-bit sub-texel weights.
+    fn filtered(&self, ex: [Extend; 2], x0: i32, fx8: i32, y0: i32, fy8: i32) -> [f32; 4] {
+        self.filtered_u8(ex, x0, fx8, y0, fy8).map(|c| c as f32 / 255.0)
     }
 }
 
