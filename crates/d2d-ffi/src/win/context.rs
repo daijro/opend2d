@@ -237,7 +237,10 @@ impl ContextObj {
             dpi: (dpi, dpi),
             buf: RefCell::new(None),
             src: RefCell::new(None),
+            buf_src_cache: RefCell::new(None),
             options: D2D1_BITMAP_OPTIONS_TARGET,
+            buf_dirty: std::cell::Cell::new(false),
+            opaque_cached: std::cell::Cell::new(None),
             present: RefCell::new(None),
             factory: Some(factory_iface.clone()),
             domain_ids: Some((fid, did)),
@@ -439,12 +442,23 @@ fn foreign_format(fmt: &IDWriteTextFormat) -> Option<(Vec<u8>, u32, f32, u32, u3
 /// Our dwrite's system font collection (via the public DWrite factory), for resolving a fallback
 /// candidate family to its bytes. `None` if the factory/collection can't be created.
 fn system_collection() -> Option<IDWriteFontCollection> {
-    unsafe {
-        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-        let mut coll = None;
-        factory.GetSystemFontCollection(&mut coll, false).ok()?;
-        coll
+    thread_local! {
+        static SYS_COLL: RefCell<Option<IDWriteFontCollection>> = const { RefCell::new(None) };
     }
+    SYS_COLL.with(|cell| {
+        if let Some(c) = cell.borrow().as_ref() {
+            return Some(c.clone());
+        }
+        unsafe {
+            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+            let mut coll = None;
+            factory.GetSystemFontCollection(&mut coll, false).ok()?;
+            if let Some(ref c) = coll {
+                *cell.borrow_mut() = Some(c.clone());
+            }
+            coll
+        }
+    })
 }
 
 /// A family name → `(bytes, face index, simulations)` through the collection (FindFamilyName → the face
@@ -486,7 +500,7 @@ fn family_bytes(coll: &IDWriteFontCollection, name: &str, weight: DWRITE_FONT_WE
             (best, sims)
         };
         let face = font.CreateFontFace().ok()?;
-        foreign_face_bytes(&face).map(|(b, i)| (b, i, sims))
+        run_face_bytes(&face).map(|(b, i)| (b, i, sims))
     }
 }
 
@@ -684,23 +698,24 @@ impl ContextObj {
         let Some(b) = brush.as_ref() else { return self.latch_invalid() };
         // Fast path: our text format implements `ITextInterop` (borrowed blob). Fallback: a foreign
         // `IDWriteTextFormat` (system dwrite) read through its public getters + font collection.
-        let (font_bytes, idx, em, align, wrap, rtl, sims, rasterizer) = if let Ok(it) = fmt.cast::<ITextInterop>() {
-            let (mut data, mut dlen, mut fidx) = (core::ptr::null(), 0usize, 0u32);
-            let (mut em, mut align, mut wrap, mut rtl, mut sims) = (0f32, 0u32, 0u32, 0i32, 0u32);
-            unsafe {
-                let _ = it.FontBlob(&mut data, &mut dlen, &mut fidx);
-                let _ = it.FormatParams(&mut em, &mut align, &mut wrap, &mut rtl, &mut sims);
-            }
-            if data.is_null() {
-                return self.latch_invalid();
-            }
-            (unsafe { core::slice::from_raw_parts(data, dlen) }.to_vec(), fidx, em, align, wrap, rtl, sims, interop_rasterizer(fmt))
-        } else {
-            match foreign_format(fmt) {
-                Some((b, i, em, a, w, r, rasterizer)) => (b, i, em, a, w, r, 0u32, rasterizer),
-                None => return self.latch_invalid(),
-            }
-        };
+        let (font_bytes, idx, em, align, wrap, rtl, sims, rasterizer): (std::borrow::Cow<'_, [u8]>, _, _, _, _, _, _, _) =
+            if let Ok(it) = fmt.cast::<ITextInterop>() {
+                let (mut data, mut dlen, mut fidx) = (core::ptr::null(), 0usize, 0u32);
+                let (mut em, mut align, mut wrap, mut rtl, mut sims) = (0f32, 0u32, 0u32, 0i32, 0u32);
+                unsafe {
+                    let _ = it.FontBlob(&mut data, &mut dlen, &mut fidx);
+                    let _ = it.FormatParams(&mut em, &mut align, &mut wrap, &mut rtl, &mut sims);
+                }
+                if data.is_null() {
+                    return self.latch_invalid();
+                }
+                (std::borrow::Cow::Borrowed(unsafe { core::slice::from_raw_parts(data, dlen) }), fidx, em, align, wrap, rtl, sims, interop_rasterizer(fmt))
+            } else {
+                match foreign_format(fmt) {
+                    Some((b, i, em, a, w, r, rasterizer)) => (std::borrow::Cow::Owned(b), i, em, a, w, r, 0u32, rasterizer),
+                    None => return self.latch_invalid(),
+                }
+            };
         // Native latches E_INVALIDARG (deferred to EndDraw with the op's tags) when the DEVICE em
         // reaches 32768 = 2^15 — the layout-extent limit — but ONLY under a GDI measuring mode; NATURAL
         // renders the glyph clipped at any size (see `draw_text_em_gate`, which folds the world
@@ -714,7 +729,7 @@ impl ContextObj {
             }
             return;
         }
-        let bytes = font_bytes.as_slice();
+        let bytes: &[u8] = font_bytes.as_ref();
         let text = String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(s.0, len as usize) });
         // A NaN/negative layout box is handled SILENTLY inside the core draw (draw nothing, S_OK): native's
         // DrawText swallows its failed internal CreateTextLayout without latching (r12 17323/17356 EndDraw
@@ -753,7 +768,7 @@ impl ContextObj {
         // `packed` (the resolved axis values in DWRITE user space) feeds the shaper so a variable-font
         // instance lays out with native's instanced advances; `coords` (normalized) feeds the raster.
         let mut packed: Vec<(u32, f32)> = Vec::new();
-        let coords = {
+        let coords = if d2d::text::shaping::Font::has_fvar_cached(bytes, idx) {
             let mut explicit: Vec<DWRITE_FONT_AXIS_VALUE> = Vec::new();
             if let Ok(tf3) = fmt.cast::<IDWriteTextFormat3>() {
                 let k = unsafe { tf3.GetFontAxisValueCount() } as usize;
@@ -766,6 +781,8 @@ impl ContextObj {
             let user = dwrite::wss_to_axis_values(&explicit, w, st, sy, 0.0);
             packed = user.iter().map(|a| (a.axisTag.0, a.value)).collect();
             d2d::text::variations::normalized_from_dwrite(bytes, idx, &packed)
+        } else {
+            Vec::new()
         };
         // The shaper only instances when the font is actually variable (the normalize above returns
         // empty for a static face); keep the user axes only then, so static text shapes unchanged.
@@ -814,7 +831,7 @@ impl ContextObj {
         // Our text objects (fast path) or any foreign `IDWriteFontFace` (public `GetFiles`).
         let Some((font_bytes, idx)) = run_face_bytes(face) else { return self.latch_invalid() };
         let sims = unsafe { face.GetSimulations() }.0 as u32;
-        let bytes = font_bytes.as_slice();
+        let bytes: &[u8] = font_bytes.as_ref();
         let n = run.glyphCount as usize;
         if n == 0 { return; }
         if run.glyphIndices.is_null() { return self.latch_invalid(); }
@@ -973,13 +990,19 @@ impl ContextObj {
                 }
             }
         }
-        // The source pixels: an uploaded image, else the bitmap's rendered target buffer (a compatible
-        // render target's GetBitmap hands back a TARGET-only bitmap whose pixels live in `buf`).
-        let Some(src) = obj.readable_src() else { return self.latch_invalid() };
-        let full = [0.0, 0.0, src.width as f32, src.height as f32];
-        let dest = if dest.is_null() { full } else { rectf(unsafe { &*dest }) };
-        let source = if source.is_null() { full } else { rectf(unsafe { &*source }) };
-        self.guard_draw(|| self.inner.borrow_mut().dc.draw_bitmap(&src, dest, source, opacity, interp));
+        // The source pixels: borrow uploaded `src` or cached tight-packed `buf` directly without
+        // cloning multi-MB pixel buffers on every DrawBitmap.
+        let mut drawn = false;
+        let result = obj.with_readable_src(|src, opaque| {
+            let full = [0.0, 0.0, src.width as f32, src.height as f32];
+            let dest = if dest.is_null() { full } else { rectf(unsafe { &*dest }) };
+            let source = if source.is_null() { full } else { rectf(unsafe { &*source }) };
+            self.guard_draw(|| self.inner.borrow_mut().dc.draw_bitmap_hint(src, dest, source, opacity, interp, opaque));
+            drawn = true;
+        });
+        if result.is_none() || !drawn {
+            self.latch_invalid();
+        }
     }
 
     /// `DrawImage`: a closed command list replays its recorded primitives; a bare `Flood` uses the
@@ -1087,7 +1110,8 @@ impl ID2D1RenderTarget_Impl for ContextObj_Impl {
         let size = D2D_SIZE_U { width: bitmap.width, height: bitmap.height };
         let domain_ids = Some(self.inner.borrow().dc.domain_ids());
         let obj: ID2D1Bitmap1 = BitmapObj {
-            pixels: size, dpi, buf: RefCell::new(None), src: RefCell::new(Some(bitmap)), options: D2D1_BITMAP_OPTIONS(0),
+            pixels: size, dpi, buf: RefCell::new(None), src: RefCell::new(Some(bitmap)), buf_src_cache: RefCell::new(None), options: D2D1_BITMAP_OPTIONS(0),
+            buf_dirty: std::cell::Cell::new(false), opaque_cached: std::cell::Cell::new(None),
             present: RefCell::new(None), factory: Some(self.factory_iface()), domain_ids, color_context: None,
         }
         .into();
@@ -1365,9 +1389,13 @@ impl ID2D1RenderTarget_Impl for ContextObj_Impl {
     fn BeginDraw(&self) {
         let mut ctx = self.inner.borrow_mut();
         ctx.cm_fail = None;
-        // CopyFromMemory/CopyFromBitmap may have updated the target between drawing scopes.
-        if let Some(buf) = ctx.target.as_ref().and_then(|bm|bm.buffer_clone()) {
-            ctx.dc.set_target_bitmap(buf);
+        // Sync bm.buf only if CopyFrom*/write_src modified it between drawing scopes.
+        if let Some(bm) = ctx.target.as_ref() {
+            if bm.buf_dirty.replace(false) {
+                if let Some(buf) = bm.buffer_clone() {
+                    ctx.dc.set_target_bitmap(buf);
+                }
+            }
         }
         ctx.dc.begin_draw();
     }
@@ -1393,7 +1421,11 @@ impl ID2D1RenderTarget_Impl for ContextObj_Impl {
         }
         hr.ok()?;
         if let (Some(bm), Some(buf)) = (ctx.target.as_ref(), ctx.dc.target_bitmap()) {
-            bm.set_buffer(buf.clone());
+            // Only offscreen/compatible targets publish back to bm.buf every frame; presenting targets
+            // keep their working buffer in dc and sync lazily on GetTarget if ever queried.
+            if bm.present.borrow().is_none() {
+                bm.set_buffer(buf.clone());
+            }
         }
         // Copy the finished frame to its destination: an IWICBitmap (WIC render target, portable) and/or
         // the window / DXGI surface (Windows presenting targets).
@@ -1474,7 +1506,7 @@ impl ID2D1DeviceContext_Impl for ContextObj_Impl {
         let options = if props.is_null() { D2D1_BITMAP_OPTIONS(0) } else { unsafe { &*props }.bitmapOptions };
         let color_context = if props.is_null() { None } else { unsafe { (*props).colorContext.as_ref().cloned() } };
         let domain_ids = Some(self.inner.borrow().dc.domain_ids());
-        Ok(BitmapObj { pixels: *size, dpi, buf: RefCell::new(buf), src: RefCell::new(src), options, present: RefCell::new(None), factory: Some(self.factory_iface()), domain_ids, color_context }.into())
+        Ok(BitmapObj { pixels: *size, dpi, buf: RefCell::new(buf), src: RefCell::new(src), buf_src_cache: RefCell::new(None), options, buf_dirty: std::cell::Cell::new(false), opaque_cached: std::cell::Cell::new(None), present: RefCell::new(None), factory: Some(self.factory_iface()), domain_ids, color_context }.into())
     }
     fn CreateBitmapFromWicBitmap(&self, w: Ref<windows::Win32::Graphics::Imaging::IWICBitmapSource>, props: *const D2D1_BITMAP_PROPERTIES1) -> WResult<ID2D1Bitmap1> {
         // The WIC source is premultiplied BGRA8 (`bitmap_from_wic`); a non-BGRA target format would
@@ -1487,7 +1519,7 @@ impl ID2D1DeviceContext_Impl for ContextObj_Impl {
         let options = if props.is_null() { D2D1_BITMAP_OPTIONS(0) } else { unsafe { &*props }.bitmapOptions };
         let color_context = if props.is_null() { None } else { unsafe { (*props).colorContext.as_ref().cloned() } };
         let domain_ids = Some(self.inner.borrow().dc.domain_ids());
-        Ok(BitmapObj { pixels: size, dpi, buf: RefCell::new(None), src: RefCell::new(Some(bitmap)), options, present: RefCell::new(None), factory: Some(self.factory_iface()), domain_ids, color_context }.into())
+        Ok(BitmapObj { pixels: size, dpi, buf: RefCell::new(None), src: RefCell::new(Some(bitmap)), buf_src_cache: RefCell::new(None), options, buf_dirty: std::cell::Cell::new(false), opaque_cached: std::cell::Cell::new(None), present: RefCell::new(None), factory: Some(self.factory_iface()), domain_ids, color_context }.into())
     }
     fn CreateColorContext(&self, space: D2D1_COLOR_SPACE, profile: *const u8, size: u32) -> WResult<ID2D1ColorContext> {
         // CUSTOM takes the raw ICC bytes; SRGB/SCRGB are named contexts.
@@ -1676,6 +1708,7 @@ impl ID2D1DeviceContext_Impl for ContextObj_Impl {
         }
         if let Some(img) = image.as_ref() {
             if let Ok(bm) = img.cast_object::<BitmapObj>() {
+                bm.buf_dirty.set(false);
                 if let Some(buf) = bm.buffer_clone() {
                     ctx.dc.set_target_bitmap(buf);
                 }
@@ -1684,7 +1717,13 @@ impl ID2D1DeviceContext_Impl for ContextObj_Impl {
         }
     }
     fn GetTarget(&self, image: windows_core::OutRef<ID2D1Image>) {
-        if let Some(bm) = self.inner.borrow().target.as_ref() {
+        let ctx = self.inner.borrow();
+        if let Some(bm) = ctx.target.as_ref() {
+            if bm.present.borrow().is_some() {
+                if let Some(buf) = ctx.dc.target_bitmap() {
+                    bm.set_buffer(buf.clone());
+                }
+            }
             let _ = image.write(bm.cast::<ID2D1Image>().ok());
         }
     }
@@ -2015,7 +2054,7 @@ impl ID2D1DeviceContext4_Impl for ContextObj_Impl {
             return self.latch_invalid();
         }
         let Some((font_bytes, idx)) = run.fontFace.as_ref().and_then(run_face_bytes) else { return self.latch_invalid() };
-        let bytes = font_bytes.as_slice();
+        let bytes: &[u8] = font_bytes.as_ref();
         let n = run.glyphCount as usize;
         let ids = unsafe { core::slice::from_raw_parts(run.glyphIndices, n) };
         let adv = unsafe { core::slice::from_raw_parts(run.glyphAdvances, n) };
@@ -2054,7 +2093,7 @@ impl ID2D1DeviceContext4_Impl for ContextObj_Impl {
             return self.latch_invalid();
         }
         let Some((font_bytes, idx)) = run.fontFace.as_ref().and_then(run_face_bytes) else { return self.latch_invalid() };
-        let bytes = font_bytes.as_slice();
+        let bytes: &[u8] = font_bytes.as_ref();
         let n = run.glyphCount as usize;
         let ids = unsafe { core::slice::from_raw_parts(run.glyphIndices, n) };
         let adv = unsafe { core::slice::from_raw_parts(run.glyphAdvances, n) };
@@ -2111,7 +2150,8 @@ impl ID2D1DeviceContext4_Impl for ContextObj_Impl {
             let size = D2D_SIZE_U { width: bitmap.width, height: bitmap.height };
             let domain_ids = Some(self.inner.borrow().dc.domain_ids());
             let obj: ID2D1Bitmap1 = BitmapObj {
-                pixels: size, dpi: (96.0, 96.0), buf: RefCell::new(None), src: RefCell::new(Some(bitmap)), options: D2D1_BITMAP_OPTIONS(0),
+                pixels: size, dpi: (96.0, 96.0), buf: RefCell::new(None), src: RefCell::new(Some(bitmap)), buf_src_cache: RefCell::new(None), options: D2D1_BITMAP_OPTIONS(0),
+                buf_dirty: std::cell::Cell::new(false), opaque_cached: std::cell::Cell::new(None),
                 present: RefCell::new(None), factory: Some(self.factory_iface()), domain_ids, color_context: None,
             }
             .into();
@@ -2144,7 +2184,7 @@ impl ID2D1DeviceContext4_Impl for ContextObj_Impl {
         let built = (|| -> WResult<(ID2D1CommandList, [f32; 6])> {
             let face = ff.as_ref().ok_or(windows_core::Error::from(super::E_INVALIDARG))?;
             let (font_bytes, idx) = run_face_bytes(face).ok_or(windows_core::Error::from(super::E_INVALIDARG))?;
-            let bytes = font_bytes.as_slice();
+            let bytes: &[u8] = font_bytes.as_ref();
             let world = if w.is_null() {
                 [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
             } else {
@@ -2312,7 +2352,7 @@ impl ID2D1DCRenderTarget_Impl for ContextObj_Impl {
         let dpi = ctx.dc.get_dpi().0;
         ctx.dc.set_target_bitmap(d2d::bitmap_target(w, h, dpi));
         if let Some(bm) = ctx.target.as_ref() {
-            *bm.present.borrow_mut() = Some(Present::Gdi { hwnd: None, hdc: Some(hdc), origin: (r.left, r.top) });
+            *bm.present.borrow_mut() = Some(Present::Gdi { hwnd: None, hdc: Some(hdc), origin: (r.left, r.top), backbuf: RefCell::new(None) });
         }
         Ok(())
     }

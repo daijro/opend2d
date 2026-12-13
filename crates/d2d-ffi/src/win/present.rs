@@ -10,7 +10,7 @@ use super::resources::BitmapObj;
 use super::rt_dpi;
 use d2d::bitmap::Bitmap;
 use d2d::contracts::PixelBuffer;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES};
@@ -19,16 +19,64 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
-use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, SRCCOPY};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+    HDC, HGDIOBJ, SRCCOPY,
+};
 use windows_core::{ComObject, Interface, Ref, Result as WResult};
 
 /// `D2DERR_RECREATE_TARGET`: the target's device was lost; the caller must rebuild it.
 pub(crate) const D2DERR_RECREATE_TARGET: windows_core::HRESULT = windows_core::HRESULT(0x8899_000Cu32 as i32);
 
+pub(crate) struct GdiBackbuf {
+    mem_dc: HDC,
+    dib: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    w: u32,
+    h: u32,
+}
+
+impl Drop for GdiBackbuf {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.mem_dc, self.old);
+            let _ = DeleteObject(self.dib.into());
+            let _ = DeleteDC(self.mem_dc);
+        }
+    }
+}
+
+impl GdiBackbuf {
+    unsafe fn create(dc: HDC, w: u32, h: u32) -> Option<Self> {
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let mem_dc = unsafe { CreateCompatibleDC(Some(dc)) };
+        if mem_dc.is_invalid() {
+            return None;
+        }
+        let bmi = bitmapinfo(w, h);
+        let mut bits: *mut core::ffi::c_void = core::ptr::null_mut();
+        let Ok(dib) = (unsafe { CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }) else {
+            let _ = unsafe { DeleteDC(mem_dc) };
+            return None;
+        };
+        if bits.is_null() {
+            let _ = unsafe { DeleteObject(dib.into()) };
+            let _ = unsafe { DeleteDC(mem_dc) };
+            return None;
+        }
+        let old = unsafe { SelectObject(mem_dc, dib.into()) };
+        Some(Self { mem_dc, dib, old, bits: bits.cast(), w, h })
+    }
+}
+
 /// Where a target's pixels go at `EndDraw`.
 pub(crate) enum Present {
     /// GDI blit to a window (`GetDC(hwnd)` each present) or a bound DC, at a device-pixel origin.
-    Gdi { hwnd: Option<HWND>, hdc: Option<HDC>, origin: (i32, i32) },
+    Gdi { hwnd: Option<HWND>, hdc: Option<HDC>, origin: (i32, i32), backbuf: RefCell<Option<GdiBackbuf>> },
     /// `UpdateSubresource` into a D3D11 texture (a DXGI surface / swap-chain back buffer).
     Dxgi { ctx: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext, tex: ID3D11Resource },
 }
@@ -38,24 +86,52 @@ impl Present {
     pub(crate) fn flush(&self, buf: &PixelBuffer) -> WResult<()> {
         let (w, h) = (buf.desc.width, buf.desc.height);
         match self {
-            Present::Gdi { hwnd, hdc, origin } => {
-                let bmi = bitmapinfo(w, h);
+            Present::Gdi { hwnd, hdc, origin, backbuf } => {
+                if w == 0 || h == 0 {
+                    return Ok(());
+                }
                 let dc = match hdc {
                     Some(h) => *h,
                     None => unsafe { GetDC(*hwnd) },
                 };
-                let rows = unsafe {
-                    StretchDIBits(dc, origin.0, origin.1, w as i32, h as i32, 0, 0, w as i32, h as i32,
-                        Some(buf.data.as_ptr().cast()), &bmi, DIB_RGB_COLORS, SRCCOPY)
-                };
+                let mut blitted = false;
+                if hdc.is_none() && !dc.is_invalid() {
+                    let mut bb = backbuf.borrow_mut();
+                    let need_new = bb.as_ref().is_none_or(|b| b.w != w || b.h != h);
+                    if need_new {
+                        *bb = None;
+                        *bb = unsafe { GdiBackbuf::create(dc, w, h) };
+                    }
+                    if let Some(ref b) = *bb {
+                        let row_bytes = (w * 4) as usize;
+                        if buf.stride == row_bytes {
+                            unsafe { core::ptr::copy_nonoverlapping(buf.data.as_ptr(), b.bits, row_bytes * h as usize) };
+                        } else {
+                            for y in 0..h as usize {
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        buf.data.as_ptr().add(y * buf.stride),
+                                        b.bits.add(y * row_bytes),
+                                        row_bytes,
+                                    );
+                                }
+                            }
+                        }
+                        let _ = unsafe { BitBlt(dc, origin.0, origin.1, w as i32, h as i32, Some(b.mem_dc), 0, 0, SRCCOPY) };
+                        blitted = true;
+                    }
+                }
+                if !blitted {
+                    let bmi = bitmapinfo(w, h);
+                    let rows = unsafe {
+                        StretchDIBits(dc, origin.0, origin.1, w as i32, h as i32, 0, 0, w as i32, h as i32,
+                            Some(buf.data.as_ptr().cast()), &bmi, DIB_RGB_COLORS, SRCCOPY)
+                    };
+                    let _ = rows;
+                }
                 if hdc.is_none() {
                     unsafe { ReleaseDC(*hwnd, dc) };
                 }
-                // Native's HWND/DC render target EndDraw returns S_OK even when the window is gone or
-                // the blit is a no-op (verified on the VM: EndDraw with a destroyed HWND is S_OK, not
-                // D2DERR_RECREATE_TARGET — RECREATE is reserved for D3D device loss, which a GDI present
-                // has none of). So a 0-row StretchDIBits is still success.
-                let _ = rows;
                 Ok(())
             }
             Present::Dxgi { ctx, tex } => {
@@ -149,7 +225,10 @@ fn render_target(factory: &d2d::Factory, factory_iface: windows::Win32::Graphics
         dpi: (dpi, dpi),
         buf: RefCell::new(None),
         src: RefCell::new(None),
+        buf_src_cache: RefCell::new(None),
         options: D2D1_BITMAP_OPTIONS_TARGET,
+        buf_dirty: Cell::new(false),
+        opaque_cached: Cell::new(None),
         present: RefCell::new(present),
         factory: Some(factory_iface.clone()),
         domain_ids: None,
@@ -199,7 +278,7 @@ pub(crate) fn hwnd_render_target(factory: &d2d::Factory, factory_iface: windows:
         return Err(windows_core::Error::from(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE));
     }
     let hp = unsafe { &*hp };
-    let present = Present::Gdi { hwnd: Some(hp.hwnd), hdc: None, origin: (0, 0) };
+    let present = Present::Gdi { hwnd: Some(hp.hwnd), hdc: None, origin: (0, 0), backbuf: RefCell::new(None) };
     render_target(factory, factory_iface, hp.pixelSize.width, hp.pixelSize.height, rt_dpi(rtprops), Some(present)).cast()
 }
 
@@ -237,7 +316,10 @@ pub(crate) fn bitmap_from_dxgi(surface: Ref<IDXGISurface>, dpi: (f32, f32), read
         dpi,
         buf: RefCell::new(Some(d2d::bitmap_target(w, h, dpi.0))),
         src: RefCell::new(src),
+        buf_src_cache: RefCell::new(None),
         options,
+        buf_dirty: Cell::new(false),
+        opaque_cached: Cell::new(None),
         present: RefCell::new(Some(present)),
         factory: Some(factory),
         domain_ids: None,

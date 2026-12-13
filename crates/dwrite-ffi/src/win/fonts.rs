@@ -35,24 +35,60 @@ pub(crate) enum FontSource {
 impl FontSource {
     pub(crate) fn rasterizer(&self) -> d2d::text::hinting::Rasterizer {
         use d2d::text::hinting::Rasterizer;
+        static RASTERIZER_CACHE: std::sync::OnceLock<
+            std::sync::Mutex<HashMap<(PathBuf, PathBuf, bool), Rasterizer>>,
+        > = std::sync::OnceLock::new();
+        static REG_CANON_CACHE: std::sync::OnceLock<
+            std::sync::Mutex<HashMap<PathBuf, std::collections::HashSet<PathBuf>>>,
+        > = std::sync::OnceLock::new();
+
         let Self::Path(path) = self else { return Rasterizer::DirectWrite; };
         let dir = fonts_dir();
-        let same = |a: &std::path::Path, b: &std::path::Path| {
-            a.canonicalize().unwrap_or_else(|_| a.to_path_buf()) == b.canonicalize().unwrap_or_else(|_| b.to_path_buf())
-        };
+        let no_d2d_fonts = std::env::var_os("D2D_FONTS").is_none();
+        let key = (dir.clone(), path.clone(), no_d2d_fonts);
+        let cache = RASTERIZER_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        if let Some(&cached) = cache.lock().unwrap().get(&key) {
+            return cached;
+        }
+
+        let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let path_c = canon(path);
         #[cfg(target_os = "linux")]
-        if std::env::var_os("D2D_FONTS").is_none() && super::font_discovery::paths().iter().any(|p| same(p, path)) {
+        if no_d2d_fonts && super::font_discovery::paths().iter().any(|p| canon(p) == path_c) {
+            cache.lock().unwrap().insert(key, Rasterizer::FontCache);
             return Rasterizer::FontCache;
         }
-        if path.parent().is_some_and(|p| same(p, &dir)) || registry_font_paths(&dir).iter().any(|p| same(p, path)) {
+        let dir_c = canon(&dir);
+        let result = if path.parent().is_some_and(|p| canon(p) == dir_c) {
             Rasterizer::FontCache
         } else {
-            Rasterizer::DirectWrite
-        }
+            let reg_cache = REG_CANON_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+            let mut reg_guard = reg_cache.lock().unwrap();
+            let reg_set = reg_guard.entry(dir.clone()).or_insert_with(|| {
+                registry_font_paths(&dir).into_iter().map(|p| canon(&p)).collect()
+            });
+            if reg_set.contains(&path_c) {
+                Rasterizer::FontCache
+            } else {
+                Rasterizer::DirectWrite
+            }
+        };
+        cache.lock().unwrap().insert(key, result);
+        result
     }
     pub(crate) fn read(&self) -> Option<Arc<Vec<u8>>> {
+        static FILE_BYTES: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<Vec<u8>>>>> =
+            std::sync::OnceLock::new();
         match self {
-            FontSource::Path(p) => std::fs::read(p).ok().map(Arc::new),
+            FontSource::Path(p) => {
+                let cache = FILE_BYTES.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+                if let Some(b) = cache.lock().unwrap().get(p) {
+                    return Some(b.clone());
+                }
+                let bytes = Arc::new(std::fs::read(p).ok()?);
+                cache.lock().unwrap().insert(p.clone(), bytes.clone());
+                Some(bytes)
+            }
             FontSource::Bytes(b) => Some(b.clone()),
         }
     }
@@ -234,6 +270,12 @@ fn registry_font_paths(dir: &std::path::Path) -> Vec<PathBuf> {
         fn RegEnumValueW(k: Hkey, i: u32, name: *mut u16, name_len: *mut u32, res: *mut u32, typ: *mut u32, data: *mut u8, data_len: *mut u32) -> i32;
         fn RegCloseKey(k: Hkey) -> i32;
     }
+    static REG_FONT_PATHS_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, Vec<PathBuf>>>> =
+        std::sync::OnceLock::new();
+    let cache = REG_FONT_PATHS_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(cached) = cache.lock().unwrap().get(dir) {
+        return cached.clone();
+    }
     let sub: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts\0".encode_utf16().collect();
     let mut key: Hkey = core::ptr::null_mut();
     if unsafe { RegOpenKeyExW(HKLM, sub.as_ptr(), 0, KEY_READ, &mut key) } != ERROR_SUCCESS {
@@ -259,6 +301,7 @@ fn registry_font_paths(dir: &std::path::Path) -> Vec<PathBuf> {
         paths.push(if p.is_absolute() { p.to_path_buf() } else { dir.join(p) });
     }
     unsafe { RegCloseKey(key) };
+    cache.lock().unwrap().insert(dir.to_path_buf(), paths.clone());
     paths
 }
 
@@ -276,12 +319,20 @@ impl SystemFonts {
     /// Like [`scan`] but grouping the system fonts under the requested family model (`true` =
     /// typographic). The typographic collection is not cached (requested rarely).
     pub(crate) fn scan_model(typographic: bool) -> Arc<SystemFonts> {
+        static SYSTEM_SCAN_CACHE: std::sync::OnceLock<
+            std::sync::Mutex<HashMap<(PathBuf, bool, bool), Arc<SystemFonts>>>,
+        > = std::sync::OnceLock::new();
         let dir = fonts_dir();
         // Native's GetSystemFontCollection enumerates fonts in the HKLM `Fonts` registry's storage
         // order (RegEnumValue order ≈ install order, not alphabetical), then any font files present
         // but unregistered (e.g. Marlett). D2D_FONTS (the Wine/cross-platform tests) points at an
         // arbitrary directory with no matching registry, so there we just scan it, sorted.
         let use_registry = cfg!(windows) && std::env::var_os("D2D_FONTS").is_none();
+        let cache = SYSTEM_SCAN_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let key = (dir.clone(), use_registry, typographic);
+        if let Some(cached) = cache.lock().unwrap().get(&key) {
+            return cached.clone();
+        }
         let mut sources = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let push = |p: PathBuf, sources: &mut Vec<FontSource>, seen: &mut std::collections::HashSet<String>| {
@@ -306,7 +357,9 @@ impl SystemFonts {
         for p in files {
             push(p, &mut sources, &mut seen);
         }
-        Self::from_sources_model(sources, typographic)
+        let built = Self::from_sources_model(sources, typographic);
+        let mut guard = cache.lock().unwrap();
+        guard.entry(key).or_insert(built).clone()
     }
 
     /// Parse each source's faces (family / weight / italic) into entries grouped into families —

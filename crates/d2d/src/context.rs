@@ -4156,6 +4156,10 @@ impl DeviceContext {
     /// scale/translate keeps the fast axis-aligned blit; a rotation/shear routes to the rotated
     /// textured-quad raster (`bitmap::draw_bitmap_affine`). No-op while recording a command list.
     pub fn draw_bitmap(&mut self, bitmap: &Bitmap, dest: [f32; 4], source: [f32; 4], opacity: f32, interpolation: u32) {
+        self.draw_bitmap_hint(bitmap, dest, source, opacity, interpolation, false);
+    }
+
+    pub fn draw_bitmap_hint(&mut self, bitmap: &Bitmap, dest: [f32; 4], source: [f32; 4], opacity: f32, interpolation: u32, opaque_hint: bool) {
         if !self.ready_to_draw() {
             return;
         }
@@ -4336,7 +4340,7 @@ impl DeviceContext {
         } else if self.buffer_precision != 0 && interpolation >= 2 {
             crate::float::draw_bitmap_precision(buf, bitmap, dev, source, opacity, interpolation, self.buffer_precision, aa);
         } else {
-            bitmap::draw_bitmap_with(buf, bitmap, dev, source, opacity, interpolation, blend_of(self.state.blend), aa);
+            bitmap::draw_bitmap_with_opaque(buf, bitmap, dev, source, opacity, interpolation, blend_of(self.state.blend), aa, opaque_hint);
         }
     }
 

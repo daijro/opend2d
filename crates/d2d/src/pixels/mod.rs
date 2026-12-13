@@ -107,14 +107,23 @@ impl<'a> Target<'a> {
     /// and primitive blend; ignores anti-alias mode.
     pub fn clear(&mut self, premul: [u8; 4]) {
         let (w, h, stride, o) = (self.w(), self.h(), self.buf.stride, self.order);
-        for y in 0..h {
-            let row = &mut self.buf.data[y * stride..];
-            for x in 0..w {
-                let p = &mut row[x * 4..x * 4 + 4];
-                for l in 0..4 {
-                    p[o[l]] = premul[l];
-                }
-            }
+        if w == 0 || h == 0 {
+            return;
+        }
+        let mut raw = [0u8; 4];
+        for l in 0..4 {
+            raw[o[l]] = premul[l];
+        }
+        if w * 4 == stride && raw[0] == raw[1] && raw[1] == raw[2] && raw[2] == raw[3] {
+            self.buf.data[..h * stride].fill(raw[0]);
+            return;
+        }
+        let row_bytes = w * 4;
+        for px in self.buf.data[..row_bytes].chunks_exact_mut(4) {
+            px.copy_from_slice(&raw);
+        }
+        for y in 1..h {
+            self.buf.data.copy_within(0..row_bytes, y * stride);
         }
     }
 
@@ -124,6 +133,96 @@ impl<'a> Target<'a> {
     /// `FillRegionShapeWriteOnce` fast path byte-for-byte without a separate branch.
     pub fn fill_rect(&mut self, rect: [f32; 4], src: [u8; 4], aa: Aa, blend: Blend) {
         let (w, h) = (self.w(), self.h());
+        if aa == Aa::PerPrimitive && matches!(blend, Blend::SourceOver | Blend::Copy) {
+            let [l, t, r, b] = rect.map(|v| v as f64);
+            if !(r > l && b > t) || ![l, t, r, b].iter().all(|v| v.is_finite()) {
+                return;
+            }
+            let e8 = |v: f64| (8 * (v as f32 * 256.0).round_ties_even() as i32 as i64 + 127) >> 8;
+            let (l8, t8, r8, b8) = (e8(l), e8(t), e8(r), e8(b));
+            let span = |lo: i64, hi: i64, n: usize| {
+                ((lo >> 3).clamp(0, n as i64) as usize, ((hi + 7) >> 3).clamp(0, n as i64) as usize)
+            };
+            let ((x0, x1), (y0, y1)) = (span(l8, r8, w), span(t8, b8, h));
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            let cover = |p: usize, lo: i64, hi: i64| {
+                ((p as i64 * 8 + 8).min(hi) - (p as i64 * 8).max(lo)).max(0) as u32
+            };
+            // Interior x range where hc == 8: p*8 >= l8 && p*8+8 <= r8
+            let ix0 = (((l8 + 7) >> 3).max(x0 as i64) as usize).min(x1);
+            let ix1 = ((r8 >> 3).min(x1 as i64) as usize).max(ix0);
+
+            let o = self.order;
+            let stride = self.buf.stride;
+            let opaque_write = blend == Blend::Copy || src[3] == 255;
+            let noop_interior = !opaque_write && src == [0, 0, 0, 0];
+            let raw_px: [u8; 4] = {
+                let mut px = [0u8; 4];
+                for l in 0..4 {
+                    px[o[l]] = src[l];
+                }
+                px
+            };
+            let lut: Option<[[u8; 256]; 4]> = (!opaque_write && !noop_interior).then(|| {
+                let sa = src[3] as f32 / 255.0;
+                let one_minus_sa = 1.0 - sa;
+                let mut table = [[0u8; 256]; 4];
+                for l in 0..4 {
+                    let sl = src[l] as f32;
+                    for d in 0..256 {
+                        table[o[l]][d] = (sl + d as f32 * one_minus_sa)
+                            .round_ties_even()
+                            .clamp(0.0, 255.0) as u8;
+                    }
+                }
+                table
+            });
+
+            for y in y0..y1 {
+                let vc = cover(y, t8, b8);
+                if vc == 0 {
+                    continue;
+                }
+                if vc == 8 && ix0 < ix1 {
+                    for x in x0..ix0 {
+                        let hc = cover(x, l8, r8);
+                        if hc > 0 {
+                            self.blend_px_rounded(x, y, src, hc * 8, blend, true);
+                        }
+                    }
+                    if opaque_write {
+                        let row = &mut self.buf.data[y * stride + ix0 * 4..y * stride + ix1 * 4];
+                        for px in row.chunks_exact_mut(4) {
+                            px.copy_from_slice(&raw_px);
+                        }
+                    } else if let Some(ref table) = lut {
+                        let row = &mut self.buf.data[y * stride + ix0 * 4..y * stride + ix1 * 4];
+                        for px in row.chunks_exact_mut(4) {
+                            px[0] = table[0][px[0] as usize];
+                            px[1] = table[1][px[1] as usize];
+                            px[2] = table[2][px[2] as usize];
+                            px[3] = table[3][px[3] as usize];
+                        }
+                    }
+                    for x in ix1..x1 {
+                        let hc = cover(x, l8, r8);
+                        if hc > 0 {
+                            self.blend_px_rounded(x, y, src, hc * 8, blend, true);
+                        }
+                    }
+                } else {
+                    for x in x0..x1 {
+                        let hc = cover(x, l8, r8);
+                        if hc > 0 {
+                            self.blend_px_rounded(x, y, src, vc * hc, blend, true);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         rasterize_rect(rect, aa, w, h, |x, y, cov| self.blend_px_rounded(x, y, src, cov, blend, true));
     }
 
@@ -652,14 +751,14 @@ pub(crate) fn rasterize_rect(rect: [f32; 4], aa: Aa, w: usize, h: usize, mut f: 
     let span = |lo: i64, hi: i64, n: usize| ((lo >> 3).clamp(0, n as i64) as usize, ((hi + 7) >> 3).clamp(0, n as i64) as usize);
     let ((x0, x1), (y0, y1)) = (span(l8, r8, w), span(t8, b8, h));
     let cover = |p: usize, lo: i64, hi: i64| ((p as i64 * 8 + 8).min(hi) - (p as i64 * 8).max(lo)).max(0) as u32;
-    for x in x0..x1 {
-        let hc = cover(x, l8, r8);
-        if hc == 0 {
+    for y in y0..y1 {
+        let vc = cover(y, t8, b8);
+        if vc == 0 {
             continue;
         }
-        for y in y0..y1 {
-            let vc = cover(y, t8, b8);
-            if vc > 0 {
+        for x in x0..x1 {
+            let hc = cover(x, l8, r8);
+            if hc > 0 {
                 f(x, y, vc * hc);
             }
         }
@@ -1107,6 +1206,39 @@ mod tests {
             let mut n = 0u32;
             rasterize_edges(&tri, FillMode::Winding, aa, 8, 8, |_, _, _| n += 1); // must not panic
             let _ = n;
+        }
+    }
+
+    #[test]
+    fn fill_rect_fastpath_matches_general_rasterize_rect() {
+        for fmt in [d2d_types::abi::DXGI_FORMAT_B8G8R8A8_UNORM, d2d_types::abi::DXGI_FORMAT_R8G8B8A8_UNORM] {
+            for blend in [Blend::SourceOver, Blend::Copy] {
+                for src in [[0, 0, 0, 0], [17, 99, 210, 255], [40, 120, 200, 128], [255, 0, 10, 1]] {
+                    for rect in [
+                        [0.0, 0.0, 16.0, 12.0],
+                        [1.3, 2.7, 13.8, 10.2],
+                        [-2.5, -1.25, 18.75, 14.5],
+                        [5.5, 5.5, 6.25, 6.25],
+                    ] {
+                        let init: Vec<u8> = (0..16 * 12 * 4).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+                        let desc = d2d_types::contracts::ImageDesc {
+                            width: 16, height: 12, format: fmt,
+                            alpha_mode: d2d_types::abi::D2D1_ALPHA_MODE_PREMULTIPLIED,
+                            dpi_x: 96.0, dpi_y: 96.0,
+                        };
+                        let mut fast_buf = PixelBuffer { desc, stride: 64, data: init.clone() };
+                        let mut slow_buf = PixelBuffer { desc, stride: 64, data: init };
+                        Target::new(&mut fast_buf).fill_rect(rect, src, Aa::PerPrimitive, blend);
+                        {
+                            let mut slow = Target::new(&mut slow_buf);
+                            rasterize_rect(rect, Aa::PerPrimitive, 16, 12, |x, y, cov| {
+                                slow.blend_px_rounded(x, y, src, cov, blend, true);
+                            });
+                        }
+                        assert_eq!(fast_buf.data, slow_buf.data, "fmt={fmt:?} blend={blend:?} src={src:?} rect={rect:?}");
+                    }
+                }
+            }
         }
     }
 }

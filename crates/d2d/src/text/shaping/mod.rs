@@ -10,10 +10,11 @@
 
 use rustybuzz::ttf_parser;
 
-/// A loaded TrueType/OpenType face. Owns the bytes so a borrowed `rustybuzz::Face` or
-/// `ttf_parser::Face` can be built per use (both borrow the data).
+/// A loaded TrueType/OpenType face. Owns the bytes via `Arc` so a borrowed `rustybuzz::Face` or
+/// `ttf_parser::Face` can be built per use and cached faces share the same post-patch bytes.
+#[derive(Clone)]
 pub struct Font {
-    data: Vec<u8>,
+    data: std::sync::Arc<Vec<u8>>,
     index: u32,
     /// Units per em (design-space scale; Arial = 2048).
     pub upm: u16,
@@ -102,7 +103,99 @@ impl Font {
         let vars = vars.iter().map(|&(t, v)| ttf_parser::Variation { axis: ttf_parser::Tag(u32::from_le_bytes(t.to_be_bytes())), value: v }).collect();
         let mut data = data;
         hide_legacy_kern(&mut data, index);
-        Some(Font { data, index, upm, vars })
+        Some(Font { data: std::sync::Arc::new(data), index, upm, vars })
+    }
+
+    /// Fast 128-bit content fingerprint for font byte slices.
+    pub fn fingerprint(d: &[u8]) -> (u64, u64) {
+        let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (d.len() as u64);
+        let mut h2: u64 = 0x9e37_79b9_7f4a_7c15 ^ (d.len() as u64).rotate_left(17);
+        let mix = |acc: &mut u64, slice: &[u8]| {
+            for &b in slice {
+                *acc ^= b as u64;
+                *acc = acc.wrapping_mul(0x1000_0000_01b3);
+            }
+        };
+        let head = &d[..d.len().min(512)];
+        mix(&mut h1, head);
+        if d.len() > 256 {
+            mix(&mut h2, &d[d.len() - 256..]);
+        }
+        if d.len() > 768 {
+            let step = d.len() / 32;
+            for i in 0..32 {
+                let s = i * step;
+                let e = (s + 16).min(d.len());
+                mix(if i & 1 == 0 { &mut h1 } else { &mut h2 }, &d[s..e]);
+            }
+        }
+        (h1, h2)
+    }
+
+    /// Cached check for whether the font face has an `fvar` table (variable font).
+    pub fn has_fvar_cached(data: &[u8], index: u32) -> bool {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static FVAR_CACHE: OnceLock<Mutex<HashMap<(usize, u32, u64, u64), bool>>> = OnceLock::new();
+        let (h1, h2) = Self::fingerprint(data);
+        let key = (data.len(), index, h1, h2);
+        let cache = FVAR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(&v) = cache.lock().unwrap().get(&key) {
+            return v;
+        }
+        let has = skrifa::FontRef::from_index(data, index)
+            .ok()
+            .and_then(|f| skrifa::raw::TableProvider::fvar(&f).ok())
+            .is_some();
+        let mut guard = cache.lock().unwrap();
+        if guard.len() >= 128 {
+            guard.clear();
+        }
+        guard.insert(key, has);
+        has
+    }
+
+    /// Cached variant of [`from_bytes_var`](Self::from_bytes_var) from a borrowed byte slice:
+    /// avoids copying multi-megabyte CJK font files and re-parsing sfnt tables across repeated draws.
+    pub fn from_slice_cached(data: &[u8], index: u32, vars: &[(u32, f32)]) -> Option<Self> {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex, OnceLock};
+        type CacheKey = (usize, u32, u64, u64);
+        type CacheVal = (Arc<Vec<u8>>, u16);
+        static FONT_CACHE: OnceLock<Mutex<HashMap<CacheKey, CacheVal>>> = OnceLock::new();
+
+        let (h1, h2) = Self::fingerprint(data);
+        let key = (data.len(), index, h1, h2);
+        let cache = FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let (cached_data, upm) = if let Some((arc, u)) = cache.lock().unwrap().get(&key) {
+            (arc.clone(), *u)
+        } else {
+            if !ttc_header_ok(data, index) {
+                return None;
+            }
+            let upm = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ttf_parser::Face::parse(data, index).ok().map(|f| f.units_per_em())
+            }))
+            .ok()
+            .flatten()?;
+            let mut owned = data.to_vec();
+            hide_legacy_kern(&mut owned, index);
+            let arc = Arc::new(owned);
+            let mut guard = cache.lock().unwrap();
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            let entry = guard.entry(key).or_insert((arc, upm));
+            (entry.0.clone(), entry.1)
+        };
+        let vars = vars
+            .iter()
+            .map(|&(t, v)| ttf_parser::Variation {
+                axis: ttf_parser::Tag(u32::from_le_bytes(t.to_be_bytes())),
+                value: v,
+            })
+            .collect();
+        Some(Font { data: cached_data, index, upm, vars })
     }
 
     pub fn hb(&self) -> rustybuzz::Face<'_> {
