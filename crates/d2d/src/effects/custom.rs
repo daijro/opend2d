@@ -12,7 +12,7 @@
 //! effect); resource textures are otherwise consumed only by the stubbed shader path.
 
 use super::shader::ShaderNode;
-use super::{composite_factors, eval_input, fold, input_bounds, Data, Effect, Input, Kind, Prop, Rect, E_INVALIDARG, INF, NOTFOUND};
+use super::{composite_px, eval_input, fold, input_bounds, Data, Effect, Input, Kind, Prop, Rect, E_INVALIDARG, INF, NOTFOUND};
 use d2d_shader::exec::{Env, PixelInputs, Sampling, UavDesc};
 use d2d_shader::sm4::Mem;
 use d2d_shader::Shader;
@@ -41,6 +41,9 @@ const E_FAIL: HRESULT = HRESULT(0x8000_4005u32 as i32);
 pub struct Lut3d {
     n: [usize; 3],
     data: Vec<[f32; 4]>,
+    /// `true` for an 8-bit-precision (`UNORM8`) table: WARP samples it through an *integer* `value·128`
+    /// trilinear instead of the float corner sum (see [`Lut3d::sample`]).
+    unorm8: bool,
 }
 
 impl Lut3d {
@@ -56,17 +59,19 @@ impl Lut3d {
                 }
             }
         }
-        Lut3d { n: [2, 2, 2], data }
+        Lut3d { n: [2, 2, 2], data, unorm8: false }
     }
 
     /// `CreateLookupTable3D`: `extents` are the per-dimension lattice sizes (each ≥ 2); `data` is
     /// straight or premultiplied RGBA laid out dim0-fastest, length `extents[0]*extents[1]*extents[2]`.
-    pub fn new(extents: [u32; 3], data: Vec<[f32; 4]>) -> Result<Self, HRESULT> {
+    /// `precision` is the `D2D1_BUFFER_PRECISION` the table is stored at (1 = `UNORM8`): it selects the
+    /// integer sampler ([`Lut3d::sample`]). The caller has already decoded `data` to f32 at that precision.
+    pub fn new(extents: [u32; 3], data: Vec<[f32; 4]>, precision: u32) -> Result<Self, HRESULT> {
         let n = extents.map(|e| e as usize);
         if n.iter().any(|&e| e < 2) || data.len() != n[0] * n[1] * n[2] {
             return Err(E_INVALIDARG);
         }
-        Ok(Lut3d { n, data })
+        Ok(Lut3d { n, data, unorm8: precision == 1 })
     }
 
     /// Lattice entry at dim0/dim1/dim2 coordinates `(i, j, k)` (dim0 fastest in memory).
@@ -85,9 +90,16 @@ impl Lut3d {
     pub fn sample(&self, px: [f32; 4]) -> [f32; 4] {
         let a = px[3];
         let straight = if a != 0.0 { [px[0] / a, px[1] / a, px[2] / a] } else { [0.0; 3] };
-        // (lower lattice point, Q8 sub-texel weight) along a dim of `n` points for channel `c`.
+        if self.unorm8 {
+            return self.sample_unorm8(straight, a);
+        }
+        // (lower lattice point, Q8 sub-texel weight) along a dim of `n` points for channel `c`. The
+        // sampler quantises `c·(n−1)·256` to the Q8 address the same way the bitmap sampler does: a
+        // power-of-two lattice size floors, any other rounds to nearest-even (VM probes of the LUT
+        // sampler; non-power-of-two extents were ±1 off under a plain floor).
         let axis = |c: f32, n: usize| {
-            let q = (c.clamp(0.0, 1.0) * (n as f32 - 1.0) * 256.0).floor() as i32;
+            let a = c.clamp(0.0, 1.0) * (n as f32 - 1.0) * 256.0;
+            let q = if (n as u32).is_power_of_two() { a.floor() } else { a.round_ties_even() } as i32;
             let t = (q >> 8).clamp(0, n as i32 - 2);
             (t as usize, (q - t * 256) as f32 / 256.0)
         };
@@ -95,20 +107,56 @@ impl Lut3d {
         let (i0, fi) = axis(straight[2], self.n[0]);
         let (j0, fj) = axis(straight[1], self.n[1]);
         let (k0, fk) = axis(straight[0], self.n[2]);
-        let (wi, wj, wk) = ([1.0 - fi, fi], [1.0 - fj, fj], [1.0 - fk, fk]);
-        let mut out = [0.0f32; 4];
-        for dk in 0..2 {
-            for dj in 0..2 {
-                for di in 0..2 {
-                    let w = wi[di] * wj[dj] * wk[dk];
-                    let corner = self.at(i0 + di, j0 + dj, k0 + dk);
-                    for c in 0..4 {
-                        out[c] += corner[c] * w;
-                    }
-                }
-            }
-        }
+        // WARP's fixed-function trilinear is nested lerps `a + (b−a)·f` per axis (dim0, then dim1, then
+        // dim2), NOT a corner product-sum: the lerp preserves a value uniform along an axis exactly
+        // (`b−a = 0` → `a`), where the product-sum's `Σ corner·(wi·wj·wk)` rounds ~1 LSB low on the tie
+        // (lut3d-prec32-e534: G 0.1 along a uniform axis stored 25 vs native's 26).
+        let lerp = |p: [f32; 4], q: [f32; 4], f: f32| core::array::from_fn::<f32, 4, _>(|c| p[c] + (q[c] - p[c]) * f);
+        let il = |dj: usize, dk: usize| lerp(self.at(i0, j0 + dj, k0 + dk), self.at(i0 + 1, j0 + dj, k0 + dk), fi);
+        let jl = |dk: usize| lerp(il(0, dk), il(1, dk), fj);
+        let out = lerp(jl(0), jl(1), fk);
         [out[0] * a, out[1] * a, out[2] * a, a]
+    }
+
+    /// 8-bit (`UNORM8`) LUT sample. WARP samples the stored u8 texture through its fixed-function
+    /// *integer* trilinear, not the float corner sum: per axis the Q8 address rounds to nearest-even on
+    /// **every** axis (including a power-of-two lattice size — the opposite of the float path, which
+    /// floors power-of-two sizes), giving a weight in `0..=256`. Each channel is then a `value·128`
+    /// integer trilinear over the u8 texels — a vertical `((hi−lo)·w + (lo<<8)) >> 1` (dim0, the
+    /// truncating halve) then two horizontal `l + ((w·(r−l)) >> 8)` lerps (dim1, dim2) — normalised
+    /// `×1/128`. Reproduces WARP byte-for-byte (VM probes; byte-exact on the `lut3d-prec8-e345` suite
+    /// scene); the float corner sum was ≤1 LSB off wherever the chained truncations or the all-axis
+    /// rounding differ. `data` was decoded as `byte·257/65536`, so the stored u8 is recovered by the
+    /// inverse `×65536/257`.
+    fn sample_unorm8(&self, straight: [f32; 3], a: f32) -> [f32; 4] {
+        let axis = |c: f32, n: usize| {
+            let q = (c.clamp(0.0, 1.0) * (n as f32 - 1.0) * 256.0).round_ties_even() as i32;
+            let t = (q >> 8).clamp(0, n as i32 - 2);
+            (t as usize, q - t * 256) // weight 0..=256
+        };
+        // dim0 ← blue, dim1 ← green, dim2 ← red.
+        let (i0, wi) = axis(straight[2], self.n[0]);
+        let (j0, wj) = axis(straight[1], self.n[1]);
+        let (k0, wk) = axis(straight[0], self.n[2]);
+        let u8c = |i: usize, j: usize, k: usize, c: usize| {
+            (self.at(i, j, k)[c] * (65536.0 / 257.0)).round().clamp(0.0, 255.0) as i32
+        };
+        let lerp_v = |lo: i32, hi: i32, w: i32| ((hi - lo) * w + (lo << 8)) >> 1; // → value·128
+        let lerp_h = |l: i32, r: i32, w: i32| l + ((w * (r - l)) >> 8); // value·128
+        let mut out = [0.0f32; 4];
+        for c in 0..3 {
+            let col = |dk: usize| {
+                let v = |dj: usize| lerp_v(u8c(i0, j0 + dj, k0 + dk, c), u8c(i0 + 1, j0 + dj, k0 + dk, c), wi);
+                lerp_h(v(0), v(1), wj)
+            };
+            let val128 = lerp_h(col(0), col(1), wk);
+            // Premultiply the straight `value·128` result by alpha and round to the output byte here (as
+            // WARP's kernel does with a single round after the opacity multiply), then carry it as
+            // `byte/255`: the compositor's `×255` round-trips an integer, which a plain `×1/255` straight
+            // value would not (the half-integer rounding is lost through `/255 ×255`).
+            out[c] = (val128 as f32 * (1.0 / 128.0) * a).round_ties_even() * (1.0 / 255.0);
+        }
+        [out[0], out[1], out[2], a]
     }
 }
 
@@ -153,6 +201,14 @@ impl ResourceTexture {
             return Err(E_INVALIDARG);
         };
         if dimensions > 1 && extend_modes.len() != dimensions as usize {
+            return Err(E_INVALIDARG);
+        }
+        // Direct3D's texture limits (VM: native fails a zero extent, a 16385-entry 1-D texture and a 2049-wide 3-D one
+        // with E_INVALIDARG; 16384 and 2048 render).
+        // ponytail: a 2-D one rendered at 100000×1 and 16385×2 under a shader that never samples it; bound it once a
+        // sampling shader's VM probe says where.
+        let max_extent = match dimensions { 1 => 16384, 3 => 2048, _ => u32::MAX };
+        if extents.iter().any(|&e| e == 0 || e > max_extent) {
             return Err(E_INVALIDARG);
         }
         // 8UNORM/8UNORM_SRGB → 1 byte; 16UNORM → 2; 16FLOAT → 2 float; 32FLOAT → 4 float.
@@ -624,6 +680,81 @@ impl Env for VertexEnv<'_> {
     }
 }
 
+/// Whether `inp` is a bitmap, or reaches one only through effects Direct2D drops from the graph as pass-throughs:
+/// an identity ColorMatrix, white Tint or opaque Opacity ([`Effect::passes_through`]), a Composite of one input,
+/// and a Crop that keeps its input whole (VM: a box shader over each, at reach 0, clamps at the bitmap's edges as
+/// over the bitmap, where over a scaling ColorMatrix, a Premultiply, Opacity or Saturation it reads past the rect
+/// realized).
+fn bitmap_through(inp: &Input) -> bool {
+    matches!(peel(inp), Input::Bitmap(_))
+}
+
+/// `inp` with the pass-throughs Direct2D drops peeled off ([`Effect::is_identity_op`], and a Composite of one input).
+fn peel(inp: &Input) -> Input {
+    let mut cur = inp.clone();
+    loop {
+        let next = match &cur {
+            Input::Effect(e) => {
+                let identity = e.is_identity_op();
+                let d = e.0.borrow();
+                match (d.kind, &d.inputs[..]) {
+                    (Kind::Composite, [i]) => Some(i.clone()),
+                    (_, [i]) if identity => Some(i.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        match next {
+            Some(n) => cur = n,
+            None => return cur,
+        }
+    }
+}
+
+/// Run `f` with the draw viewport set to `need`, the rect a consumer realizes this input over, so a shader
+/// upstream sizes its own requested input rects from it ([`TransformGraph::sampled_rect`]).
+fn under_need<T>(need: Option<(Rect, [bool; 4])>, f: impl FnOnce() -> T) -> T {
+    let Some((n, inf)) = need else { return f() };
+    let prev = super::DRAW_VIEWPORT.with(|v| v.replace(Some(n)));
+    let prev_inf = ASKED_INFINITELY.with(|v| v.replace(inf));
+    let r = f();
+    super::DRAW_VIEWPORT.with(|v| v.set(prev));
+    ASKED_INFINITELY.with(|v| v.set(prev_inf));
+    r
+}
+
+/// Run `f` as a CACHED shader's render into its own texture: the input rects it requests stop one transparent pixel past
+/// each input's bounds (VM: a 1.3x-scaled tap of a clipped cached shader reads its 48×36 input as from (−1, −1), where
+/// drawn straight into the target it reads it from its request's corner (−8, −28)).
+pub(super) fn cached_render<T>(f: impl FnOnce() -> T) -> T {
+    let prev = CACHED_RENDER.with(|v| v.replace(true));
+    let r = f();
+    CACHED_RENDER.with(|v| v.set(prev));
+    r
+}
+
+/// A CACHED effect feeding `slot` directly.
+fn slot_is_cached(node: &NodeDef, slot: usize, inputs: &[Input]) -> bool {
+    matches!(node.inputs.get(slot).and_then(|s| *s), Some(Ref::EffectInput(i)) if matches!(inputs.get(i as usize), Some(Input::Effect(e)) if e.is_cached()))
+}
+
+thread_local! {
+    /// The sides of the rect being realized that its consumer asked infinitely ([`under_need`]): a shader asked so asks
+    /// its own inputs infinitely there too, whatever its reach (VM, r29 40105: a 1.3x scale under a box asking an
+    /// infinite rect reads its input as realized from a pixel past its bounds).
+    static ASKED_INFINITELY: std::cell::Cell<[bool; 4]> = const { std::cell::Cell::new([false; 4]) };
+    /// Inside [`cached_render`].
+    static CACHED_RENDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The sides on which a complex input slot is asked an infinite rect: the transform's own reach, or a request that
+/// came in infinite there ([`ASKED_INFINITELY`]).
+fn asked_infinitely(reach: [i32; 4]) -> [bool; 4] {
+    let inc = ASKED_INFINITELY.with(|v| v.get());
+    core::array::from_fn(|k| reach[k] == i32::MAX || inc[k])
+}
+
 /// Rasterize one triangle (device-pixel positions) into `[vl, vl+vw)×[vt, vt+vh)` with WARP's snapped
 /// 1/256-subpixel coverage + D3D11 top-left rule, calling `shade(px, py, barycentric)` per covered pixel.
 fn raster_triangle(pos: [[f32; 2]; 3], vl: i32, vt: i32, vw: usize, vh: usize, mut shade: impl FnMut(i32, i32, [f32; 3])) {
@@ -775,10 +906,20 @@ pub struct TransformGraph {
     /// The drawing context's bufferPrecision for the current realize (set per eval by `CustomState::eval`);
     /// the governing term for this graph's shader-input precision. Default 8bpc.
     render_precision: core::cell::Cell<u32>,
+    /// Whether the graph's output node draws straight into a float target (the effect a DrawImage draws there).
+    float_dest: core::cell::Cell<bool>,
     /// Per-draw memo of realized intermediates, keyed by `(consuming node index, input slot)`. Cleared
     /// before every draw by `clear_shader_caches` (which `prepare_for_render` calls down the whole input
     /// chain), so it can never serve a value from a draw whose inputs or constants differ. [perf]
     realize_cache: RefCell<HashMap<(usize, usize), Rc<Realized>>>,
+    /// Where each effect input's intermediate sits in its atlas for this draw (the planner's shelf slot,
+    /// [`super::plan::apply`]); `None` (or past the end) at the atlas origin or in a texture of its own.
+    slots_at: RefCell<Vec<Option<[i32; 2]>>>,
+    /// Where the graph output's effect-space pixels sit in the render target its last pass writes (the device pixel of
+    /// the effect's origin, the image brush's or the atlas's place), as the plan lays it out; `None` when unplanned.
+    out_at: core::cell::Cell<Option<[i32; 2]>>,
+    /// The size of that render target when it is the draw's own target ([`super::plan::OUT_RT`]).
+    out_rt: core::cell::Cell<Option<[f32; 2]>>,
 }
 
 /// A node handle returned by `add_node` / the `EffectContext` factories.
@@ -787,7 +928,7 @@ pub struct NodeId(usize);
 
 impl TransformGraph {
     fn new(input_count: u32) -> Self {
-        TransformGraph { input_count, nodes: Vec::new(), output: None, render_precision: core::cell::Cell::new(1), realize_cache: RefCell::new(HashMap::new()) }
+        TransformGraph { input_count, nodes: Vec::new(), output: None, render_precision: core::cell::Cell::new(1), float_dest: core::cell::Cell::new(false), realize_cache: RefCell::new(HashMap::new()), slots_at: RefCell::new(Vec::new()), out_at: core::cell::Cell::new(None), out_rt: core::cell::Cell::new(None) }
     }
 
     /// `GetInputCount`: the effect input count passed into the graph.
@@ -1000,8 +1141,7 @@ impl TransformGraph {
                 let mut dst = self.eval_slot(node, 0, inputs, x, y);
                 for s in 1..node.inputs.len() {
                     let src = self.eval_slot(node, s, inputs, x, y);
-                    let (sf, df) = composite_factors(*mode, src[3], dst[3]);
-                    dst = core::array::from_fn(|c| sf * src[c] + df * dst[c]);
+                    dst = composite_px(*mode, src, dst);
                 }
                 dst
             }
@@ -1018,13 +1158,13 @@ impl TransformGraph {
             // (`.xy`; see shader.rs). A tap on the current pixel centre is the 1:1 point-pull (simple
             // input, or a neighbourhood's centre); any other tap (a complex input's neighbourhood
             // read, `SampleInputAtOffset/AtPosition`) is WARP's fixed-point bilinear over the slot's
-            // 8bpc texels. Inside the slot's bounds a texel is the input's own pixel. Past them, native
-            // pads the realized input with transparent on each side where the transform's requested
-            // input rect reaches past the bounds (an inflated or infinite request, ComputeSharp's
-            // complex input) and edge-extends (clamps) on a side where it does not (the 1:1 identity).
-            // ponytail: the request is taken for the node's whole output rect, not the drawn region
-            // (a clipped draw whose request stops short of a bounds edge would still pad there), and an
-            // identity request always clamps (a smaller input under a larger union is unprobed).
+            // 8bpc texels. Inside the slot's bounds a texel is the input's own pixel. An intermediate
+            // past the rect it is realized over follows its atlas (see `atlased` below). A bitmap, or a
+            // Border over one, is padded transparent on each side where the transform's requested input
+            // rect reaches past the bounds (an inflated or infinite request, ComputeSharp's complex
+            // input) and edge-extends (clamps) on a side where it does not (the 1:1 identity).
+            // ponytail: there the request is taken for the node's whole output rect, not the drawn
+            // region (a clipped draw whose request stops short of a bounds edge would still pad there).
             NodeKind::Shader(sn, textures) => {
                 // A shared cell: the app may bind a texture after the graph is built (ComputeSharp's
                 // resource texture manager binds when its property is set, after SetDrawInfo).
@@ -1035,14 +1175,46 @@ impl TransformGraph {
                 // every pixel: both are fixed for the draw, so a shader evaluated at every pixel of a layer
                 // no longer re-walks the input bounds and re-allocates these per pixel. `fill_inputs` and
                 // the sample closure both divide by the dim, so the shader's coordinate and the sampler agree.
+                // The pass draws this node's need within its output: the quad its texcoords are set up on.
+                let q = self.request_rect(node, [0; 4], inputs);
+                let bounded = q.r > q.l && q.b > q.t && (q.r as i64 - q.l as i64) < 1 << 20 && (q.b as i64 - q.t as i64) < 1 << 20;
+                sn.set_quad(bounded.then_some([q.l, q.t, q.r, q.b]));
+                // Its texcoord planes are fitted where the pass draws them: the output's place in its render target.
+                let output = matches!(self.output, Some(Ref::Node(m)) if m == n);
+                sn.set_origin(if output { self.out_at.get().unwrap_or([0, 0]) } else { [0, 0] });
+                sn.set_rt(if output && self.out_at.get().is_some() { self.out_rt.get() } else { None });
                 sn.ensure_draw_inputs(sn.input_count() as usize, |i| {
-                    let b = self.bounds_slot(node, i, inputs);
+                    // A Border folded over a bitmap is the bitmap's own texture read through the edge modes, so its
+                    // texcoords run over the bitmap (VM: a constant normalized offset through a CLAMP Border moves by
+                    // the bitmap's size, not the drawn rect's).
+                    let folded = if sn.is_simple(i as u32) { None } else { self.folded_border_bitmap(node, i, inputs) };
+                    let b = if sn.is_simple(i as u32) { self.sampled_bounds(node, i, sn.reach(i), inputs) } else { folded.unwrap_or_else(|| self.sampled_rect(node, i, sn.reach(i), inputs)) };
                     let rect = [b.l, b.t, b.r, b.b];
                     // A simple input point-pulls at the device pixel (no texcoord normalization), and its
                     // `MapOutputRectToInputRects` may be infinite — which `slot_norm_dims` must not be
                     // handed (the content subtraction would overflow). A complex input normalizes by its
                     // realized texture size.
-                    let dim = if sn.is_simple(i as u32) { (1.0, 1.0) } else { self.slot_norm_dims(rect, self.slot_is_bitmap(node, i, inputs)) };
+                    let dim = if sn.is_simple(i as u32) { (1.0, 1.0) } else { self.slot_norm_dims(rect, folded.is_some() || self.slot_is_bitmap(node, i, inputs)) };
+                    // A CACHED input sits centred in a texture of its own, the next power of two past its size and a
+                    // transparent pixel each side, 128 px at least (VM: a 48×36 cached Opacity read through a 1.3× texcoord
+                    // scale reads as from texel (40, 46), a 200×150 one from (28, 53), a 127×129 one from (64, 63)).
+                    let rect = if !sn.is_simple(i as u32) && folded.is_none() && slot_is_cached(node, i, inputs) {
+                        let pad = |n: i32| (((n.max(0) + 2) as u32).next_power_of_two().max(128) as i32 - n) / 2;
+                        [rect[0] - pad(rect[2] - rect[0]), rect[1] - pad(rect[3] - rect[1]), rect[2], rect[3]]
+                    } else {
+                        rect
+                    };
+                    // An intermediate past the first one of the batch sits further into the shared atlas: its texcoords
+                    // run from that slot (VM: a 1.3x-scaled tap of the second 216² request of a batch reads as from
+                    // atlas x 216). A tap left of or above the rect then reads its input there, where native reads the
+                    // slot before it.
+                    let at = self.slots_at.borrow().get(i as usize).copied().flatten();
+                    let rect = match at {
+                        Some([sx, sy]) if !sn.is_simple(i as u32) && folded.is_none() && !self.slot_is_bitmap(node, i, inputs) && !slot_is_cached(node, i, inputs) => {
+                            [rect[0] - sx, rect[1] - sy, rect[2], rect[3]]
+                        }
+                        _ => rect,
+                    };
                     (rect, dim)
                 });
                 let di = sn.draw_inputs();
@@ -1074,13 +1246,23 @@ impl TransformGraph {
                     // at the sampler's `u·dim` scale (the rect/bitmap texture unit the custom `Sample`
                     // compiles to).
                     let (dim_x, dim_y) = input_dims[i as usize];
-                    // The 1:1 identity tap (shader samples the current pixel's own normalized centre):
-                    // point-pull, precision-exact. Checked FIRST — against the slot-indexed cached planes,
+                    // The 1:1 identity tap (shader samples the current pixel's own normalized centre) under a POINT
+                    // sampler: point-pull, precision-exact. Checked FIRST — against the slot-indexed cached planes,
                     // so it costs a few mults and never walks the input bounds — the lazy path the
-                    // pre-normalization code took, which a many-tap or whole-layer shader depends on.
-                    let id = super::shader::eval_input_texcoord(&sn.planes_for(i, rect, (dim_x, dim_y)), rect, px, py);
-                    if coord[0] == id[0] && coord[1] == id[1] {
-                        return super::quantize_to(prec, self.eval_slot(node, i as usize, inputs, x, y));
+                    // pre-normalization code took, which a many-tap or whole-layer shader depends on. A LINEAR
+                    // sampler reads it as any tap: the fitted plane can put it an ULP below the texel centre, where
+                    // WARP blends in the neighbour (VM: a 0/255 checker read through an identity LINEAR shader).
+                    let id = super::shader::eval_input_texcoord(&sn.planes_for(i, rect, (dim_x, dim_y)), sn.quad_or(rect), px, py, sn.origin());
+                    // An intermediate sits at its atlas's origin over the requested rect ([`Self::sampled_rect`]),
+                    // read through a clamping sampler: a tap past the rect's left or top edge clamps to it, one
+                    // past its right or bottom edge reads the atlas's empty texels, transparent (VM: a median of
+                    // radius 10 requesting 0 or 2 px of an intermediate, from a bitmap, a Border over one or an
+                    // intermediate under a Border, smaller or larger than the target, drawn at an offset). What
+                    // feeds it is drawn for that rect, so a shader upstream realizes its own input around it.
+                    let atlased = !self.slot_is_bitmap(node, i as usize, inputs) && !self.slot_is_folded_border(node, i as usize, inputs);
+                    let need = atlased.then_some((Rect { l: rect[0], t: rect[1], r: rect[2], b: rect[3] }, asked_infinitely(sn.reach(i as usize))));
+                    if coord[0] == id[0] && coord[1] == id[1] && !sn.mag_linear() {
+                        return super::quantize_to(prec, under_need(need, || self.eval_slot(node, i as usize, inputs, x, y)));
                     }
                     // A non-centre tap — a shader-COMPUTED/displaced sample coordinate (the identity centre
                     // tap is point-pulled above). WARP's texture unit addresses `texel =
@@ -1093,40 +1275,62 @@ impl TransformGraph {
                     if br <= bl || bb <= bt {
                         return [0.0; 4];
                     }
-                    let (lo_x, hi_x, lo_y, hi_y) = (bl, br - 1, bt, bb - 1);
+                    // A folded Border's taps go through its own edge modes at any distance, unclamped; asked for only its
+                    // bitmap, it is dropped and the bitmap clamps.
+                    let folded_bm = self.folded_border_bitmap(node, i as usize, inputs);
+                    let folded = folded_bm.is_some();
+                    let (lo_x, hi_x, lo_y, hi_y) = match folded_bm {
+                        Some(b) => {
+                            let q = self.request_rect(node, sn.reach(i as usize), inputs);
+                            if q.l >= b.l && q.t >= b.t && q.r <= b.r && q.b <= b.b { (b.l, b.r - 1, b.t, b.b - 1) } else { (i32::MIN, i32::MAX, i32::MIN, i32::MAX) }
+                        }
+                        None => (bl, br - 1, bt, bb - 1),
+                    };
                     // The requested rect: this node's output rect (its 1:1 bounds) grown by the reach.
                     let out = (0..node.inputs.len()).map(|s| self.bounds_slot(node, s, inputs)).reduce(Rect::union).unwrap_or(INF);
                     let [rl, rt, rr, rb] = sn.reach(i as usize);
+                    // Padding follows the input's own bounds: a side running to infinity (a Border) never pads,
+                    // its taps past the sampled rect clamping to it ([`Self::sampled_bounds`]).
+                    let tb = self.bounds_slot(node, i as usize, inputs);
                     let pad = [
-                        rl > 0 && out.l.saturating_sub(rl) < bl,
-                        rt > 0 && out.t.saturating_sub(rt) < bt,
-                        rr > 0 && out.r.saturating_add(rr) > br,
-                        rb > 0 && out.b.saturating_add(rb) > bb,
+                        rl > 0 && out.l.saturating_sub(rl) < tb.l,
+                        rt > 0 && out.t.saturating_sub(rt) < tb.t,
+                        rr > 0 && out.r.saturating_add(rr) > tb.r,
+                        rb > 0 && out.b.saturating_add(rb) > tb.b,
                     ];
-                    let clear = |tx: i32, ty: i32| (pad[0] && tx < lo_x) || (pad[2] && tx > hi_x) || (pad[1] && ty < lo_y) || (pad[3] && ty > hi_y);
-                    let (cx, cy) = (coord[0] * dim_x, coord[1] * dim_y);
-                    // WARP's `Sample` floors the Q8 sub-texel address on a power-of-two realized texture
-                    // dimension and rounds (cvtps2dq) any other — per axis (the built-in resample/cubic
-                    // paths' rule). A direct **bitmap** input is realized at content, so a non-pow2 content
-                    // dim rounds (VM-grounded byte-exact on a 24-px bitmap). An **intermediate** is in a
-                    // power-of-two atlas, so it always floors — this keeps PdnV5 Ripple / Wavey (which
-                    // sample a realized `EI-Effect` intermediate) byte-exact, as 04ee8129 did.
-                    let is_bm = self.slot_is_bitmap(node, i as usize, inputs);
-                    let (rx, ry) = if is_bm {
-                        (!((br - bl) as u32).is_power_of_two(), !((bb - bt) as u32).is_power_of_two())
-                    } else {
-                        (false, false)
+                    // A side the transform asks infinitely far realizes past the input's bounds there, transparent, so
+                    // a tap beyond reads nothing instead of clamping (VM: a box of radius 8 asking an infinite rect of an
+                    // Opacity over a bitmap fades its left and top 8 px as it does its bottom).
+                    let (clo_x, clo_y) = (if rl == i32::MAX { i32::MIN } else { lo_x }, if rt == i32::MAX { i32::MIN } else { lo_y });
+                    let clear = |tx: i32, ty: i32| {
+                        if atlased {
+                            return tx > hi_x || ty > hi_y || !tb.contains(tx.max(clo_x), ty.max(clo_y));
+                        }
+                        (pad[0] && tx < lo_x) || (pad[2] && tx > hi_x) || (pad[1] && ty < lo_y) || (pad[3] && ty > hi_y)
                     };
+                    let (cx, cy) = (coord[0] * dim_x, coord[1] * dim_y);
+                    // WARP's `Sample` floors the Q8 sub-texel address on a texture that is a power of two in both
+                    // dimensions. On any other it rounds (cvtps2dq) the row address, and the column address too
+                    // unless the width is a power of two (VM: a +0.3/+0.6-texel tap of 24×64, 40×32 and 48×64
+                    // bitmaps rounds both, of 64×24, 64×48 and 32×40 ones floors x and rounds y, of 32² floors both,
+                    // into 8-bit and float targets alike; r29b 41072 402 px ±1 to 5). A direct **bitmap** input
+                    // is realized at content size. An **intermediate** is in a power-of-two atlas, so it always
+                    // floors — this keeps PdnV5 Ripple / Wavey (which sample a realized `EI-Effect` intermediate)
+                    // byte-exact, as 04ee8129 did.
+                    // A Border folded over an intermediate addresses as an intermediate does, floored (VM: rounded as a bitmap is, 1524 px ±1).
+                    let is_bm = (folded && self.folded_over_bitmap(node, i as usize, inputs)) || self.slot_is_bitmap(node, i as usize, inputs);
+                    let (tw, th) = ((br - bl) as u32, (bb - bt) as u32);
+                    let (rx, ry) = if is_bm && !(tw.is_power_of_two() && th.is_power_of_two()) { (!tw.is_power_of_two(), true) } else { (false, false) };
                     // Realize this input's output region once per draw so the neighbourhood taps below
                     // read a buffer instead of re-evaluating the upstream subgraph per tap (collapses a
                     // sampling chain from O(reach^depth) to O(reach·depth)); `fetch` reads the realized
                     // pixel, or re-evaluates on the fall-back when the region is too big to realize. The
                     // clamp is the input's extend (HARD): taps the `clear` guard did not zero land inside
                     // `[lo, hi]`, so the realized rect (= these bounds) always covers them. [perf]
-                    let realized = self.realized_slot(n, i as usize, node, inputs, Rect { l: bl, t: bt, r: br, b: bb });
+                    let realized = if folded { None } else { under_need(need, || self.realized_slot(n, i as usize, node, inputs, Rect { l: bl, t: bt, r: br, b: bb })) };
                     let fetch = |dx: i32, dy: i32| match &realized {
                         Some(r) => r.get(dx.clamp(lo_x, hi_x), dy.clamp(lo_y, hi_y)),
-                        None => self.eval_slot(node, i as usize, inputs, dx.clamp(lo_x, hi_x), dy.clamp(lo_y, hi_y)),
+                        None => under_need(need, || self.eval_slot(node, i as usize, inputs, dx.clamp(lo_x, hi_x), dy.clamp(lo_y, hi_y))),
                     };
                     if !sn.mag_linear() {
                         // POINT sampler (the `MIN_MAG_MIP_POINT` effect default): fetch the single texel
@@ -1141,15 +1345,25 @@ impl TransformGraph {
                     }
                     if super::prec_rank(prec) == 1 {
                         // 8bpc: WARP's fixed-point bilinear over the UNORM8 intermediate (byte texels),
-                        // Q8 address floored on a pow2 dim, rounded otherwise (`rx`/`ry`).
+                        // Q8 address floored on a pow2 dim, rounded otherwise (`rx`/`ry`). A pure-copy shader drawing
+                        // into an 8-bit surface truncates the blend to the byte; any other shader takes it as a float
+                        // ([`crate::effects::sample::sample_linear_yfirst`]). A pure copy into a float surface keeps
+                        // the same y-first value·128 lerp untruncated (VM: a sub-texel tap of an 8-bit bitmap into an f32
+                        // target; r29 40123 40153 and r29b 41002 41081, a fractional-offset copy, bit-exact where an
+                        // exact-sum lerp was one value·128 step off at a third of the samples).
+                        // ponytail: "into a float surface" is this graph's output in the effect drawn into a
+                        // float target or a graph rendering above 8bpc; a pass-through over the drawn effect
+                        // (which Direct2D drops, so the shader still writes the target) is not followed.
                         let q8 = |p: [f32; 4]| p.map(|c| (c * 255.0).round_ties_even().clamp(0.0, 255.0) as i32);
-                        crate::effects::sample::sample_linear_sel(cx, cy, rx, ry, |tx, ty| {
+                        let float_dest = (self.float_dest.get() && matches!(self.output, Some(Ref::Node(m)) if m == n)) || super::prec_rank(self.render_precision.get()) > 1;
+                        let texel = |tx: i32, ty: i32| {
                             let (dx, dy) = (bl + tx, bt + ty);
                             if clear(dx, dy) {
                                 return [0; 4];
                             }
                             q8(fetch(dx, dy))
-                        })
+                        };
+                        crate::effects::sample::sample_linear_yfirst(cx, cy, rx, ry, sn.is_copy() && !float_dest, texel)
                     } else {
                         // Higher precision: float bilinear over the precision-quantised intermediate,
                         // same per-axis pow2-floor / non-pow2-round Q8 address as the 8bpc path.
@@ -1194,16 +1408,139 @@ impl TransformGraph {
         }
     }
 
+    /// The device rect a shader input is sampled over: its bounds, cut where they run to infinity (a
+    /// Border, a generator) to the draw viewport grown by the transform's requested reach on that side,
+    /// or to the viewport edge itself where the request is infinite too. Native realizes the requested
+    /// input rect, which is finite, and samples its intermediate edge-clamped past it, so a CLAMP Border
+    /// input reads the same whatever that rect is (VM: a median pixel shader over a CLAMP Border with an
+    /// input reach of 0, 10, 11 and infinite, all alike; Koh's Median Filter). Normalized as infinite, the
+    /// rect wrapped to a 1×1 texture and every tap read one texel.
+    fn sampled_bounds(&self, node: &NodeDef, slot: usize, reach: [i32; 4], inputs: &[Input]) -> Rect {
+        const FAR: i32 = 1 << 30;
+        let b = self.bounds_slot(node, slot, inputs);
+        if b.l > -FAR && b.t > -FAR && b.r < FAR && b.b < FAR {
+            return b;
+        }
+        let vp = super::DRAW_VIEWPORT.with(|v| v.get()).unwrap_or(Rect { l: -1024, t: -1024, r: 1024, b: 1024 });
+        let lo = |bound: i32, edge: i32, grow: i32| if bound > -FAR { bound } else { Some(edge.saturating_sub(grow)).filter(|v| *v > -FAR).unwrap_or(edge).max(bound) };
+        let hi = |bound: i32, edge: i32, grow: i32| if bound < FAR { bound } else { Some(edge.saturating_add(grow)).filter(|v| *v < FAR).unwrap_or(edge).min(bound) };
+        Rect { l: lo(b.l, vp.l, reach[0]), t: lo(b.t, vp.t, reach[1]), r: hi(b.r, vp.r, reach[2]), b: hi(b.b, vp.b, reach[3]) }
+    }
+
+    /// The device rect a complex input is realized over. Native realizes an intermediate over the rect
+    /// the transform requests, the drawn part of the node's output grown by the reach, transparent where
+    /// that passes the input's bounds. The drawn part is the draw viewport, or the rect a reaching shader
+    /// downstream realizes this one's output over ([`under_need`]). A bitmap is read in place and a Border
+    /// over one folds into the sampler, so those, and an infinite request, keep [`Self::sampled_bounds`].
+    /// ponytail: an effect two consumers read is realized for the first one's rect; take the union when
+    /// a graph's consumers ask different rects of one shader.
+    fn sampled_rect(&self, node: &NodeDef, slot: usize, reach: [i32; 4], inputs: &[Input]) -> Rect {
+        if self.slot_is_bitmap(node, slot, inputs) || self.slot_is_folded_border(node, slot, inputs) {
+            return self.sampled_bounds(node, slot, reach, inputs);
+        }
+        // A CACHED input is realized over its whole output bounds, whatever this draw asks of it (VM: a cached
+        // 600-wide Opacity read through a constant normalized offset reads as from its whole width in a clipped draw).
+        if slot_is_cached(node, slot, inputs) {
+            return self.sampled_bounds(node, slot, reach, inputs);
+        }
+        let inf = asked_infinitely(reach);
+        let q = self.request_rect(node, reach, inputs);
+        if inf.contains(&true) {
+            // Asked infinitely, an intermediate is realized over its bounds and one transparent pixel past each side asked
+            // infinitely (VM: a 1.3x-scaled tap of one lands as from an origin a pixel up and left of its bounds).
+            let b = self.sampled_bounds(node, slot, reach, inputs);
+            return Rect {
+                l: if inf[0] { b.l.saturating_sub(1) } else { q.l },
+                t: if inf[1] { b.t.saturating_sub(1) } else { q.t },
+                r: if inf[2] { b.r.saturating_add(1) } else { q.r },
+                b: if inf[3] { b.b.saturating_add(1) } else { q.b },
+            };
+        }
+        // An input is realized over what the shader can read of it, its bounds grown by the reach, cut to the request
+        // (VM: a 16² input under a 10-px reach drawn 200 wide takes a 26-px atlas slot, a 40-wide one under 100 px 140).
+        let b = self.bounds_slot(node, slot, inputs);
+        let q = q.intersect(Rect { l: b.l.saturating_sub(reach[0]), t: b.t.saturating_sub(reach[1]), r: b.r.saturating_add(reach[2]), b: b.b.saturating_add(reach[3]) });
+        if CACHED_RENDER.with(|v| v.get()) {
+            let b = self.sampled_bounds(node, slot, reach, inputs);
+            return q.intersect(Rect { l: b.l.saturating_sub(1), t: b.t.saturating_sub(1), r: b.r.saturating_add(1), b: b.b.saturating_add(1) });
+        }
+        q
+    }
+
+    /// The bounds of the bitmap under a Border folded into this slot's sampler ([`Self::slot_is_folded_border`]): the shader
+    /// reads the bitmap's own texture, through the Border's edge modes or, when the request stays inside the bitmap,
+    /// with the Border dropped and the texture clamped (VM DDI: a WRAP Border asked for more than its bitmap draws once,
+    /// sampling the bitmap with WRAP addressing at 1/size texcoords; asked for only its bitmap, with CLAMP).
+    fn folded_border_bitmap(&self, node: &NodeDef, slot: usize, inputs: &[Input]) -> Option<Rect> {
+        if !self.slot_is_folded_border(node, slot, inputs) {
+            return None;
+        }
+        match node.inputs.get(slot).and_then(|s| *s) {
+            Some(Ref::EffectInput(i)) => match inputs.get(i as usize).map(peel) {
+                Some(Input::Effect(e)) => e.0.borrow().inputs.first().map(input_bounds),
+                _ => None,
+            },
+            Some(Ref::Node(n)) => Some(self.bounds_slot(&self.nodes[n], 0, inputs)),
+            None => None,
+        }
+    }
+
+    /// Whether the Border folded into this slot clamps on both axes.
+    fn folded_border_clamps(&self, node: &NodeDef, slot: usize, inputs: &[Input]) -> bool {
+        match node.inputs.get(slot).and_then(|s| *s) {
+            Some(Ref::EffectInput(i)) => matches!(inputs.get(i as usize).map(peel), Some(Input::Effect(e)) if e.get_u32(0, 0) == 0 && e.get_u32(1, 0) == 0),
+            Some(Ref::Node(n)) => matches!(self.nodes[n].kind, NodeKind::Border(0, 0)),
+            None => false,
+        }
+    }
+
+    /// The rect a complex input slot is asked for: the drawn part of the node's output (the draw viewport, or the rect a
+    /// reaching consumer realizes it over) grown by the reach. Empty when nothing is drawn.
+    fn request_rect(&self, node: &NodeDef, reach: [i32; 4], inputs: &[Input]) -> Rect {
+        let out = (0..node.inputs.len()).map(|s| self.bounds_slot(node, s, inputs)).reduce(Rect::union).unwrap_or(INF);
+        let need = super::DRAW_VIEWPORT.with(|v| v.get()).map_or(out, |v| v.intersect(out));
+        if need.r <= need.l || need.b <= need.t {
+            return Rect { l: 0, t: 0, r: 0, b: 0 };
+        }
+        Rect { l: need.l.saturating_sub(reach[0]), t: need.t.saturating_sub(reach[1]), r: need.r.saturating_add(reach[2]), b: need.b.saturating_add(reach[3]) }
+    }
+
+    /// Whether a shader input slot is read through a Border Direct2D folds into the sampler: one over a bitmap, or
+    /// one over a finite intermediate asked an infinite rect (VM: a box asking infinitely of a CLAMP Border over a
+    /// Premultiply reads clamped texels past the target's edge). A Border over an intermediate asked a finite rect
+    /// is realized like any intermediate.
+    fn slot_is_folded_border(&self, node: &NodeDef, slot: usize, inputs: &[Input]) -> bool {
+        // A CACHED shader's render folds it too (VM: its 1.3x-scaled tap reads the Border's 48×36 input from its corner).
+        // ponytail: folded whatever the request; capture one that stays inside the Border's input to pin that case.
+        let inf = matches!(&node.kind, NodeKind::Shader(sn, _) if !sn.is_simple(slot as u32) && (sn.reach(slot).contains(&i32::MAX) || CACHED_RENDER.with(|v| v.get())));
+        let finite = |b: Rect| b.l != i32::MIN && b.t != i32::MIN && b.r != i32::MAX && b.b != i32::MAX;
+        match node.inputs.get(slot).and_then(|s| *s) {
+            Some(Ref::EffectInput(i)) => matches!(inputs.get(i as usize).map(peel), Some(Input::Effect(e)) if { let d = e.0.borrow(); d.kind == Kind::Border && d.inputs.first().is_some_and(|b| bitmap_through(b) || (inf && finite(input_bounds(b)))) }),
+            Some(Ref::Node(n)) => matches!(self.nodes[n].kind, NodeKind::Border(..)) && (self.slot_is_bitmap(&self.nodes[n], 0, inputs) || (inf && finite(self.bounds_slot(&self.nodes[n], 0, inputs)))),
+            None => false,
+        }
+    }
+
+    /// Whether the input under a folded Border is a bitmap (vs an intermediate).
+    fn folded_over_bitmap(&self, node: &NodeDef, slot: usize, inputs: &[Input]) -> bool {
+        match node.inputs.get(slot).and_then(|s| *s) {
+            Some(Ref::EffectInput(i)) => matches!(inputs.get(i as usize).map(peel), Some(Input::Effect(e)) if e.0.borrow().inputs.first().is_some_and(bitmap_through)),
+            Some(Ref::Node(n)) => self.slot_is_bitmap(&self.nodes[n], 0, inputs),
+            None => false,
+        }
+    }
+
     fn bounds_slot(&self, node: &NodeDef, slot: usize, inputs: &[Input]) -> Rect {
         node.inputs.get(slot).and_then(|s| *s).map_or(INF, |r| self.bounds_ref(r, inputs))
     }
 
-    /// Whether a shader input slot is a direct **bitmap** (vs an intermediate Direct2D realizes — a
-    /// nested effect's output, a command list, or another transform node). Keys the realization: a
-    /// bitmap is realized at its **content** size, an intermediate into a **power-of-two atlas** (the
-    /// same split the built-in `Scale`/resample paths make — see [`effects::mod`] `Kind::Scale`).
+    /// Whether a shader input slot is a **bitmap**, directly or through effects Direct2D drops as pass-throughs
+    /// ([`bitmap_through`]), vs an intermediate it realizes (a nested effect's output, a command list, or another
+    /// transform node). Keys the realization: a bitmap is sampled in place at its **content** size, an intermediate
+    /// from a **power-of-two atlas** (the same split the built-in `Scale`/resample paths make — see
+    /// [`effects::mod`] `Kind::Scale`).
     fn slot_is_bitmap(&self, node: &NodeDef, slot: usize, inputs: &[Input]) -> bool {
-        matches!(node.inputs.get(slot).and_then(|s| *s), Some(Ref::EffectInput(i)) if matches!(inputs.get(i as usize), Some(Input::Bitmap(_))))
+        matches!(node.inputs.get(slot).and_then(|s| *s), Some(Ref::EffectInput(i)) if inputs.get(i as usize).is_some_and(bitmap_through))
     }
 
     fn slot_norm_dims(&self, rect: [i32; 4], is_bitmap: bool) -> (f32, f32) {
@@ -1216,7 +1553,16 @@ impl TransformGraph {
         // `uv·pow2`). For a real displacement effect the shader scales its offset by the D2D-provided
         // `1/dim` (TEXCOORD0.zw) so the dim cancels and only the sub-texel Q8 rounding matters; the
         // rounding (floor on a pow2 dim, cvtps2dq-round otherwise) is chosen in the `Sample` call below.
-        if is_bitmap { (w as f32, h as f32) } else { (w.next_power_of_two() as f32, h.next_power_of_two() as f32) }
+        // An intermediate that fits sits in Direct2D's 512×512 atlas and is normalized by it (VM DDI: a 72×60 region read
+        // at zw = 1/512; a shader adding a constant normalized offset lands on the atlas's empty texels).
+        // ponytail: a region past 512 keeps the power of two of its size; capture an unatlased one to pin it.
+        if is_bitmap {
+            (w as f32, h as f32)
+        } else if w <= 512 && h <= 512 {
+            (512.0, 512.0)
+        } else {
+            (w.next_power_of_two() as f32, h.next_power_of_two() as f32)
+        }
     }
 
     /// Buffer precision of the source feeding `slot` — so a shader input is realised at its upstream
@@ -1588,7 +1934,9 @@ pub trait EffectImpl {
     /// `PrepareForRender`, which re-pushes its pixel-shader constant buffer through
     /// `SetPixelShaderConstantBuffer` — so a constant set AFTER `Initialize` (e.g. ComputeSharp's
     /// `Buffer` property) reaches the shader for this draw rather than the value baked at build. [G2]
-    fn prepare_for_render(&self) {}
+    fn prepare_for_render(&self) -> Result<(), HRESULT> {
+        Ok(())
+    }
     /// Deliver a `SetValue` for author property `name` to the effect's own state (native routes it
     /// through the property's `D2D1_PROPERTY_BINDING` set-function). Default no-op: a built-from-
     /// properties effect reads its values from the graph rebuild instead. The COM bridge overrides it
@@ -1650,6 +1998,54 @@ impl CustomState {
 
     /// `Some(n)` when the transform graph is one pixel shader over effect inputs `0..n` in order: a single draw
     /// for Direct2D's intermediate planning.
+    /// What a single-shader graph asks of each effect input for a draw asking `need` of it: a complex input's request
+    /// ([`TransformGraph::sampled_rect`]), `None` for a simple input, a bitmap or a folded Border, none of which is an
+    /// intermediate of its own here. `cached`: the shader renders as a CACHED effect ([`cached_render`]).
+    pub(super) fn input_requests(&self, inputs: &[Input], need: Rect, cached: bool) -> Option<Vec<Option<Rect>>> {
+        self.single_shader()?;
+        let g = &self.graph;
+        let n = g.nodes.iter().position(|n| !n.removed)?;
+        let node = &g.nodes[n];
+        let NodeKind::Shader(sn, _) = &node.kind else { return None };
+        let ask = || {
+            (0..sn.input_count() as usize)
+                .map(|i| {
+                    if g.slot_is_bitmap(node, i, inputs) || g.slot_is_folded_border(node, i, inputs) || slot_is_cached(node, i, inputs) {
+                        return None;
+                    }
+                    // A simple input is asked the shader's own output rect, 1:1 (VM DDI: Koh Relief's three-input shader
+                    // reads its Border input over exactly the drawn 128²).
+                    Some(if sn.is_simple(i as u32) { g.request_rect(node, [0; 4], inputs) } else { g.sampled_rect(node, i, sn.reach(i), inputs) })
+                })
+                .collect()
+        };
+        let prev = super::DRAW_VIEWPORT.with(|v| v.replace(Some(need)));
+        let r = if cached { cached_render(ask) } else { ask() };
+        super::DRAW_VIEWPORT.with(|v| v.set(prev));
+        Some(r)
+    }
+
+    /// Set where the graph output's pixels sit in the render target its last pass writes ([`TransformGraph::out_at`]);
+    /// whether it changed.
+    pub(super) fn set_out_at(&self, at: Option<[i32; 2]>) -> bool {
+        self.graph.out_at.replace(at) != at
+    }
+
+    /// Set the size of the render target the graph output is drawn onto ([`TransformGraph::out_rt`]).
+    pub(super) fn set_out_rt(&self, rt: Option<[f32; 2]>) {
+        self.graph.out_rt.set(rt);
+    }
+
+    /// Set where each effect input's intermediate sits in its atlas ([`TransformGraph::slots_at`]); whether it changed.
+    pub(super) fn set_slots_at(&self, at: Vec<Option<[i32; 2]>>) -> bool {
+        let mut cur = self.graph.slots_at.borrow_mut();
+        if *cur == at {
+            return false;
+        }
+        *cur = at;
+        true
+    }
+
     pub(super) fn single_shader(&self) -> Option<u32> {
         let mut live = self.graph.nodes.iter().enumerate().filter(|(_, n)| !n.removed);
         let (i, n) = live.next()?;
@@ -1674,9 +2070,9 @@ impl CustomState {
     ///
     /// Also drops every shader node's per-draw derivative-quad cache: this draw may bind a different
     /// constant buffer or inputs than the last, so a memoized quad must not survive into it.
-    pub(super) fn prepare_for_render(&self) {
-        self.imp.prepare_for_render();
+    pub(super) fn prepare_for_render(&self) -> Result<(), HRESULT> {
         self.graph.clear_shader_caches();
+        self.imp.prepare_for_render()
     }
 
     /// Deliver a `SetValue` for author property `name` to the effect's bound setter (see
@@ -1723,6 +2119,34 @@ impl CustomState {
         Ok(())
     }
 
+    /// Whether a shader of this effect asks an infinite rect of a complex input Direct2D would have to realize unbounded:
+    /// an intermediate with infinite bounds (VM: a box asking infinitely of a shader over a CLAMP Border fails
+    /// INTERMEDIATE_TOO_LARGE), or a WRAP or MIRROR Border folded over a bitmap or a finite intermediate (a CLAMP one
+    /// renders: VM, a box asking infinitely of a CLAMP Border over a Premultiply; WRAP and MIRROR fail).
+    pub(super) fn infinite_request_too_large(&self, inputs: &[Input]) -> bool {
+        let g = &self.graph;
+        g.nodes.iter().any(|node| {
+            let NodeKind::Shader(sn, _) = &node.kind else { return false };
+            (0..sn.input_count() as usize).any(|i| {
+                if sn.is_simple(i as u32) || !sn.reach(i).contains(&i32::MAX) || g.slot_is_bitmap(node, i, inputs) {
+                    return false;
+                }
+                if g.slot_is_folded_border(node, i, inputs) {
+                    return !g.folded_border_clamps(node, i, inputs);
+                }
+                let b = g.bounds_slot(node, i, inputs);
+                b.l == i32::MIN || b.t == i32::MIN || b.r == i32::MAX || b.b == i32::MAX
+            })
+        })
+    }
+
+    /// Whether a shader of this effect reads an input other than 1:1 (a neighbourhood or computed tap, or a
+    /// shader without Direct2D's linking metadata): Direct2D then draws it as a pass of its own, so its output
+    /// is an intermediate stored at the effect's precision, not a function linked into the effect reading it.
+    pub(super) fn draws_own_pass(&self) -> bool {
+        self.graph.nodes.iter().any(|n| matches!(&n.kind, NodeKind::Shader(sn, _) if (0..sn.input_count()).any(|i| !sn.is_simple(i))))
+    }
+
     pub(super) fn bounds(&self, inputs: &[Input]) -> Rect {
         match self.graph.output {
             Some(r) => self.graph.bounds_ref(r, inputs),
@@ -1730,10 +2154,11 @@ impl CustomState {
         }
     }
 
-    pub(super) fn eval(&self, inputs: &[Input], x: i32, y: i32, render_precision: u32) -> [f32; 4] {
+    pub(super) fn eval(&self, inputs: &[Input], x: i32, y: i32, render_precision: u32, float_dest: bool) -> [f32; 4] {
         // The drawing context's bufferPrecision governs this graph's shader-input realize; stash it so
         // the precision queries read it without threading it through every value-eval call.
         self.graph.render_precision.set(if render_precision == 0 { 1 } else { render_precision });
+        self.graph.float_dest.set(float_dest);
         match self.graph.output {
             Some(r) => self.graph.eval_ref(r, inputs, x, y),
             None => [0.0; 4],
@@ -1884,14 +2309,14 @@ impl crate::Factory {
 impl crate::DeviceContext {
     /// `ID2D1EffectContext1::CreateLookupTable3D` at the device-context level, for binding to a
     /// `LookupTable3D` effect via [`Effect::set_lookup_table`].
-    pub fn create_lookup_table3d(&self, extents: [u32; 3], data: Vec<[f32; 4]>) -> Result<Rc<Lut3d>, HRESULT> {
-        Lut3d::new(extents, data).map(Rc::new)
+    pub fn create_lookup_table3d(&self, extents: [u32; 3], data: Vec<[f32; 4]>, precision: u32) -> Result<Rc<Lut3d>, HRESULT> {
+        Lut3d::new(extents, data, precision).map(Rc::new)
     }
 }
 
 impl Effect {
     fn from_custom(dpi: (f32, f32), state: CustomState) -> Self {
-        Effect(Rc::new(RefCell::new(Data { kind: Kind::Custom, props: BTreeMap::new(), inputs: Vec::new(), dpi, lut: None, custom: Some(state), realized: None, realized_f: None, bounds_cache: std::cell::Cell::new(None), precision: None, render_precision: 1, render_fallback: 1, cms: None, histogram: None, vignette: RefCell::new(None), hdr: RefCell::new(None), place: Default::default(), store: None })))
+        Effect(Rc::new(RefCell::new(Data { kind: Kind::Custom, props: BTreeMap::new(), inputs: Vec::new(), dpi, lut: None, custom: Some(state), realized: None, realized_f: None, realized_f_vp: None, bounds_cache: std::cell::Cell::new(None), comp_prec: std::cell::Cell::new(None), precision: None, cached: false, render_precision: 1, render_fallback: 1, cms: None, histogram: None, vignette: RefCell::new(None), staged: RefCell::new(None), hdr: RefCell::new(None), place: Default::default(), store: None })))
     }
 
     /// Bind a 3D LUT (`ID2D1LookupTable3D`) to a `LookupTable3D` effect (its lookup table property).
@@ -2213,7 +2638,7 @@ mod tests {
         let data: Vec<[f32; 4]> = (0..8)
             .map(|f: usize| [(f >> 2 & 1) as f32, (f >> 1 & 1) as f32, (f & 1) as f32, 1.0])
             .collect();
-        let lut = Lut3d::new([2, 2, 2], data).unwrap();
+        let lut = Lut3d::new([2, 2, 2], data, 5).unwrap();
         let out = lut.sample([0.137, 0.039, 0.945, 1.0]);
         assert!(out[0] < 0.2 && out[2] > 0.9, "swap-rb cube must be identity, got {out:?}");
     }

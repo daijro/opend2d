@@ -7,7 +7,7 @@
 //! a multi-pass effect stores between its passes at the context precision ([`quantize_to`]). Inputs are
 //! read in their own format (BGRA8, R16 or R32 float), so a float source keeps its range.
 
-use super::filters::{blur_params, discrete_lookup, discrete_table, gaussian_weights, kernel_taps, LUMA, SHARP_G};
+use super::filters::{blur_params, discrete_lookup, discrete_table, gaussian_weights, kernel_taps, LUMA};
 use crate::bitmap::Bitmap;
 use crate::effects::{bitmap_texel, quantize_to};
 
@@ -121,7 +121,7 @@ fn gaussian_texel_weights(sigma: f32, support: f32) -> (Vec<f32>, i32) {
 /// resolution, their ideal limit; port them from [`super::filters`]' `blur_graph` when a float
 /// effect needs them.
 pub fn gaussian_blur(input: &Bitmap, sigma: f32, mode: u32, hard: bool, texture: bool, p: u32, place: &BlurPlace) -> FOut {
-    gaussian_blur_ex(input, [0, 0], sigma, mode, hard, texture, p, place, None).0
+    gaussian_blur_ex(input, [0, 0], sigma, mode, hard, texture, p, place, None, None, None, None).0
 }
 
 /// [`gaussian_blur`] of an input whose top-left sits at `org` in the effect's space, also giving what a HARD blur's
@@ -129,7 +129,12 @@ pub fn gaussian_blur(input: &Bitmap, sigma: f32, mode: u32, hard: bool, texture:
 /// instead of drawn from `input` by the border's copy. A HARD blur computes `place.need` of its output (all of it
 /// when unset), as Direct2D sizes its passes from the rect asked of it; the output's origin is relative to the input.
 #[allow(clippy::too_many_arguments)]
-pub fn gaussian_blur_ex(input: &Bitmap, org: [i32; 2], sigma: f32, mode: u32, hard: bool, texture: bool, p: u32, place: &BlurPlace, apron: Option<&FOut>) -> (FOut, Option<LastPass>) {
+/// `byte` is the 8-bit bitmap a direct bitmap `input` was converted from.
+#[allow(clippy::too_many_arguments)]
+/// `tint` multiplies the X pass's result by a colour before its store, as a Shadow's X pass does ([`shadow`]).
+#[allow(clippy::too_many_arguments)]
+/// `req` is the draw's request in input pixels ([`super::filters::Request`]), which lays a SOFT halving blur's passes out.
+pub fn gaussian_blur_ex(input: &Bitmap, org: [i32; 2], sigma: f32, mode: u32, hard: bool, texture: bool, p: u32, place: &BlurPlace, apron: Option<&FOut>, byte: Option<&Bitmap>, tint: Option<[f32; 4]>, req: Option<super::filters::Request>) -> (FOut, Option<LastPass>) {
     if sigma <= 0.0 {
         return (FOut::of(input), None);
     }
@@ -140,7 +145,9 @@ pub fn gaussian_blur_ex(input: &Bitmap, org: [i32; 2], sigma: f32, mode: u32, ha
         let bounds = [org[0], org[1], org[0] + src.w, org[1] + src.h];
         let r = hard_rects(bounds, blur_need(bounds, place.need), sigma, mode, texture).expect("σ > 0");
         let (mut out, last) = if sigma <= threshold {
-            hard_full(&src, &r, sigma, support, texture, p, place, apron)
+            // An 8-bit bitmap read directly goes through WARP's 8-bit bilinear, as the SOFT pass's does.
+            let byte = byte.filter(|b| texture && !crate::float::is_highp(b.format) && [b.width, b.height] == [input.width, input.height]);
+            hard_full(&src, &r, sigma, support, texture, p, place, apron, byte)
         } else if k / (sigma + c) >= 1.0 {
             hard_graph(src, true, &r, bounds, sigma, support, 0.5, p, place, apron)
         } else {
@@ -151,8 +158,19 @@ pub fn gaussian_blur_ex(input: &Bitmap, org: [i32; 2], sigma: f32, mode: u32, ha
         out.oy -= org[1];
         return (out, Some(last));
     }
+    // A request lays a SOFT halving blur's passes out, its pre-downscale too when the scale is below 1 (that one reads an
+    // 8-bit bitmap; any other input keeps the full-resolution stand-in below).
+    let s = (k / (sigma + c)).clamp(0.1, 1.0);
+    let byte8 = byte.filter(|b| !crate::float::is_highp(b.format) && [b.width, b.height] == [input.width, input.height]);
+    // An effect's output sits in a power-of-two atlas ([`super::filters::INPUT_TEXTURE`]).
+    let input_tex = super::filters::INPUT_TEXTURE.with(|c| c.get()).filter(|t| t.1).map(|(t, _)| t.map(|v| v as f32));
+    if let Some(q) = req.filter(|_| sigma > threshold && (s >= 1.0 || byte8.is_some() || input_tex.is_some())) {
+        let src = FOut::of(input);
+        let (r, px) = super::filters::soft_halving_request_f((&src.px, [src.ox, src.oy, src.w, src.h]), byte8, input_tex, &kernel_taps(sigma * s, support), s, msl, 0.5, q, tint, &|c| quantize_to(p, c));
+        return (FOut { w: r[2], h: r[3], ox: r[0], oy: r[1], px }, None);
+    }
     if sigma > threshold && k / (sigma + c) >= 1.0 {
-        return (soft_halving(input, sigma, support, p), None);
+        return (soft_halving(input, sigma, support, p, tint), None);
     }
     // ponytail: a SOFT σ whose scale k/(σ+c) is below 1 pre-downscales natively ([`super::filters`]'
     // `soft_downscaled`); this full-resolution blur stands in until that geometry is ported at float.
@@ -173,11 +191,27 @@ pub fn gaussian_blur_ex(input: &Bitmap, org: [i32; 2], sigma: f32, mode: u32, ha
     // constant (DC) HDR field blurs to 2.0000002 rather than native's exact 2.0 (precision-10).
     let taps = kernel_taps(sigma, support);
     let src = FOut::of(input);
+    // An 8-bit bitmap input is read by WARP's 8-bit bilinear, the value·128 lerp at each tap's address unpacked to float,
+    // where a float one lerps its texels (JIT of a QUALITY σ0.5 X pass of a 19x14 BGRA8 bitmap into a 16bpc atlas).
+    let byte = byte.filter(|b| !crate::float::is_highp(b.format) && [b.width, b.height] == [input.width, input.height])
+        .map(|b| crate::sampling::Texture { data: &b.premul_bgra, width: b.width, height: b.height });
+    let extend = match edge { Edge::Transparent => crate::sampling::Extend::Transparent, Edge::Clamp => crate::sampling::Extend::Clamp, Edge::Mirror => crate::sampling::Extend::Mirror };
     let mut xp = FOut::new(iw + 2 * r0, ih + 2 * r0, -r0, -r0);
     for jy in 0..xp.h {
         for jx in 0..xp.w {
             let (x, y) = (xp.ox + jx, xp.oy + jy);
-            xp.px[(jy * xp.w + jx) as usize] = quantize_to(p, tap_sum(&taps, |d| src.at(x + d, y, edge)));
+            let v = match &byte {
+                Some(t) => tap_sum_v128(&taps, |d| {
+                    // WARP's address of the tap's texcoord `(x + ½ + d)/n`, as the 8-bit blur forms it ([`super::filters`]).
+                    let n = t.width as f32;
+                    let u = (d * (1.0 / n) + (x as f32 + 0.5) * (1.0 / n)).clamp(-10.0, 10.0);
+                    let q = if t.width.is_power_of_two() { ((u * n - 0.5) * 256.0).floor() as i32 } else { (u.clamp(-1.0, 2.0) * (256.0 * n)).round_ties_even() as i32 - 128 };
+                    let v = t.bilinear_v128_all([extend; 2], (q >> 8, q & 0xff), (y, 0));
+                    [v[2], v[1], v[0], v[3]]
+                }),
+                None => tap_sum(&taps, |d| src.at(x + d, y, edge)),
+            };
+            xp.px[(jy * xp.w + jx) as usize] = quantize_to(p, tint.map_or(v, |t| t.map(|c| c * v[3])));
         }
     }
     let mut yp = FOut::new(xp.w, xp.h, xp.ox, xp.oy);
@@ -242,7 +276,7 @@ pub fn hard_rects(bounds: [i32; 4], need: [i32; 4], sigma: f32, mode: u32, textu
     if sigma <= 0.0 {
         return None;
     }
-    let (k, c, threshold, support, _) = blur_params(mode);
+    let (k, c, threshold, support, msl) = blur_params(mode);
     let realized = |r: [i32; 4]| (!texture).then_some(r);
     let [nl, nt, nr, nb] = need;
     if sigma <= threshold {
@@ -261,17 +295,44 @@ pub fn hard_rects(bounds: [i32; 4], need: [i32; 4], sigma: f32, mode: u32, textu
         return Some(HardRects { input: realized(apron), shrink: None, pre: None, x, y: Some(y), out: need });
     }
     let j = shrunk_image(bounds, s);
-    // What the shrink samples: the shrunk image mapped back through the scale as its vertex shader inverts it,
-    // `(s·j)/s²`, half a texel wider for the bilinear, rounded out.
-    let back = |v: i32| (s * v as f32) / (s * s);
-    let input = [
-        libm::floorf(back(j[0]) - 0.5) as i32,
-        libm::floorf(back(j[1]) - 0.5) as i32,
-        libm::ceilf(back(j[2]) + 0.5) as i32,
-        libm::ceilf(back(j[3]) + 0.5) as i32,
-    ];
+    // The shrunk texels the pre-downscale reads: its apron folded into the image, which repeats mirrored about its
+    // edges (all of it once the apron spans a full mirror period).
+    let reads = |k: usize| -> (i32, i32) {
+        let (lo, hi, a, b) = (j[k], j[k + 2], apron[k], apron[k + 2]);
+        let n = hi - lo;
+        if n <= 0 || b - a >= 2 * n { return (lo, hi); }
+        // A texel past an edge reads its mirror image about that edge, `2·edge − q − 1`.
+        let fold = |q: i32| {
+            let m = (q - lo).rem_euclid(2 * n);
+            lo + if m < n { m } else { 2 * n - 1 - m }
+        };
+        (a..b).map(fold).fold((hi, lo), |(l, h), q| (l.min(q), h.max(q + 1)))
+    };
+    let (rx, ry) = (reads(0), reads(1));
+    let read = [rx.0, ry.0, rx.1, ry.1];
+    // What the shrink samples: Direct2D's need for an axis-aligned scale, the read texels mapped back through the scale's
+    // adjugate, `(s·c)/s²`, grown by the filter's one texel, the low edge rounded half up and the high edge rounded up from
+    // half a texel in. A LINEAR shrink (SPEED) maps the texels' centres, a MULTI_SAMPLE_LINEAR one their edges (VM DDI of
+    // r30 42398: a SPEED shrink by 32/39 reading rows 1..15 of its image asks its input from row 1, realized from there).
+    let centre = if msl { 0.0 } else { 0.5 };
+    let back = |v: f32| (s * v) / (s * s);
+    let lo = |v: i32| {
+        let x = back(v as f32 + centre) - 1.0;
+        let r = x.round_ties_even();
+        (if r - x == -0.5 { r + 1.0 } else { r }) as i32
+    };
+    let hi = |v: i32| libm::ceilf((1.0 + back(v as f32 - centre)) - 0.5) as i32;
+    let input = [lo(read[0]), lo(read[1]), hi(read[2]), hi(read[3])];
     let split = split_apron(apron[2] - apron[0], apron[3] - apron[1], j[2] - j[0], j[3] - j[1]);
     Some(HardRects { input: realized(input), shrink: split.then_some(j), pre: Some(apron), x, y: Some(y), out: need })
+}
+
+/// The shrunk image a HARD blur's pre-downscale makes of an input over `bounds` (its output's bounds), or `None` when
+/// the blur does not pre-downscale.
+pub fn hard_shrunk(bounds: [i32; 4], sigma: f32, mode: u32) -> Option<[i32; 4]> {
+    let (k, c, threshold, _, _) = blur_params(mode);
+    let ratio = k / (sigma + c);
+    (sigma > threshold && ratio < 1.0).then(|| shrunk_image(bounds, ratio.clamp(0.1, 1.0)))
 }
 
 /// Whether a pre-downscale of `w × h` texels (apron included) over a `pw × ph` shrunk image is drawn in two passes:
@@ -315,7 +376,7 @@ fn edge_tex(e: [i32; 4], org: [i32; 2], inv: [f32; 2]) -> [f32; 4] {
 /// reach `rb = r + 2` (Y full-res) with a half-res near-side apron `ap = ⌊rb/2⌋`, transparent outside; the Y pass
 /// subsamples Y the same way; a LINEAR ×2 upscale (Y lerp, then X) over Direct2D's SOFT output span returns to device
 /// pixels at `(d + ½)·½ + ¼ + ap`. Each pass is the blur PS ([`tap_sum_at`]); intermediates store at precision `p`.
-fn soft_halving(input: &Bitmap, sigma: f32, support: f32, p: u32) -> FOut {
+fn soft_halving(input: &Bitmap, sigma: f32, support: f32, p: u32, tint: Option<[f32; 4]>) -> FOut {
     let taps = kernel_taps(sigma, support);
     let src = FOut::of(input);
     let (iw, ih) = (src.w, src.h);
@@ -327,7 +388,7 @@ fn soft_halving(input: &Bitmap, sigma: f32, support: f32, p: u32) -> FOut {
     for jy in 0..xp.h {
         for jx in 0..xp.w {
             let v = tap_sum_at(&taps, (2 * (jx - ap)) as f32, false, |i| src.at(i, jy - rb, Edge::Transparent));
-            xp.px[(jy * xp.w + jx) as usize] = quantize_to(p, v);
+            xp.px[(jy * xp.w + jx) as usize] = quantize_to(p, tint.map_or(v, |t| t.map(|c| c * v[3])));
         }
     }
     let mut yp = FOut::new(xp.w, half(ih + 2 * rb), 0, 0);
@@ -365,7 +426,8 @@ fn soft_halving(input: &Bitmap, sigma: f32, support: f32, p: u32) -> FOut {
 /// effect's output realized into an atlas with an `r` apron mirrored around it; then a Y pass straight into the
 /// output. Both run Direct2D's blur shaders over their quads ([`Pass`]).
 #[allow(clippy::too_many_arguments)]
-fn hard_full(src: &FOut, rects: &HardRects, sigma: f32, support: f32, texture: bool, p: u32, place: &BlurPlace, apron: Option<&FOut>) -> (FOut, LastPass) {
+#[allow(clippy::too_many_arguments)]
+fn hard_full(src: &FOut, rects: &HardRects, sigma: f32, support: f32, texture: bool, p: u32, place: &BlurPlace, apron: Option<&FOut>, byte: Option<&Bitmap>) -> (FOut, LastPass) {
     let taps = kernel_taps(sigma, support);
     let atlas = |e: i32| (e as u32).next_power_of_two().max(512) as f32;
     let (x, o) = (rects.x, rects.out);
@@ -377,9 +439,16 @@ fn hard_full(src: &FOut, rects: &HardRects, sigma: f32, support: f32, texture: b
     };
     let x_geom = Geom { w: x[2] - x[0], h: x[3] - x[1], at: place.x, scene: x.map(|v| v as f32), tex: edge_tex(x, org, [1.0 / x_size[0], 1.0 / x_size[1]]), size: x_size };
     let x_pass = Pass::new(&x_geom, 0, 1.0, &taps);
+    let byte = byte.map(|b| crate::sampling::Texture { data: &b.premul_bgra, width: b.width, height: b.height });
     let mut xp = FOut::new(x_geom.w, x_geom.h, x[0], x[1]);
     for cy in 0..xp.h {
         for cx in 0..xp.w {
+            // A BGRA8 bitmap read by the X pass's MIRROR sampler: the value·128 bilinear at the 8-bit address (VM DDI of
+            // r30 42735's HARD σ1.5 blur of a 17x15 bitmap at 8bpc sRGB: the X pass's sRGB atlas).
+            if let Some(v) = byte.as_ref().and_then(|t| x_pass.px_byte(cx, cy, &taps, t)) {
+                xp.px[(cy * xp.w + cx) as usize] = quantize_to(p, v);
+                continue;
+            }
             let v = x_pass.px(cx, cy, &taps, texture, |ax, ay| {
                 let (x, y) = (ax - org[0], ay - org[1]);
                 if texture {
@@ -415,6 +484,7 @@ fn hard_full(src: &FOut, rects: &HardRects, sigma: f32, support: f32, texture: b
 /// whose edges are where the passes reflect, stored at precision `p`; the kernel
 /// at `σ·s` then runs on that as [`hard_graph`], and the LINEAR upscale by `1/(s·½)` returns to the input.
 #[allow(clippy::too_many_arguments)]
+
 fn hard_downscaled(src: &FOut, rects: &HardRects, bounds: [i32; 4], sigma: f32, s: f32, support: f32, msl: bool, unorm8: bool, p: u32, place: &BlurPlace, apron: Option<&FOut>) -> (FOut, LastPass) {
     const MSAA4: [(f32, f32); 4] = [(0.375, -0.125), (-0.125, -0.375), (-0.375, 0.125), (0.125, 0.375)];
     let texture = rects.input.is_none();
@@ -641,7 +711,11 @@ fn hard_graph(src: FOut, direct: bool, rects: &HardRects, bounds: [i32; 4], sigm
         }
     }
     let mut yp = FOut::new(y_geom.w + e, y_geom.h + e, y[0] - e, y[1] - e);
-    let y_texel = |ax: i32, ay: i32| xp.at(ax - xo[0], ay - xo[1], Edge::Clamp);
+    // A texel before the atlas's first column or row clamps to it, as the texture's address mode does. Our buffers keep
+    // one more column and row before a pass for the atlas texels a pass placed further in reads there; at the atlas
+    // edge there are none (fblur-tile-thin-w2100: an odd tile's Y pass at atlas x 0 leaks 1/256 of its left
+    // neighbour, which is its own first column).
+    let y_texel = |ax: i32, ay: i32| xp.at(ax.max(0) - xo[0], ay.max(0) - xo[1], Edge::Clamp);
     let y_pass = Pass::new(&y_geom, 1, 2.0, &taps);
     for jy in 0..yp.h {
         for jx in 0..yp.w {
@@ -667,7 +741,7 @@ fn hard_graph(src: FOut, direct: bool, rects: &HardRects, bounds: [i32; 4], sigm
     for jy in 0..oh {
         for jx in 0..ow {
             let a = up.at(jx, jy);
-            out.px[(jy * ow + jx) as usize] = bilinear_at(a[2], a[3], up_size, false, |ax, ay| yp.at(ax - yo[0], ay - yo[1], Edge::Clamp));
+            out.px[(jy * ow + jx) as usize] = bilinear_at(a[2], a[3], up_size, false, |ax, ay| yp.at(ax.max(0) - yo[0], ay.max(0) - yo[1], Edge::Clamp));
         }
     }
     (out, LastPass { kind: LastKind::Up(sh), src: yp, org: yo, size: up_size, bounds })
@@ -745,7 +819,7 @@ pub fn border_fold(last: &LastPass, rect: [i32; 4], at: [i32; 2], clamp: bool, p
     let [w, h] = [rect[2] - rect[0], rect[3] - rect[1]];
     let mut out = FOut::new(w, h, rect[0], rect[1]);
     let inv = last.size.map(|v| 1.0 / v);
-    let texel = |ax: i32, ay: i32| last.src.at(ax - last.org[0], ay - last.org[1], Edge::Clamp);
+    let texel = |ax: i32, ay: i32| last.src.at(ax.max(0) - last.org[0], ay.max(0) - last.org[1], Edge::Clamp);
     for &(y0, y1, sy0, sy1) in &segs(rect[1], rect[3], 1) {
         for &(x0, x1, sx0, sx1) in &segs(rect[0], rect[2], 0) {
             let (qw, qh) = (x1 - x0, y1 - y0);
@@ -840,6 +914,30 @@ impl Pass {
         } else {
             Pass::Short(TapQuad::new(g, axis, scale, taps), g.size)
         }
+    }
+
+    /// [`Self::px`] of a short pass over an 8-bit bitmap `t` read through a MIRROR sampler: each tap WARP's value·128
+    /// bilinear at its Q8 address, floored on a power-of-two axis (y only when both are) and rounded on any other, as the
+    /// 8-bit blur forms it. `None` for a long pass.
+    fn px_byte(&self, cx: i32, cy: i32, taps: &[(f32, f32)], t: &crate::sampling::Texture) -> Option<[f32; 4]> {
+        let Pass::Short(q, size) = self else { return None };
+        let pow2 = [t.width.is_power_of_two(), t.width.is_power_of_two() && t.height.is_power_of_two()];
+        let address = |u: f32, k: usize| {
+            let n = size[k];
+            let q = if pow2[k] { ((u * n - 0.5) * 256.0).floor() as i32 } else { (u.clamp(-1.0, 2.0) * (256.0 * n)).round_ties_even() as i32 - 128 };
+            (q >> 8, q & 0xff)
+        };
+        let n = taps.len();
+        let mut order: Vec<usize> = (0..n).map(|i| 2 * i).chain((0..n).map(|i| 2 * i + 1)).collect();
+        order.swap(0, 1);
+        let mut acc = [0.0f32; 4];
+        for k in order {
+            let [u, v] = q.at(k, cx, cy);
+            let s = t.bilinear_v128_all([crate::sampling::Extend::Mirror; 2], address(u, 0), address(v, 1));
+            let s = [s[2], s[1], s[0], s[3]];
+            (0..4).for_each(|c| acc[c] += taps[k / 2].1 * crate::sampling::norm_v128(s[c]));
+        }
+        Some(acc)
     }
 
     fn px(&self, cx: i32, cy: i32, taps: &[(f32, f32)], round: bool, texel: impl Fn(i32, i32) -> [f32; 4]) -> [f32; 4] {
@@ -1076,11 +1174,33 @@ fn tap_sum(taps: &[(f32, f32)], sample: impl Fn(i32) -> [f32; 4]) -> [f32; 4] {
     acc
 }
 
-/// Shadow: the premultiplied silhouette `premul(color)·α` (stored at the context precision), then a
-/// SOFT Gaussian blur of it.
-pub fn shadow(input: &Bitmap, sigma: f32, color: [f32; 4], mode: u32, p: u32) -> FOut {
+/// [`tap_sum`] over an 8-bit texture: each tap side is WARP's 8-bit bilinear, `sample(offset)` its value·128 at the
+/// tap's offset, unpacked to float before the weight.
+fn tap_sum_v128(taps: &[(f32, f32)], sample: impl Fn(f32) -> [i32; 4]) -> [f32; 4] {
+    let mut order: Vec<(f32, f32)> = taps.iter().copied().chain(taps.iter().map(|&(off, wt)| (-off, wt))).collect();
+    order.swap(0, 1);
+    let mut acc = [0.0f32; 4];
+    for (d, wt) in order {
+        let v = sample(d);
+        (0..4).for_each(|c| acc[c] += wt * crate::sampling::norm_v128(v[c]));
+    }
+    acc
+}
+
+/// Shadow: a SOFT Gaussian blur of the input's alpha, the premultiplied colour multiplied into the X pass's result
+/// before its store, as the 8bpc Shadow ([`super::filters::shadow_in`]); an 8-bit bitmap input (`byte`) is the
+/// texture that pass reads, as a GaussianBlur's (VM: a σ 0.5 Shadow of a 32x56 bitmap at 16bpc float, 39-72 px ±1 to 0
+/// where its stored silhouette was blurred; r30 42066). At σ 0 it is the silhouette.
+pub fn shadow(input: &Bitmap, sigma: f32, color: [f32; 4], mode: u32, p: u32, byte: Option<&Bitmap>, req: Option<super::filters::Request>) -> FOut {
     let pc = [color[0] * color[3], color[1] * color[3], color[2] * color[3], color[3]];
     let src = FOut::of(input);
+    if sigma > 0.0 {
+        let alpha: Vec<u8> = src.px.iter().flat_map(|c| [c[3]; 4].into_iter().flat_map(f32::to_le_bytes)).collect();
+        let bm = Bitmap { width: input.width, height: input.height, premul_bgra: alpha, format: crate::abi::DXGI_FORMAT_R32G32B32A32_FLOAT,
+            alpha: crate::abi::D2D1_ALPHA_MODE_PREMULTIPLIED, dpi: (96.0, 96.0) };
+        let a8 = byte.map(|b| Bitmap { premul_bgra: b.premul_bgra.chunks_exact(4).flat_map(|q| [q[3]; 4]).collect(), ..b.clone() });
+        return gaussian_blur_ex(&bm, [0, 0], sigma, mode, false, false, p, &BlurPlace::default(), None, a8.as_ref(), Some(pc), req).0;
+    }
     let silhouette: Vec<u8> = src
         .px
         .iter()
@@ -1301,13 +1421,28 @@ pub fn posterize(input: &Bitmap, red: u32, green: u32, blue: u32) -> FOut {
 }
 
 /// EdgeDetection: Sobel/Prewitt magnitude on straight colour, `clamp(strength·(gx²+gy²), 0, 1)`.
-pub fn edge_detection(input: &Bitmap, strength: f32, prewitt: bool, overlay: bool, alpha_straight: bool) -> FOut {
+pub fn edge_detection(input: &Bitmap, strength: f32, prewitt: bool, overlay: bool, alpha_straight: bool, blur: f32) -> FOut {
     let mw = if prewitt { 1.0 } else { 2.0 };
     let mut out = FOut::of(input);
+    // A blur radius blurs the straight input first and the taps read that ([`super::filters::edge_blur`]).
+    let (iw, ih) = (input.width as i32, input.height as i32);
+    let blurred = (blur > 0.0 && iw > 0 && ih > 0).then(|| {
+        let str3: Vec<[f32; 3]> = (0..iw * ih).map(|i| straight_rgb(input, i % iw, i / iw, alpha_straight)).collect();
+        super::filters::edge_blur(input, &str3, |x, y| texel(input, x.clamp(0, iw - 1), y.clamp(0, ih - 1), false)[3], blur)
+    });
+    // Over a blur the Sobel overlay is its six-tap kernel ([`super::filters::sobel6_overlay`]).
+    let sobel6 = blurred.as_ref().filter(|_| overlay && !prewitt).map(|b| b.iter().map(|c| c.map(|v| (v * 255.0).round() as i32)).collect::<Vec<[i32; 3]>>());
     for y in 0..out.h {
         for x in 0..out.w {
             let c = straight_rgb(input, x, y, alpha_straight);
-            let s = |dx, dy| straight_rgb(input, x + dx, y + dy, alpha_straight);
+            if let Some(bb) = &sobel6 {
+                out.px[(y * out.w + x) as usize] = super::filters::sobel6_overlay(bb, [iw, ih], x, y, strength, c, texel(input, x, y, false)[3]);
+                continue;
+            }
+            let s = |dx: i32, dy: i32| match &blurred {
+                Some(t) => t[((y + dy).clamp(0, ih - 1) * iw + (x + dx).clamp(0, iw - 1)) as usize],
+                None => straight_rgb(input, x + dx, y + dy, alpha_straight),
+            };
             let (tl, tm, tr) = (s(-1, -1), s(0, -1), s(1, -1));
             let (ml, mr) = (s(-1, 0), s(1, 0));
             let (bl, bm, br) = (s(-1, 1), s(0, 1), s(1, 1));
@@ -1350,20 +1485,38 @@ pub fn emboss(input: &Bitmap, height: f32, direction_deg: f32) -> FOut {
     out
 }
 
-/// Sharpen: unsharp mask on luminance added to straight RGB (clamped to [0,1]), alpha kept.
+/// Sharpen: unsharp mask on luminance added to straight RGB (clamped to [0,1]), alpha kept. The blur is the same
+/// nine bilinear taps at ±1.033 as the 8bpc kernel ([`super::filters::sharpen`]), here a float lerp of the clamped
+/// straight colour with Q8-floored weights (VM g62: a Sharpen of a 6x2 bitmap at precision 5, exact where the 5×5
+/// Gaussian it approximates was 2/255 off at the two corners whose diagonal tap lies wholly outside the image).
 pub fn sharpen(input: &Bitmap, sharpness: f32, threshold: f32) -> FOut {
     let mut out = FOut::of(input);
-    for y in 0..out.h {
-        for x in 0..out.w {
-            let center = straight_rgb(input, x, y, false);
+    let (w, h) = (out.w, out.h);
+    let rgb = |x: i32, y: i32| straight_rgb(input, x.clamp(0, w - 1), y.clamp(0, h - 1), false);
+    for y in 0..h {
+        for x in 0..w {
+            let center = rgb(x, y);
             let center_l = LUMA[0] * center[0] + LUMA[1] * center[1] + LUMA[2] * center[2];
-            let mut blur = 0.0;
-            for dy in -2..=2i32 {
-                for dx in -2..=2i32 {
-                    let l = if dx == 0 && dy == 0 { center_l } else { luminance(input, x + dx, y + dy) };
-                    blur += SHARP_G[dx.unsigned_abs() as usize] * SHARP_G[dy.unsigned_abs() as usize] * l;
-                }
-            }
+            let tap = |dx: f32, dy: f32| -> [f32; 3] {
+                let (cx, cy) = (x as f32 + dx, y as f32 + dy);
+                let (x0, y0) = (cx.floor(), cy.floor());
+                let (fx, fy) = (((cx - x0) * 256.0).floor() / 256.0, ((cy - y0) * 256.0).floor() / 256.0);
+                let (x0, y0) = (x0 as i32, y0 as i32);
+                let (c00, c10, c01, c11) = (rgb(x0, y0), rgb(x0 + 1, y0), rgb(x0, y0 + 1), rgb(x0 + 1, y0 + 1));
+                core::array::from_fn(|k| {
+                    let top = c00[k] + (c10[k] - c00[k]) * fx;
+                    let bot = c01[k] + (c11[k] - c01[k]) * fx;
+                    top + (bot - top) * fy
+                })
+            };
+            let cross = [tap(0.0, 1.033), tap(1.033, 0.0), tap(0.0, -1.033), tap(-1.033, 0.0)];
+            let diagonal = [tap(1.033, 1.033), tap(1.033, -1.033), tap(-1.033, 1.033), tap(-1.033, -1.033)];
+            let blurred: [f32; 3] = core::array::from_fn(|c| {
+                let d = ((diagonal[0][c] + diagonal[1][c]) + diagonal[2][c]) + diagonal[3][c];
+                let a = ((cross[0][c] + cross[1][c]) + cross[2][c]) + cross[3][c];
+                a * 0.120269 + (center[c] * 0.36 + d * 0.039731)
+            });
+            let blur = (LUMA[0] * blurred[0] + LUMA[1] * blurred[1]) + LUMA[2] * blurred[2];
             let d = center_l - blur;
             let factor = if threshold > 0.0 { (d.abs() / threshold).min(1.0) } else { 1.0 };
             let corr = sharpness * d * factor;
@@ -1377,6 +1530,34 @@ pub fn sharpen(input: &Bitmap, sharpness: f32, threshold: f32) -> FOut {
 
 /// DisplacementMap: input0 sampled bilinearly at `scale·(channel(dmap) − 0.5)` off each pixel; grows by
 /// ⌈|scale|/2⌉ each side.
+/// [`displacement_map`] linked into a point-wise consumer over an image held in a 512 atlas from `atlas`: as
+/// [`super::filters::displacement_map_at`] addresses it, the sample kept unrounded.
+pub fn displacement_map_at(image: &Bitmap, dmap: &Bitmap, scale: f32, x_channel: u32, y_channel: u32, atlas: Option<[i32; 2]>) -> FOut {
+    let Some(at) = atlas else { return displacement_map(image, dmap, scale, x_channel, y_channel) };
+    let r = (scale.abs() / 2.0).ceil() as i32;
+    let mut out = FOut::new(image.width as i32 + 2 * r, image.height as i32 + 2 * r, -r, -r);
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as i32;
+    let (w, h) = (image.width as i32, image.height as i32);
+    for oy in 0..out.h {
+        for ox in 0..out.w {
+            let d = bitmap_texel(dmap, ox - r, oy - r).map(|v| crate::sampling::norm_v128(byte(v) * 128));
+            let (dx, dy) = ((d[x_channel.min(3) as usize] - 0.5) * scale, (d[y_channel.min(3) as usize] - 0.5) * scale);
+            let q = |k: i32, off: i32, dd: f32| {
+                let u = dd * (1.0f32 / 512.0) + ((k + off) as f32 + 0.5) / 512.0;
+                let q = ((u * 512.0 - 0.5) * 256.0).floor() as i32 - off * 256;
+                (q >> 8, q & 255)
+            };
+            let ((x0, wx), (y0, wy)) = (q(ox - r, at[0], dx), q(oy - r, at[1], dy));
+            let v = crate::effects::sample::bilin_v128_at(x0, wx, y0, wy, |x, y| {
+                if x < 0 || y < 0 || x >= w || y >= h { return [0; 4]; }
+                bitmap_texel(image, x, y).map(byte)
+            });
+            out.px[(oy * out.w + ox) as usize] = v.map(crate::sampling::norm_v128);
+        }
+    }
+    out
+}
+
 pub fn displacement_map(image: &Bitmap, dmap: &Bitmap, scale: f32, x_channel: u32, y_channel: u32) -> FOut {
     let r = (scale.abs() / 2.0).ceil() as i32;
     let mut out = FOut::new(image.width as i32 + 2 * r, image.height as i32 + 2 * r, -r, -r);

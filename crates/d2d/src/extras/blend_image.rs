@@ -19,6 +19,7 @@ impl DeviceContext {
     /// interpolation), and each pixel it covers is the W3C `B(Cb,Cs)` on the unpremultiplied colours, then
     /// source-over compositing.
     pub fn blend_image(&mut self, image: &Bitmap, mode: u32, offset: [f32; 2], rect: Option<[f32; 4]>, interpolation: u32) {
+        let _a = self.api(0, 0, None); // ponytail: BlendImage's own command is not counted
         let Some(saved) = self.take_target() else { return };
         let mut inter = saved.clone();
         inter.data.fill(0);
@@ -73,6 +74,22 @@ impl DeviceContext {
             }
         }
         let mut buf = saved;
+        // Inside an IGNORE_ALPHA layer the blend reads the layer's surface as a texture whose alpha is ignored: the backdrop
+        // it blends over is opaque under the image's quad, which the blend writes (r27 32938: a LINEAR_LIGHT BlendImage in an
+        // INITIALIZE_FROM_BACKGROUND | IGNORE_ALPHA layer, its backdrop's alpha 252 read as 255; the layer's other draws blend
+        // over the stored alpha as before).
+        let ignore = self.stack.iter().rev().find_map(|f| match f {
+            crate::layer::Frame::Layer { params, .. } => Some(params.ignore_alpha),
+            _ => None,
+        }) == Some(true);
+        if ignore && !crate::float::is_highp(buf.desc.format) {
+            let [x0, y0, x1, y1] = quad.unwrap_or([0, 0, buf.desc.width as usize, buf.desc.height as usize]);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    buf.data[y * buf.stride + x * 4 + 3] = 255;
+                }
+            }
+        }
         match quad {
             Some(q) => blend_quad(&mut buf, &src, mode, q),
             None => blend_from(&mut buf, &src, mode),

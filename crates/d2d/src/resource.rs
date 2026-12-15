@@ -35,7 +35,7 @@ impl SolidColorBrush {
     /// The brush as a constant per-pixel source, for a layer opacity brush (native takes any brush's
     /// alpha there).
     pub fn as_pixel_brush(&self) -> crate::context::PixelBrush {
-        crate::context::PixelBrush { domain: self.domain, brush: crate::brush::Brush::solid(self.color, self.opacity), def: None, image: None, fail: None }
+        crate::context::PixelBrush { domain: self.domain, brush: crate::brush::Brush::solid(self.color, self.opacity), def: None, solid: Some((self.color, self.opacity)), image: None, crop: None, fail: None, batch: 24, rows: Some(1) }
     }
     /// Premultiplied BGRA for the rasterizer: opacity folds into the alpha channel before
     /// premultiplication (`color.a · opacity`), matching the brush-opacity modulation.

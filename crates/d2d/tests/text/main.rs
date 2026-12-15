@@ -44,6 +44,7 @@ fn run_of<'a>(glyphs: &'a [Glyph], font_data: &'a [u8], em: f32, measuring: u32)
         no_snap: false,
         simulations: 0,
         coords: &[],
+        coords_fixed: &[],
     }
 }
 
@@ -67,7 +68,7 @@ fn rendering_mode_thresholds() {
     assert_eq!(text::recommended_rendering_mode(&run_of(&gs, &[], 350.0, 0), &IDENTITY, 3, &p), MODE_OUTLINE);
     let high_dpi=RenderingParams { dpi: [192.0,192.0], ..p };
     let scale2=[2.0,0.0,0.0,2.0,0.0,0.0];
-    // A gasp-less font (empty data here) below ppem 21 renders NATURAL (4), not NATURAL_SYMMETRIC: a
+    // A hinted gasp-less font (empty data here, taken as hinted) below ppem 21 renders NATURAL (4), not NATURAL_SYMMETRIC: a
     // font with no gasp has no SYMMETRIC_SMOOTHING range, so GetRecommendedRenderingMode returns NATURAL
     // (VM RECMODE: Lucida Console, no gasp, @16/@20 → mode 4). em 8 × scale2 = device ppem 16.
     assert_eq!(text::recommended_rendering_mode(&run_of(&gs,&[],8.0,0),&scale2,2,&p),4);

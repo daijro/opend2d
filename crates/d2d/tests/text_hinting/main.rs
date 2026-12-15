@@ -687,6 +687,52 @@ fn gdi_overscale_link_and_phase_match_native() {
 /// narrow 'f' (3 px compatible advance for a 3.6 px design advance) and the wide 's'/'m'. The
 /// existing GDI-classic hinter already produces the right compatible advance, so no separate
 /// proportional-redistribution model is needed for these.
+/// GDI-classic synthetic bold leaves the outline unemboldened: only the render pass's x-overscale widens, to the
+/// compatible advance plus the bold pixel over the advance scaled with the bold strength added in font units.
+/// Native's scanned contours (x in eighths of a pixel, as the grayscale scan takes them; y in 1/64 px), regular
+/// and bold, for Trebuchet 'x' at ppem 29 and Tahoma 't' at ppem 13 (whose emboldened advance rounds up a unit).
+#[test]
+fn gdi_classic_bold_widens_only_the_overscale() {
+    use skrifa::MetadataProvider;
+    let cases: [(&str, char, f64, [&[i32]; 2], &[i32]); 2] = [
+        (
+            "trebuc.ttf",
+            'x',
+            29.0,
+            [
+                &[5904, 3832, 1728, 128, 3032, 352, 1920, 3832, 5840, 7280, 4632, 7568],
+                &[6088, 3952, 1752, 152, 3136, 384, 1952, 3912, 6016, 7456, 4728, 7752],
+            ],
+            &[0, 357, 0, 0, 496, 960, 960, 641, 960, 960, 504, 0],
+        ),
+        (
+            "tahoma.ttf",
+            't',
+            13.0,
+            [
+                &[1424, 944, 416, 416, 416, 0, 0, 416, 416, 1072, 1072, 2064, 2064, 1072, 1072, 1072, 1088, 1144, 1192, 1416, 1600, 1728, 1976, 2032, 2064, 2064, 1904, 1568],
+                &[1696, 1160, 552, 552, 552, 136, 136, 552, 552, 1208, 1208, 2432, 2432, 1208, 1208, 1208, 1232, 1296, 1360, 1632, 1856, 2024, 2328, 2392, 2432, 2432, 2248, 1864],
+            ],
+            &[0, 0, 68, 142, 384, 384, 448, 448, 576, 576, 448, 448, 384, 384, 176, 143, 107, 91, 78, 64, 64, 64, 64, 64, 64, 10, 5, 0],
+        ),
+    ];
+    for (file, ch, ppem, [regular, bold], y) in cases {
+        let Some(bytes) = font_bytes(file) else {
+            eprintln!("skipping gdi_classic_bold_widens_only_the_overscale: {FONT_DIR} has no {file}");
+            return;
+        };
+        let font = FontRef::from_index(&bytes, 0).unwrap();
+        let id = font.charmap().map(ch).unwrap().to_u32() as u16;
+        for (bold_fu, x) in [(0, regular), (40, bold)] {
+            let config = Config { mode: Mode::GdiClassic, gdi_render: true, symmetric: false, version: 42, bold_fu, ..Default::default() };
+            let h = Instance::new(&font, ppem, config).unwrap().hint(id).unwrap();
+            let ours: Vec<[i32; 2]> = h.points.iter().map(|p| [p.x - h.points[0].x, p.y - h.points[0].y]).collect();
+            let native: Vec<[i32; 2]> = x.iter().zip(y).map(|(&px, &py)| [(px - x[0]) / 8, py - y[0]]).collect();
+            assert_eq!(ours, native, "{file} '{ch}' ppem {ppem} bold strength {bold_fu}");
+        }
+    }
+}
+
 #[test]
 fn gdi_overscale_factor_matches_native() {
     let Some(suite) = d2d_reference::suite_dir() else { return };
@@ -705,4 +751,35 @@ fn gdi_overscale_factor_matches_native() {
         let h = inst.hint(id).unwrap();
         assert_eq!(h.overscale, rec["overscale"].as_i64().unwrap() as i32, "'{ch}' overscale (adv {})", h.advance);
     }
+}
+
+/// A storage flag reads as 0 under sub-pixel positioning only inside the font-tool functions DirectWrite
+/// recognises. Impact's function 66 is not one, so its diagonal caps keep their advance phantom (VM:
+/// GetGdiCompatibleGlyphAdvances, GDI natural, ppem 26).
+#[test]
+fn impact_diagonal_caps_keep_their_gdi_natural_advance() {
+    let Some(bytes) = font_bytes("impact.ttf") else { return };
+    let font = FontRef::from_index(&bytes, 0).expect("font");
+    let config = Config { mode: Mode::GdiNatural, symmetric: false, version: 42, subpixel_advance: true, ..Default::default() };
+    let inst = Instance::new(&font, 26.0, config).unwrap();
+    let cm = font.charmap();
+    for (ch, native) in [('A', 13.0), ('V', 14.0), ('W', 21.0), ('Y', 12.0), ('o', 13.0)] {
+        let px = inst.hint(cm.map(ch).unwrap().to_u32() as u16).unwrap().advance_px();
+        assert_eq!((px + 0.5).floor(), native, "'{ch}' advance {px}");
+    }
+}
+
+/// GDI classic measures an advance in the scaler's six-times x-overscaled space, whose 16.16 advance wraps
+/// from 32768/6 px; Comic Sans 'M' at ppem 6250 (em 5000 at 120 dpi) reports the wrapped width (VM:
+/// -4324 DIPs, a whole -5405 px), 'W' beside it keeps its own (its six-times extent overflows first).
+#[test]
+fn comic_sans_gdi_classic_advance_wraps_at_huge_ppem() {
+    let Some(bytes) = font_bytes("comic.ttf") else { return };
+    let font = FontRef::from_index(&bytes, 0).expect("font");
+    let cm = font.charmap();
+    let du = |ch: char| d2d::text::gdi::gdi_compat_advance_du(&font, cm.map(ch).unwrap().to_u32() as u16, 5000.0, 1.25, true, None, 2048, false).unwrap();
+    // DIPs = du * em / upem, rounded to whole pixels at 1.25 px per DIP.
+    let px = |du: i32| (du as f64 * 6250.0 / 2048.0).round() as i32;
+    assert_eq!(px(du('M')), -5405);
+    assert_eq!(px(du('W')), 6497);
 }

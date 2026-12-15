@@ -785,6 +785,25 @@ pub fn map_characters_at(
         }
         core::iter::once(OWN_FAMILY).chain(candidates(ch as u32, locale)).find(|f| covers(f, b, ch))
     };
+    // A family the fallback table gives maps only the text inside the table range of its first character (the private
+    // use area cut out of it), a combining mark or ZWNJ/ZWJ or a character after a joiner excepted; so the same font
+    // takes "語「" as two runs (r43 43954: Han and CJK punctuation, each run its own brush pass).
+    let table_range = |cp: u32| {
+        let g = group_of(cp).filter(|_| !in_emoji(cp))?;
+        Some(match (g.first, g.last) {
+            (lo, hi) if hi < 0xE000 || lo > 0xF8FF => (lo, hi),
+            (lo, _) if cp < 0xE000 => (lo, 0xDFFF),
+            (_, hi) if cp > 0xF8FF => (0xF900, hi),
+            (lo, hi) => (lo.max(0xE000), hi.min(0xF8FF)),
+        })
+    };
+    let extends = |ch: char, prev: Option<char>| {
+        use unicode_properties::{GeneralCategory as G, UnicodeGeneralCategory};
+        matches!(ch.general_category(), G::NonspacingMark | G::SpacingMark | G::EnclosingMark)
+            || matches!(ch, '\u{200C}' | '\u{200D}')
+            || prev.is_some_and(|p| matches!(p as u32, 0x34F | 0x200D | 0x2D7F | 0x1107F | 0x11A47 | 0x11A99 | 0x13430 | 0x13431))
+    };
+    let (mut range, mut prev_ch): (Option<(u32, u32)>, Option<char>) = (None, None);
     let mut out: Vec<Span> = Vec::new();
     for (b, ch) in text.char_indices() {
         // A joining character (ZWJ, a variation selector, a skin-tone modifier, an emoji tag, the keycap)
@@ -798,11 +817,16 @@ pub fn map_characters_at(
             _ => resolve(b, ch),
         };
         let end = b + ch.len_utf8();
+        let in_range = range.is_none_or(|(lo, hi)| (lo..=hi).contains(&(ch as u32)) || extends(ch, prev_ch));
         match out.last_mut() {
             // A family's face is each format range's own, so a span ends at a range boundary.
-            Some(s) if s.family == fam && (fam.is_none() || range_of(s.end - 1) == range_of(b)) => s.end = end,
-            _ => out.push(Span { start: b, end, family: fam }),
+            Some(s) if s.family == fam && in_range && (fam.is_none() || range_of(s.end - 1) == range_of(b)) => s.end = end,
+            _ => {
+                range = fam.filter(|&f| f != OWN_FAMILY).and_then(|_| table_range(ch as u32));
+                out.push(Span { start: b, end, family: fam });
+            }
         }
+        prev_ch = Some(ch);
     }
     out
 }
@@ -958,5 +982,15 @@ mod tests {
             Span { start: 0, end: 3, family: None },
             Span { start: 3, end: 12, family: Some("Yu Gothic UI") },
         ]);
+    }
+
+    #[test]
+    fn table_family_maps_only_its_first_characters_range() {
+        // Han and CJK punctuation take the same family from two table ranges: native maps them as separate runs.
+        let covers = |fam: &str, _ch: char| fam == "Yu Gothic UI";
+        let spans = map_characters("語「引用」、", "ar-eg", |_| false, covers);
+        let cuts: Vec<_> = spans.iter().map(|s| (s.start, s.end)).collect();
+        assert_eq!(cuts, vec![(0, 3), (3, 6), (6, 12), (12, 18)]);
+        assert!(spans.iter().all(|s| s.family == Some("Yu Gothic UI")));
     }
 }

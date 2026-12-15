@@ -47,6 +47,19 @@ pub(crate) enum TextFg {
     Svg([f32; 4]),
 }
 
+/// What a printed glyph run writes beyond its raster inputs: the foreground as the app gave it (a solid brush's
+/// straight colour and opacity, or a brush's definition) and the run's characters when a layout drew it.
+#[derive(Clone, Default)]
+pub(crate) struct RunSource {
+    pub solid: Option<([f32; 4], f32)>,
+    pub def: Option<crate::brush::BrushDef>,
+    /// The brush itself, whose placement the list's playback checks as a fill's.
+    pub brush: Option<PixelBrush>,
+    pub text: Option<Rc<str>>,
+    /// The layout run's UTF-16 cluster map (text unit to glyph).
+    pub clusters: Option<Rc<[u16]>>,
+}
+
 /// One recorded, device-independent draw: the DIP inputs plus the record-time [`DrawState`] (which
 /// carries the world transform, AA, blend and unit mode) and DPI. Replay re-issues it through the
 /// matching public draw method with the transform composed with the replay transform.
@@ -60,10 +73,16 @@ pub(crate) enum RecCmd {
     FillRect { state: DrawState, dpi: (f32, f32), rect: [f32; 4], color: [f32; 4], opacity: f32 },
     FillPolys { state: DrawState, dpi: (f32, f32), figures: Vec<Vec<[f32; 2]>>, winding: bool, color: [f32; 4], opacity: f32 },
     FillGeom { state: DrawState, dpi: (f32, f32), geom: Geometry, color: [f32; 4], opacity: f32 },
-    StrokeGeom { state: DrawState, dpi: (f32, f32), geom: Geometry, color: [f32; 4], opacity: f32, width: f32, style: StrokeStyle },
-    FillRectBrush { state: DrawState, dpi: (f32, f32), rect: [f32; 4], brush: PixelBrush },
+    /// `call`: recorded by `DrawRectangle` (a print's analysis bounds it by the rectangle, not the widened outline).
+    StrokeGeom { state: DrawState, dpi: (f32, f32), geom: Geometry, color: [f32; 4], opacity: f32, width: f32, style: StrokeStyle, call: bool },
+    /// `DrawGeometryRealization`: the realization's geometry, its stroke (none for a filled one) and flattening tolerance,
+    /// and its brush, a solid one's straight colour and opacity or a pixel brush. Replayed as the realization; streamed
+    /// (and printed) as the fill or stroke of its geometry, as Direct2D streams it.
+    Realization { state: DrawState, dpi: (f32, f32), geom: Geometry, stroke: Option<(f32, StrokeStyle)>, tolerance: f32, solid: Option<([f32; 4], f32)>, brush: Option<PixelBrush> },
+    /// `call`: recorded by `FillRectangle` itself ([`crate::context::DeviceContext::fill_rectangle_call_brush`]).
+    FillRectBrush { state: DrawState, dpi: (f32, f32), rect: [f32; 4], brush: PixelBrush, call: bool },
     FillGeomBrush { state: DrawState, dpi: (f32, f32), geom: Geometry, brush: PixelBrush },
-    StrokeGeomBrush { state: DrawState, dpi: (f32, f32), geom: Geometry, brush: PixelBrush, width: f32, style: StrokeStyle },
+    StrokeGeomBrush { state: DrawState, dpi: (f32, f32), geom: Geometry, brush: PixelBrush, width: f32, style: StrokeStyle, call: bool },
     // A `DrawLine`, kept as a line so playback widens it as a direct DrawLine does, under the playback
     // transform (the rectangle fill of a plain line, else the line stroke).
     Line { state: DrawState, dpi: (f32, f32), p0: [f32; 2], p1: [f32; 2], width: f32, style: Option<StrokeStyle>, color: [f32; 4], opacity: f32 },
@@ -85,6 +104,7 @@ pub(crate) enum RecCmd {
         params: RenderingParams,
         fg: TextFg,
         palette: Option<u32>,
+        source: RunSource,
     },
     // A `DrawImage(bitmap)`: the image, its DIP top-left `offset`, the optional image-rectangle
     // `source`, interpolation and composite mode. Re-issued under the composed transform (an affine
@@ -122,7 +142,8 @@ pub(crate) enum RecCmd {
     // A `DrawImage(effect)`: the effect itself, as Direct2D's command list keeps it. It is evaluated where the list is
     // drawn, against that target's clip and precision and with the effect's state then (a property set after the draw,
     // even after Close, shows).
-    Effect { state: DrawState, dpi: (f32, f32), effect: crate::effects::Effect, offset: [f32; 2], interpolation: u32, composite: u32 },
+    // `rect`: the DrawImage's image rectangle, kept for a printed page; replay draws the effect uncropped.
+    Effect { state: DrawState, dpi: (f32, f32), effect: crate::effects::Effect, offset: [f32; 2], interpolation: u32, composite: u32, rect: Option<[f32; 4]> },
     // A layer: its DIP inputs (bounds, optional mask geometry + its AA/transform, opacity and
     // optional opacity brush, options). Replayed by re-running push_layer under the composed
     // transform, so the mask/bounds re-resolve at the replay transform.
@@ -140,8 +161,13 @@ pub(crate) enum RecCmd {
     PopLayer,
     // An axis-aligned clip, its DIP rect and antialias mode: replayed by re-running the push under the
     // playback transform, so it clips the list's content where it is drawn.
-    PushClip { state: DrawState, dpi: (f32, f32), rect: [f32; 4], antialias: u32 },
+    /// `rect` is the box the recording's transform takes the clip to, under an identity `state.transform`; `src` the rect
+    /// and transform as the app pushed them, which a print converts.
+    PushClip { state: DrawState, dpi: (f32, f32), rect: [f32; 4], antialias: u32, src: ([f32; 4], [f32; 6]) },
     PopClip,
+    // A SOURCE_OVER `DrawImage(commandList)` inlined into an open recording: the inner list and its DIP offset, ahead
+    // of the `len` inlined draws it became. Replay skips it; a printed page writes the list as its own canvas.
+    Nest { state: DrawState, list: CommandList, offset: [f32; 2], len: usize },
 }
 
 /// Whether a SOURCE_OVER DrawImage may play these commands inline into the target — d2d1's
@@ -153,7 +179,7 @@ pub(crate) fn inline_safe(cmds: &[RecCmd]) -> bool {
     cmds.iter().all(|c| match c {
         RecCmd::Clear { state, color, .. } => state.blend == 0 && color[3] == 1.0,
         RecCmd::PushLayer { state, layer_options, .. } => state.blend == 0 && layer_options & 1 == 0,
-        RecCmd::PushClip { .. } | RecCmd::PopClip => true,
+        RecCmd::PushClip { .. } | RecCmd::PopClip | RecCmd::Nest { .. } => true,
         RecCmd::DrawImage { state, composite, .. } | RecCmd::DrawImageList { state, composite, .. } | RecCmd::DrawEffect { state, composite, .. }
         | RecCmd::Flood { state, composite, .. } | RecCmd::Effect { state, composite, .. } => {
             state.blend == 0 && *composite == 0
@@ -174,6 +200,7 @@ impl RecCmd {
             | RecCmd::FillRectBrush { state, .. }
             | RecCmd::FillGeomBrush { state, .. }
             | RecCmd::StrokeGeomBrush { state, .. }
+            | RecCmd::Realization { state, .. }
             | RecCmd::Line { state, .. }
             | RecCmd::LineBrush { state, .. }
             | RecCmd::GlyphRun { state, .. }
@@ -194,7 +221,7 @@ impl RecCmd {
             | RecCmd::Effect { state, .. }
             | RecCmd::PushLayer { state, .. }
             | RecCmd::PushClip { state, .. } => Some(state),
-            RecCmd::PopLayer | RecCmd::PopClip => None,
+            RecCmd::PopLayer | RecCmd::PopClip | RecCmd::Nest { .. } => None,
         }
     }
 
@@ -209,6 +236,7 @@ impl RecCmd {
             | RecCmd::FillRectBrush { state, .. }
             | RecCmd::FillGeomBrush { state, .. }
             | RecCmd::StrokeGeomBrush { state, .. }
+            | RecCmd::Realization { state, .. }
             | RecCmd::Line { state, .. }
             | RecCmd::LineBrush { state, .. }
             | RecCmd::GlyphRun { state, .. }
@@ -228,7 +256,8 @@ impl RecCmd {
             | RecCmd::Flood { state, .. }
             | RecCmd::Effect { state, .. }
             | RecCmd::PushLayer { state, .. }
-            | RecCmd::PushClip { state, .. } => Some(state),
+            | RecCmd::PushClip { state, .. }
+            | RecCmd::Nest { state, .. } => Some(state),
             RecCmd::PopLayer | RecCmd::PopClip => None,
         }
     }
@@ -246,6 +275,9 @@ pub(crate) struct ListInner {
     /// The clips (`true`) and layers (`false`) pushed while recording this list and not yet popped: a pop
     /// checks against them, and a list closed with any left open fails its Close.
     pub(crate) frames: Vec<bool>,
+    /// The context's rendering controls (precision, tile) when recording began, or as last set while recording: d2d1
+    /// batches them into the list ahead of its draws, so its playback forwards them to the target it plays on.
+    pub(crate) controls: (u32, [u32; 2]),
 }
 
 /// `ID2D1CommandList`. Usable as a `DrawImage` image only after [`close`](Self::close).
@@ -254,7 +286,7 @@ pub struct CommandList(pub(crate) Rc<RefCell<ListInner>>);
 
 impl CommandList {
     pub(crate) fn new(domain: Domain) -> Self {
-        CommandList(Rc::new(RefCell::new(ListInner { domain, closed: false, cmds: Vec::new(), rec_error: None, frames: Vec::new() })))
+        CommandList(Rc::new(RefCell::new(ListInner { domain, closed: false, cmds: Vec::new(), rec_error: None, frames: Vec::new(), controls: (0, [1024, 1024]) })))
     }
 
     /// The first draw error latched while this list was the recording target, which

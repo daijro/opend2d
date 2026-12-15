@@ -5,7 +5,8 @@
 //!
 //! We reuse the vendored, patched `jpegxr-pure-rs` (see `crates/vendor/jpegxr-pure-rs`) as the
 //! codestream engine: [`jpegxr::encode_wmp_container`] drives its glue encoder with an explicit
-//! `CWMIStrCodecParam` and returns a JXRLib container; we extract the raw image (and planar-alpha)
+//! `CWMIStrCodecParam` and returns a JXRLib container, built in memory (no temporary file, so it runs
+//! on wasm32 too); we extract the raw image (and planar-alpha)
 //! codestreams — identical to the native codec's with the two byte-parity patches applied — and rewrap them in
 //! WIC's own IFD container (template read off the committed oracle). Verified byte-for-byte against
 //! the WIC JPEG-XR codec (oracle captured from native WIC; fixtures under `tests/wic/jxr/encode/`).
@@ -332,7 +333,8 @@ mod tests {
     /// A `64bppRGBA` source encodes byte-for-byte like the native JPEG-XR encoder, including the
     /// per-tile adaptive (differential) quantization 16-bit colour uses above QP 16. The fixture is a
     /// 2×7 image at the default quality with no resolution set (native reference, decoded identically).
-    #[test]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     fn encode_rgba64_matches_native() {
         const RGBA64: [u8; 16] = [
             0x24, 0xc3, 0xdd, 0x6f, 0x03, 0x4e, 0xfe, 0x4b, 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9,
@@ -345,5 +347,133 @@ mod tests {
         let out =
             encode_jxr(&RGBA64, 2, 7, &input, 16, &JxrEncodeOptions::default(), (0.0, 0.0)).unwrap();
         assert_eq!(out.as_slice(), &expected[..]);
+    }
+
+    /// The encoder's bytes for generated images too large for one 4 KiB stream packet, in every
+    /// wired format and in the default, lossless, low-quality and tiled configurations. The
+    /// expected lengths and FNV-1a hashes were written by the encoder when it still went through a
+    /// temporary file, so they pin the in-memory stream (and the wasm32 build) to those bytes.
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    fn encode_large_images_keeps_its_bytes() {
+        let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3));
+        let mut seed = 0x2545_f491u32;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut got = Vec::new();
+        for (last, bpp) in [(0x08u8, 1usize), (0x0a, 2), (0x0c, 3), (0x0d, 3), (0x0e, 4), (0x0f, 4), (0x16, 8)] {
+            let mut format = [
+                0x24, 0xc3, 0xdd, 0x6f, 0x03, 0x4e, 0xfe, 0x4b, 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x00,
+            ];
+            format[15] = last;
+            for (w, h) in [(1u32, 1u32), (37, 21), (200, 120)] {
+                // A gradient under a little noise, so lossy and lossless outputs both stay large.
+                let stride = w as usize * bpp;
+                let pixels: Vec<u8> = (0..h as usize * stride)
+                    .map(|i| ((i % stride) as u32 * 3 + (i / stride) as u32 * 5 + (noise() & 15)) as u8)
+                    .collect();
+                for (name, opts) in [
+                    ("default", JxrEncodeOptions::default()),
+                    ("lossless", JxrEncodeOptions { lossless: true, ..Default::default() }),
+                    ("q030", JxrEncodeOptions { image_quality: 0.3, ..Default::default() }),
+                    ("tiles", JxrEncodeOptions { h_tile_slices: 3, v_tile_slices: 2, ..Default::default() }),
+                ] {
+                    let out = encode_jxr(&format, w, h, &pixels, stride, &opts, (96.0, 72.0)).unwrap();
+                    got.push(format!("{last:02x} {w}x{h} {name} {} {:016x}", out.len(), fnv(&out)));
+                }
+            }
+        }
+        // format, size, options, length, FNV-1a 64.
+        let expected = [
+            "08 1x1 default 197 c22e0eebf2e1f765",
+            "08 1x1 lossless 197 0ecdbdaa07748b4b",
+            "08 1x1 q030 197 9d28813538bdbdaa",
+            "08 1x1 tiles 197 c22e0eebf2e1f765",
+            "08 37x21 default 645 3ddeb94a20d2b1c5",
+            "08 37x21 lossless 1058 9695aa9d1a839f09",
+            "08 37x21 q030 263 2d11952f0a9c5189",
+            "08 37x21 tiles 729 413fdfd93fdcb10f",
+            "08 200x120 default 12175 856e80562b39003e",
+            "08 200x120 lossless 19145 b4b75f3b2d55a609",
+            "08 200x120 q030 3782 67362c36c16c7ae0",
+            "08 200x120 tiles 12496 5281943acf4323a0",
+            "0a 1x1 default 223 0f264f3caa04ab71",
+            "0a 1x1 lossless 220 904dd3b829f13b43",
+            "0a 1x1 q030 223 bfe98804be9d8c44",
+            "0a 1x1 tiles 223 0f264f3caa04ab71",
+            "0a 37x21 default 1450 5502255b0b601225",
+            "0a 37x21 lossless 3447 e41ca891b52d9738",
+            "0a 37x21 q030 525 5afcecd6c1b49819",
+            "0a 37x21 tiles 1520 3d7905146bfc6832",
+            "0a 200x120 default 29640 571e09a8b1a58561",
+            "0a 200x120 lossless 63773 00e0714795e219ea",
+            "0a 200x120 q030 6149 aef15c1c289924b0",
+            "0a 200x120 tiles 30137 a4f67bf77dd55b86",
+            "0c 1x1 default 223 a92721227d3a671a",
+            "0c 1x1 lossless 221 0dc1b28f46bab177",
+            "0c 1x1 q030 223 85239c26005d8a89",
+            "0c 1x1 tiles 223 a92721227d3a671a",
+            "0c 37x21 default 1133 98ed4f733bb263ea",
+            "0c 37x21 lossless 3101 00987b161c7a334e",
+            "0c 37x21 q030 507 ce15ef0587b1bdc8",
+            "0c 37x21 tiles 1229 88cd80ab27238399",
+            "0c 200x120 default 24283 059e7726d41d9437",
+            "0c 200x120 lossless 58960 df37244375ded388",
+            "0c 200x120 q030 8477 35206840ca215f87",
+            "0c 200x120 tiles 24769 4b5289a32713097b",
+            "0d 1x1 default 223 8cda20dd1e187239",
+            "0d 1x1 lossless 221 fe562706822d35be",
+            "0d 1x1 q030 223 b7480d3d3b35b5bc",
+            "0d 1x1 tiles 223 8cda20dd1e187239",
+            "0d 37x21 default 1161 7891ccd94ac9fab6",
+            "0d 37x21 lossless 3123 e3060d5d8acac4ca",
+            "0d 37x21 q030 501 f0719d6c85aa3c16",
+            "0d 37x21 tiles 1280 8f195bf7243656e4",
+            "0d 200x120 default 24065 cb0fc8ed484b2ae0",
+            "0d 200x120 lossless 58964 33cfa1e78e36eb58",
+            "0d 200x120 q030 8449 9326c48e809e6bdb",
+            "0d 200x120 tiles 24652 e2a529208ee81536",
+            "0e 1x1 default 223 542ff876019e4067",
+            "0e 1x1 lossless 221 ec7f7df75291127d",
+            "0e 1x1 q030 223 e45211db63e1c51f",
+            "0e 1x1 tiles 223 542ff876019e4067",
+            "0e 37x21 default 1106 a8c9d753190ff195",
+            "0e 37x21 lossless 3106 02cc0e42d3422db5",
+            "0e 37x21 q030 573 7bf5dd760d5ba55e",
+            "0e 37x21 tiles 1245 152c076ccf886d7f",
+            "0e 200x120 default 25608 842c4ab622a93c88",
+            "0e 200x120 lossless 60720 7a5d59eb7610c324",
+            "0e 200x120 q030 9675 357301124659d235",
+            "0e 200x120 tiles 26230 8c6c77a5c62f0cfb",
+            "0f 1x1 default 306 20a93253fdcf2e41",
+            "0f 1x1 lossless 304 2ac0ba29f4498c31",
+            "0f 1x1 q030 369 217ba253d3940eaf",
+            "0f 1x1 tiles 306 20a93253fdcf2e41",
+            "0f 37x21 default 2274 f334ef085acde19b",
+            "0f 37x21 lossless 4189 5e2c76e912580e03",
+            "0f 37x21 q030 1898 0790c6a34b65ff93",
+            "0f 37x21 tiles 2519 23753443c1c4b089",
+            "0f 200x120 default 47033 16ebe03d26b70008",
+            "0f 200x120 lossless 81966 b35d5848c38bc028",
+            "0f 200x120 q030 31244 6dad1db1530b1efc",
+            "0f 200x120 tiles 48634 7b44cf18867c092a",
+            "16 1x1 default 328 939674b39cc4abc0",
+            "16 1x1 lossless 313 b1b8e3d1aa4cec06",
+            "16 1x1 q030 325 3749a09bff1c02e2",
+            "16 1x1 tiles 328 939674b39cc4abc0",
+            "16 37x21 default 7002 a7b331b7b0bdd551",
+            "16 37x21 lossless 10540 e88bb471cb111b7c",
+            "16 37x21 q030 4000 bb1995d23ea2d6b8",
+            "16 37x21 tiles 7485 9ef18e821e3f8ccb",
+            "16 200x120 default 130440 333ed7407f3b9873",
+            "16 200x120 lossless 201390 8b4ff062a5f5409a",
+            "16 200x120 q030 57435 adb3bc8efc002422",
+            "16 200x120 tiles 144719 0cd9478bd6e15d38",
+        ];
+        assert_eq!(got, expected);
     }
 }

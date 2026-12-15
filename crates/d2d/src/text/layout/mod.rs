@@ -8,11 +8,16 @@
 //! word-wrapping, alignment, and caret/point/range hit testing — all byte-exact vs native. GDI
 //! measuring, trimming, inline objects, typography and font fallback are listed at the end.
 
+pub(crate) mod fastpath;
 mod justify;
+mod linebreak;
+
+pub use linebreak::line_breakpoints;
 
 use super::shaping::{self, Font, Glyph};
 use unicode_bidi::{BidiClass, BidiInfo, Level};
-use unicode_linebreak::{linebreaks, BreakOpportunity};
+use linebreak::linebreaks;
+use unicode_linebreak::BreakOpportunity;
 use unicode_script::{Script, UnicodeScript};
 
 /// One `IDWriteTypography` feature applied over a UTF-16 range (`SetTypography`), threaded to the
@@ -71,12 +76,17 @@ pub struct FontSpan<'a> {
     pub em: Option<f32>,
     /// The span's face is bold-simulated: an inked glyph widens like the base face's (`base_bold_delta_du`).
     pub bold: bool,
+    /// The span's face is oblique-simulated.
+    pub oblique: bool,
+    /// A font-fallback face, not the format's own: an inline object over its text takes the format's face.
+    pub fallback: bool,
+    pub typographic_alias: bool,
 }
 
 /// Per-call layout inputs beyond the format: typography feature ranges, trimming, inline objects,
 /// resolved font-fallback spans, and the measuring mode. All default so `layout` stays the simple
 /// entry point (`measuring` 0 = natural, byte-identical to before GDI measuring existed).
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct LayoutOpts<'a> {
     pub features: &'a [Feature],
     pub trimming: Option<Trimming>,
@@ -95,11 +105,17 @@ pub struct LayoutOpts<'a> {
     /// bold embolden), or 0 for a real face. Applied per inked base glyph: added to the natural
     /// advance, or as +1 device pixel in a GDI mode. Default 0 ⇒ non-bold-sim layouts are unchanged.
     pub base_bold_delta_du: i32,
+    /// The base face is oblique-simulated.
+    pub base_oblique: bool,
     /// DrawText's text transform (`[m11, m12, m21, m22]`, native `GetTextTransform`): DrawText hands its
     /// GDI-compatible layout the world transform. dwrite then measures at `ppd · |(m21, m22)|`
     /// (`GetGdiCompatibleMetrics`' y-axis scale), and `GetGlyphAdvances` returns DESIGN advances when the
     /// rasterizer transform has no zero component (rotated/sheared). `None` = identity (app layouts).
     pub transform: Option<[f32; 4]>,
+    /// Per-range drawing effects as BYTE ranges `[start,end)` with an effect id ≥ 1 (`SetDrawingEffect`; a later range
+    /// wins where they overlap). A boundary splits runs, as DirectWrite splits a run where its drawing effect changes, and
+    /// each glyph run and decoration carries the id it draws with (0: the layout's own brush).
+    pub effects: &'a [(usize, usize, u32)],
 }
 
 /// The base font plus the fallback spans: resolves the font for any byte of the layout text.
@@ -114,6 +130,8 @@ struct Fonts<'a> {
     span_gdi: Vec<Option<super::gdi::GdiMeasure<'a>>>,
     /// Bold-sim advance delta (design units) for the base face; 0 for a real face.
     bold_delta_du: i32,
+    /// The base face's oblique simulation.
+    base_oblique: bool,
     /// GDI measuring under a rotated/sheared DrawText transform: advances stay natural (design), only
     /// the line metrics and snapping are GDI-compatible ([`LayoutOpts::transform`]).
     design_advances: bool,
@@ -121,12 +139,25 @@ struct Fonts<'a> {
     metric_scale: f32,
     /// A vertical layout (flow across the page): line metrics centre each font's em box, see `vmetrics`.
     vertical: bool,
+    /// The inline objects' byte ranges: an object replaces its text, so shaping context stops at it.
+    objects: Vec<(usize, usize)>,
 }
 
 impl<'a> Fonts<'a> {
     /// The font a byte shapes with: its fallback span, else the base family.
     fn at(&self, byte: usize) -> &'a Font {
         self.spans.iter().find(|s| byte >= s.start && byte < s.end).map(|s| s.font).unwrap_or(self.base)
+    }
+
+    /// The format's own face at `byte` (a per-range family's or weight's, else the base), past any fallback face.
+    fn format_at(&self, byte: usize) -> &'a Font {
+        self.spans.iter().find(|s| !s.fallback && byte >= s.start && byte < s.end).map(|s| s.font).unwrap_or(self.base)
+    }
+
+    fn fallback_family_at(&self, byte: usize) -> Option<(bool, bool)> {
+        self.spans.iter().find(|s| byte >= s.start && byte < s.end)
+            .filter(|s| s.fallback)
+            .map(|s| (s.font.same_family(self.format_at(byte)), s.typographic_alias))
     }
 
     /// A byte's per-range font size (`SetFontSize`) override, or `None` for the format's base em.
@@ -172,13 +203,23 @@ impl<'a> Fonts<'a> {
         }
     }
 
-    /// The span around `[s,e)` DirectWrite shapes as one: the neighbouring bytes in the same face and bidi
-    /// level at the same em (a decoration or style change alone does not split it; a size change does).
+    /// The default span around `[s,e)` shaped as one: neighbouring bytes need the same resolved face,
+    /// bidi level and em.
     fn shaping_span(&self, font: &Font, text: &str, s: usize, e: usize, levels: &[Level]) -> (usize, usize) {
-        // Same face, bidi level and em: a size change ends the context (r25 30247: 'بال' at em 0.001 leaves its
-        // lam unjoined before a 3.46-em 'ع'), a decoration or style range resolving to the same face does not
-        // (30173, 30837).
-        let same = |b: usize| std::ptr::eq(self.at(b), font) && levels.get(b) == levels.get(s) && self.em_at(b) == self.em_at(s);
+        // Size, bidi and inline-object boundaries end context; a decoration alone does not.
+        let same = |b: usize| {
+            let thai_mark = |byte: usize| text[byte..].chars().next().is_some_and(|ch| {
+                use unicode_script::UnicodeScript;
+                ch.script() == unicode_script::Script::Thai && continues_cluster(text, byte)
+            });
+            let family_continues = ((!thai_mark(s) && !thai_mark(b))
+                || self.format_at(b).same_family(self.format_at(s)))
+                && !matches!((self.fallback_family_at(s), self.fallback_family_at(b)),
+                    (Some((a, aa)), Some((b, ba))) if a != b && (aa || ba));
+            self.at(b).same_face(font) && self.sims_at(b) == self.sims_at(s) && levels.get(b) == levels.get(s)
+                && self.em_at(b) == self.em_at(s) && family_continues
+                && !self.objects.iter().any(|&(os, oe)| os <= b && b < oe)
+        };
         let mut a = s;
         while let Some((p, _)) = text[..a].char_indices().next_back() {
             if !same(p) || text[p..].starts_with(is_newline) {
@@ -194,6 +235,11 @@ impl<'a> Fonts<'a> {
             z += ch.len_utf8();
         }
         (a, z)
+    }
+
+    /// The simulations of the face at `b`: (bold, oblique), its span's or the base's.
+    fn sims_at(&self, b: usize) -> (bool, bool) {
+        self.spans.iter().find(|s| b >= s.start && b < s.end).map_or((self.bold_delta_du != 0, self.base_oblique), |s| (s.bold, s.oblique))
     }
 
     /// Whether the run starting at byte `b` stands upright in a vertical layout (runs split where it changes).
@@ -238,8 +284,7 @@ impl<'a> Fonts<'a> {
                 let t = a_du + d_du;
                 ((t + 1) >> 1, t >> 1, 0)
             } else {
-                let (fa, fd, _) = Self::line_design(font);
-                (a_du, d_du, (fa - fd).div_euclid(2))
+                (a_du, d_du, Self::central_du(font))
             };
             let rhu = |v: f32| {
                 let n = v.round_ties_even();
@@ -258,7 +303,7 @@ impl<'a> Fonts<'a> {
                 let t = fa + fd;
                 ((t + 1) >> 1, t >> 1, 0)
             } else {
-                (fa, fd, (fa - fd).div_euclid(2))
+                (fa, fd, Self::central_du(font))
             };
             let k = |du: i32| (du as f32 * em) / font.upm as f32;
             return (k(a + (gap >> 1) - delta), k(delta + d + ((gap + 1) >> 1)));
@@ -277,8 +322,7 @@ impl<'a> Fonts<'a> {
             Some(g) if self.metric_scale == 1.0 => {
                 let p = g.ppd();
                 let (a_du, _) = Self::gdi_compat_du(font, em, p, 1.0);
-                let (fa, fd, _) = Self::line_design(font);
-                let delta = (fa - fd).div_euclid(2);
+                let delta = Self::central_du(font);
                 let rhu = |v: f32| {
                     let n = v.round_ties_even();
                     if n - v == -0.5 { n + 1.0 } else { n }
@@ -288,7 +332,8 @@ impl<'a> Fonts<'a> {
             }
             Some(g) => {
                 let (asc, desc, _) = Self::line_design(font);
-                ((asc - desc) as f32 / 2.0 * em * g.ppd() / font.upm as f32).round() / g.ppd()
+                let c = Self::base_central_du(font).map_or((asc - desc) as f32 / 2.0, |c| c as f32);
+                (c * em * g.ppd() / font.upm as f32).round() / g.ppd()
             }
             // Natural: half the ascent less the descent, the line gap left out (r25 30936: Arial's rotated runs sit
             // (1854 − 434) / 2 = 710 units from the central baseline).
@@ -297,8 +342,40 @@ impl<'a> Fonts<'a> {
     }
     /// The central offset in design units scaled to the em, unrounded whatever the measuring mode.
     fn vhalf_design(font: &Font, em: f32) -> f32 {
-        let (asc, desc, _) = Self::line_design(font);
-        (asc - desc).div_euclid(2) as f32 * (em / font.upm as f32)
+        Self::central_du(font) as f32 * (em / font.upm as f32)
+    }
+    /// How far the face's central baseline sits above its roman one, in design units: halfway up the ideographic
+    /// em box when the face's BASE table gives one, else half its line ascent less its descent, rounded down
+    /// (DirectWrite's central baseline; VM probes of Yu Gothic UI, whose BASE em box spans -246 to 1802, in
+    /// vertical GDI layouts with Latin runs turned: 21-px lines at device em 16.25, where the line box's 848
+    /// units made them 22).
+    fn central_du(font: &Font) -> i32 {
+        Self::base_central_du(font).unwrap_or_else(|| {
+            let (asc, desc, _) = Self::line_design(font);
+            (asc - desc).div_euclid(2)
+        })
+    }
+    /// The middle of the BASE table's horizontal-axis ideographic em box, from the DFLT script (else the first):
+    /// its `ideo` bottom and `idtp` top, the top an em above the bottom when the table names none.
+    fn base_central_du(font: &Font) -> Option<i32> {
+        let b = font.tt().raw_face().table(rustybuzz::ttf_parser::Tag::from_bytes(b"BASE"))?;
+        let u16at = |o: usize| Some(u16::from_be_bytes([*b.get(o)?, *b.get(o + 1)?]) as usize);
+        let i16at = |o: usize| Some(i16::from_be_bytes([*b.get(o)?, *b.get(o + 1)?]) as i32);
+        let axis = u16at(4).filter(|&o| o != 0)?;
+        let tags = axis + u16at(axis).filter(|&o| o != 0)?;
+        let scripts = axis + u16at(axis + 2).filter(|&o| o != 0)?;
+        let n = u16at(scripts)?;
+        let rec = (0..n).find(|&i| b.get(scripts + 2 + 6 * i..scripts + 6 + 6 * i) == Some(b"DFLT")).or((n > 0).then_some(0))?;
+        let script = scripts + u16at(scripts + 6 + 6 * rec)?;
+        let values = script + u16at(script).filter(|&o| o != 0)?;
+        let count = u16at(values + 2)?.min(u16at(tags)?);
+        let coord = |tag: &[u8; 4]| {
+            let i = (0..count).find(|&i| b.get(tags + 2 + 4 * i..tags + 6 + 4 * i) == Some(&tag[..]))?;
+            i16at(values + u16at(values + 4 + 2 * i)? + 2)
+        };
+        let bottom = coord(b"ideo")?;
+        let top = coord(b"idtp").unwrap_or(bottom + font.upm as i32);
+        Some((top + bottom).div_euclid(2))
     }
     /// The font's horizontal DIP line `(ascent, descent)`: GDI VDMX metrics for the base face under a GDI
     /// measuring mode (falling back to natural when the font has no VDMX entry), else natural.
@@ -322,8 +399,11 @@ impl<'a> Fonts<'a> {
                 // 667 + 156 px without its 24 px gap).
                 let (asc, desc, _) = Self::line_design(font);
                 let k = em * g.ppd() / font.upm as f32;
+                // Back to DIPs times the f32 reciprocal of ppd, not divided by it (VM: Tahoma's 13 px ascent at 120 dpi is
+                // 10.400001 DIP, 13·0.8, where 13 / 1.25 is 10.3999996 and a baseline on a half-pixel tie snaps a pixel high).
                 let px = |du: i32| (du as f32 * k).round();
-                return (px(asc) / g.ppd(), px(desc) / g.ppd());
+                let r = 1.0 / g.ppd();
+                return (px(asc) * r, px(desc) * r);
             }
         }
         Self::vmetrics_natural(font, em)
@@ -357,7 +437,7 @@ impl<'a> Fonts<'a> {
         };
         let upm = font.upm as f32;
         let (a_du, d_du) = Self::gdi_compat_du(font, em, p, s);
-        let snap = |du: f32| rhu(du * em / upm * p) / p;
+        let snap = |du: f32| rhu(du * em / upm * p) * (1.0 / p);
         (snap(a_du as f32), snap(d_du as f32))
     }
     /// `GetGdiCompatibleMetrics`' ascent and descent in design units at `em·p·s` device pixels: the VDMX record
@@ -454,9 +534,15 @@ pub struct TextFormat {
     /// (1) gives every line that height and baseline; PROPORTIONAL (2) scales the line's own height and
     /// baseline by them.
     pub line_spacing: (u8, f32, f32),
+    /// `SetIncrementalTabStop`: the distance between tab stops; 0 is DirectWrite's default, four ems.
+    pub tab: f32,
 }
 
 impl TextFormat {
+    /// The incremental tab stop: the one set, else four ems.
+    pub(crate) fn tab_step(&self) -> f32 {
+        if self.tab > 0.0 { self.tab } else { 4.0 * self.em }
+    }
     /// A line box `(height, baseline)` after the format's line spacing.
     fn spaced(&self, h: f32, bl: f32) -> (f32, f32) {
         match self.line_spacing {
@@ -473,6 +559,11 @@ impl TextFormat {
 #[derive(Clone, Debug)]
 pub struct GlyphRun {
     pub x: f32,
+    /// The pen this run was placed at in its line before alignment: its left edge. A right-to-left run's `x` is its
+    /// right end, and the line's alignment offset joins `left` before the run's width does, as DirectWrite adds them,
+    /// so that end rounds as native's (VM: a bold Segoe UI right-to-left line at 168 DPI whose first run ends at
+    /// 240.00002, not 240, moving a glyph on a half-pixel tie).
+    pub left: f32,
     pub y: f32,
     /// The run box's top edge (baseline − `font_asc`), carried as its own value rather than
     /// recomputed from `y` in the caret. A vertical paragraph-alignment shift (`voffset`) moves it
@@ -504,6 +595,8 @@ pub struct GlyphRun {
     /// A vertical layout's offset from the central baseline to this run font's horizontal baseline (an upright
     /// run's in unrounded design units, which only its underline uses).
     pub vhalf: f32,
+    /// The drawing effect this run draws with ([`LayoutOpts::effects`]); 0 is the layout's own brush.
+    pub effect: u32,
 }
 
 /// An inline object placed by the layout (`IDWriteTextRenderer::DrawInlineObject`): a trimming
@@ -521,6 +614,12 @@ pub struct InlinePlacement {
     /// A trimming sign's ellipsis glyph (in the format's face) and em: the sign draws it on the line's
     /// baseline across its width. `None` for an application's inline object, which the app draws.
     pub sign: Option<(u16, f32)>,
+    /// The cell the object holds on its line, `[lead, advance]`: it starts `lead` before `x` and is `advance` wide, the
+    /// object's width until justification widens it.
+    pub cell: [f32; 2],
+    /// A trimming sign's drawing effect: the first trimmed character's (VM: a sign after 'abcdef' draws in the effect over
+    /// 'g', not 'f''s; r45 45403).
+    pub effect: u32,
 }
 
 /// One entry in the layout's draw-order output: either a glyph run or an inline object, matching the
@@ -553,6 +652,8 @@ pub struct Decoration {
     /// 1 in a vertical layout: drawn turned 90° clockwise about (`x`, `y`) like its run, the line
     /// `offset` below that origin in the turned frame; 0 otherwise.
     pub orient: u8,
+    /// The drawing effect of the decorated runs ([`LayoutOpts::effects`]); 0 is the layout's own brush.
+    pub effect: u32,
 }
 
 /// Snap an underline's offset below the baseline to a whole device pixel so the line sits on the pixel
@@ -599,7 +700,10 @@ pub(crate) fn round_half_up(v: f32) -> f32 {
 impl Run {
     fn shift_x(&mut self, dx: f32) {
         match self {
-            Run::Glyph(g) => g.x += dx,
+            Run::Glyph(g) => {
+                g.x += dx;
+                g.left += dx;
+            }
             Run::Inline(o) => o.x += dx,
         }
     }
@@ -679,6 +783,7 @@ pub struct TextMetrics {
 }
 
 /// The full result of laying out a string, mirroring what an `IDWriteTextLayout` reports.
+#[derive(Clone)]
 pub struct Layout {
     /// Draw-order output: glyph runs and inline objects (per line, then visual order; a hard
     /// newline ends a line with a zero-glyph run, as DirectWrite emits).
@@ -704,6 +809,12 @@ pub struct Layout {
     /// ends in a hard line break): DirectWrite puts that caret on the fresh empty line below, which
     /// carries no glyph run. `None` when the last content line owns the end caret.
     empty_line_caret: Option<Caret>,
+    /// A vertical layout's box width, across which its columns stack (device x = width − column-frame y); `None` for
+    /// a horizontal layout. Its trimming signs keep the column frame and draw through it.
+    column_width: Option<(f32, f32)>,
+    /// The UTF-16 ranges of the format spans DirectWrite's fast path takes, each drawn as one run per line
+    /// ([`fastpath`]).
+    pub(crate) fast: Vec<(u32, u32)>,
 }
 
 /// Result of `IDWriteTextLayout::HitTestTextPosition`: the caret point (`x`,`y`) and the
@@ -754,18 +865,57 @@ impl Layout {
         self.runs.iter().filter_map(Run::glyph)
     }
 
-    /// What a draw paints, in order: the glyph runs and each horizontal trimming sign as a run of its ellipsis
-    /// glyph on the line's baseline (VM r25 30734: Impact's dots under a fully trimmed line). A sign's run has
-    /// no text position (`u32::MAX`), so it draws with the format's own face. ponytail: an upright (vertical)
-    /// sign is not drawn yet.
+    /// What a draw paints, in order: the glyph runs and each trimming sign as a run of its ellipsis glyph on the
+    /// line's baseline (VM r25 30734: Impact's dots under a fully trimmed line). A sign's run has no text position
+    /// (`u32::MAX`), so it draws with the sign's face. A vertical layout's sign stands upright in its column, from the
+    /// start of its box along it (VM r25 30076: Leelawadee UI read bottom to top shows the vertical ellipsis turned with
+    /// it; seven faces, both reading directions). The glyph runs draw in text order, as DirectWrite's layout walks its
+    /// runs, not their visual order, so where runs overlap a pixel the later one in the text blends last (VM r25 30298: a
+    /// bold '3' reaching into the Hebrew run before it); the signs, with no text position, come after them.
+    /// The layout cut into consecutive stretches of one drawing effect ([`LayoutOpts::effects`]) in drawing order: the glyph
+    /// runs (by text position, a trimming sign last with its first trimmed character's effect) and then the decorations, each stretch a
+    /// layout of its own with its effect, so drawing them in turn draws every run and line in native's order.
+    pub(crate) fn effect_stretches(&self) -> Vec<(u32, Layout)> {
+        let mut runs: Vec<&Run> = self.runs.iter().collect();
+        runs.sort_by_key(|r| match r { Run::Glyph(g) => g.text_pos, Run::Inline(_) => u32::MAX });
+        let fx = |r: &Run| match r { Run::Glyph(g) => g.effect, Run::Inline(p) => p.effect };
+        let mut out: Vec<(u32, Layout)> = Vec::new();
+        let empty = Layout { runs: Vec::new(), decorations: Vec::new(), ..self.clone() };
+        for r in runs {
+            match out.last_mut() {
+                Some((e, l)) if *e == fx(r) && l.decorations.is_empty() => l.runs.push(r.clone()),
+                _ => out.push((fx(r), Layout { runs: vec![r.clone()], ..empty.clone() })),
+            }
+        }
+        for d in &self.decorations {
+            match out.last_mut() {
+                Some((e, l)) if *e == d.effect && l.runs.is_empty() => l.decorations.push(*d),
+                _ => out.push((d.effect, Layout { decorations: vec![*d], ..empty.clone() })),
+            }
+        }
+        out
+    }
+
     pub(crate) fn drawn_runs(&self) -> impl Iterator<Item = std::borrow::Cow<'_, GlyphRun>> {
-        self.runs.iter().filter_map(|r| match r {
+        let mut runs: Vec<&Run> = self.runs.iter().collect();
+        runs.sort_by_key(|r| match r {
+            Run::Glyph(g) => g.text_pos,
+            Run::Inline(_) => u32::MAX,
+        });
+        runs.into_iter().filter_map(|r| match r {
             Run::Glyph(g) => Some(std::borrow::Cow::Borrowed(g)),
-            Run::Inline(p) => p.sign.filter(|_| !p.sideways).map(|(id, em)| {
+            Run::Inline(p) => p.sign.filter(|_| !p.sideways || self.column_width.is_some()).map(|(id, em)| {
+                let (x, y, orient) = match self.column_width.filter(|_| p.sideways) {
+                    // The sign shares the line's unsnapped central baseline; the renderer snaps the column once
+                    // after the layout origin has been added, exactly as for an upright glyph run.
+                    Some((w, _)) => (w - (p.y + p.baseline), p.x, 2),
+                    None => (p.x, p.y + p.baseline, 0),
+                };
                 std::borrow::Cow::Owned(GlyphRun {
-                    x: p.x,
-                    y: p.y + p.baseline,
-                    top: p.y,
+                    x,
+                    left: x,
+                    y,
+                    top: if orient == 2 { y } else { p.y },
                     level: 0,
                     glyphs: vec![id],
                     advances: vec![p.width],
@@ -776,8 +926,9 @@ impl Layout {
                     font_asc: 0.0,
                     font_height: 0.0,
                     em,
-                    orient: 0,
+                    orient,
                     vhalf: 0.0,
+                    effect: p.effect,
                 })
             }),
         })
@@ -1058,35 +1209,73 @@ fn active_features(feats: &[Feature], text: &str, s: usize, e: usize) -> Vec<rus
 /// `upright`: a vertical layout's upright run shapes top to bottom (the `vert` forms), each glyph advancing by
 /// its vertical advance and hanging from its vertical origin with no offset of its own.
 fn shape_run(font: &Font, text: &str, s: usize, e: usize, ctx: (usize, usize), rtl: bool, feats: &[rustybuzz::Feature], upright: bool) -> Vec<Glyph> {
-    let mut buf = rustybuzz::UnicodeBuffer::new();
-    // DirectWrite's Thai/Lao engine prepares the text over the whole shaping span: a mark with nothing to sit on
-    // shapes onto a dotted circle of its own (VM: the tone mark of 'ศะ้' after its sara a), and a few marks move.
-    let span = &text[ctx.0..ctx.1];
-    let thai_lao = span.chars().map(|c| unicode_script::UnicodeScript::script(&c)).find(|sc| !matches!(sc, unicode_script::Script::Common | unicode_script::Script::Inherited));
-    match thai_lao {
-        Some(unicode_script::Script::Thai | unicode_script::Script::Lao) => {
-            for (ch, b) in shaping::thai_lao_prepare(span) {
-                let b = ctx.0 + b;
-                if (s..e).contains(&b) {
-                    buf.add(ch, (b - s) as u32);
+    let make = || {
+        let mut buf = rustybuzz::UnicodeBuffer::new();
+        // DirectWrite's Thai/Lao engine prepares the text over the whole shaping span: a mark with nothing to sit on
+        // shapes onto a dotted circle of its own (VM: the tone mark of 'ศะ้' after its sara a), and a few marks move.
+        let span = &text[ctx.0..ctx.1];
+        let thai_lao = span.chars().map(|c| unicode_script::UnicodeScript::script(&c)).find(|sc| !matches!(sc, unicode_script::Script::Common | unicode_script::Script::Inherited));
+        match thai_lao {
+            Some(unicode_script::Script::Thai | unicode_script::Script::Lao) => {
+                for (ch, b) in shaping::thai_lao_prepare(span) {
+                    let b = ctx.0 + b;
+                    if (s..e).contains(&b) {
+                        buf.add(ch, (b - s) as u32);
+                    }
+                }
+            }
+            _ => {
+                // DirectWrite's Indic engine gives every mark with no base before it a dotted circle and a cluster of its
+                // own, where the shaper puts one circle before the whole run of such marks (VM: 'ිං', 'िं' and 'ி்' with
+                // nothing before them are two clusters each, ◌ි ◌ං; r44 44971: the marks after an inline object over
+                // their consonant break onto two lines). A mark is base-less at the run's start or after a character
+                // that is not a letter, until the next letter. Khmer's engine does the same, a consonant after a coeng being
+                // its subscript and no base (VM: a weight range splitting 'ខ្មែរ' after 'ខ' shapes '្មែរ' as ◌្ម ◌ែ រ; r44
+                // 44402).
+                use unicode_properties::{GeneralCategory as G, UnicodeGeneralCategory};
+                use unicode_script::{Script as Sc, UnicodeScript};
+                let mut orphan = true;
+                let mut coeng = false;
+                for (o, ch) in text[s..e].char_indices() {
+                    let gc = ch.general_category();
+                    let mark = matches!(gc, G::NonspacingMark | G::SpacingMark | G::EnclosingMark);
+                    let indic = matches!(ch.script(), Sc::Devanagari | Sc::Bengali | Sc::Gurmukhi | Sc::Gujarati | Sc::Oriya | Sc::Tamil | Sc::Telugu | Sc::Kannada | Sc::Malayalam | Sc::Sinhala | Sc::Khmer);
+                    if mark && orphan && indic {
+                        buf.add('\u{25CC}', o as u32);
+                    }
+                    buf.add(ch, o as u32);
+                    if !mark && gc != G::Format && !coeng {
+                        orphan = !ch.is_alphabetic();
+                    }
+                    coeng = ch == '\u{17D2}';
                 }
             }
         }
-        _ => buf.push_str(&text[s..e]),
-    }
-    buf.set_pre_context(&text[ctx.0..s]);
-    buf.set_post_context(&text[e..ctx.1]);
-    // DirectWrite shows a variation selector on its own with the font's glyph and advance (a lone VS16 the
-    // face lacks: its .notdef box at full advance, VM r25 30422), where HarfBuzz would hide it; any other
-    // default-ignorable character alone in its cluster is hidden as HarfBuzz does, below.
-    buf.set_flags(rustybuzz::BufferFlags::PRESERVE_DEFAULT_IGNORABLES);
-    buf.set_direction(match (upright, rtl) {
-        (true, _) => rustybuzz::Direction::TopToBottom,
-        (false, true) => rustybuzz::Direction::RightToLeft,
-        (false, false) => rustybuzz::Direction::LeftToRight,
-    });
-    let out = rustybuzz::shape(&font.hb(), feats, buf);
+        buf.set_pre_context(&text[ctx.0..s]);
+        buf.set_post_context(&text[e..ctx.1]);
+        // DirectWrite shows a variation selector on its own with the font's glyph and advance (a lone VS16 the
+        // face lacks: its .notdef box at full advance, VM r25 30422), where HarfBuzz would hide it; any other
+        // default-ignorable character alone in its cluster is hidden as HarfBuzz does, below.
+        buf.set_flags(rustybuzz::BufferFlags::PRESERVE_DEFAULT_IGNORABLES);
+        buf.set_direction(match (upright, rtl) {
+            (true, _) => rustybuzz::Direction::TopToBottom,
+            (false, true) => rustybuzz::Direction::RightToLeft,
+            (false, false) => rustybuzz::Direction::LeftToRight,
+        });
+        buf
+    };
+    let out = rustybuzz::shape(&font.hb(), feats, make());
     let (infos, pos) = (out.glyph_infos(), out.glyph_positions());
+    // DirectWrite's shaper turns 'vpal' on with 'vkrn' in vertical text (the shaping library's vertical positioning
+    // features: vert, mark, mkmk, dist, vkrn, vpal), and the layout keeps the placement it gives an upright glyph as the
+    // glyph's offset along the column, its advance the font's own (VM r43 43459: Yu Gothic's か and な at em 20, offsets
+    // -57 and -20 units, their vpal placements, advances a full em).
+    let vpal = upright.then(|| {
+        let mut f = feats.to_vec();
+        f.push(rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(b"vpal"), 1, ..));
+        rustybuzz::shape(&font.hb(), &f, make())
+    });
+    let vpal_dy = |k: usize| vpal.as_ref().filter(|v| v.len() == infos.len()).map_or(0, |v| v.glyph_positions()[k].y_offset - pos[k].y_offset);
     // A top-to-bottom (upright) run comes back in logical order whatever its level; only a right-to-left one is
     // visual (r25 30497: an upright emoji ZWJ run of a bottom-to-top column keeps its logical glyph order).
     let visual_rtl = rtl && !upright;
@@ -1094,9 +1283,10 @@ fn shape_run(font: &Font, text: &str, s: usize, e: usize, ctx: (usize, usize), r
     let mut glyphs: Vec<Glyph> = infos
         .iter()
         .zip(pos)
-        .map(|(i, p)| match upright {
-            // ponytail: GPOS vertical placement (vpal/vkrn offsets) is dropped; add it when a scene needs it.
-            true => Glyph { id: i.glyph_id as u16, cluster: i.cluster, advance: vadvance.filter(|_| p.y_advance != 0).unwrap_or(-p.y_advance), dx: 0, dy: 0 },
+        .enumerate()
+        .map(|(k, (i, p))| match upright {
+            // ponytail: GPOS vertical placement other than vpal's (a vkrn offset) is dropped; add it when a scene needs it.
+            true => Glyph { id: i.glyph_id as u16, cluster: i.cluster, advance: vadvance.filter(|_| p.y_advance != 0).unwrap_or(-p.y_advance), dx: -vpal_dy(k), dy: 0 },
             false => Glyph { id: i.glyph_id as u16, cluster: i.cluster, advance: p.x_advance, dx: p.x_offset, dy: p.y_offset },
         })
         .collect();
@@ -1115,6 +1305,22 @@ fn shape_run(font: &Font, text: &str, s: usize, e: usize, ctx: (usize, usize), r
         let own = text[s + c..s + next].chars().any(|h| hidden_ignorable(h) && font.tt().glyph_index(h).map_or(0, |g| g.0) == glyphs[k].id);
         if (alone && (hidden_ignorable(ch) || ch == '\t')) || (!alone && own) {
             glyphs[k] = Glyph { id: space, cluster: glyphs[k].cluster, advance: 0, dx: 0, dy: 0 };
+        }
+    }
+    // A ZWJ starting the run is a cluster of its own. DirectWrite clusters a run's text as Unicode's extended
+    // grapheme clusters, where a ZWJ joins the pictograph after it only when a pictograph comes before it (UAX #29
+    // GB11); HarfBuzz joins a pictograph to any ZWJ before it (r25 30497: a range boundary inside 👨 starts the run
+    // "ZWJ 👩 ZWJ 👧", which DirectWrite clusters [0, 1, 1, 1, 1, 1]). Only when the ZWJ kept a glyph of its own.
+    if text[s..e].starts_with('\u{200D}') && glyphs.iter().filter(|g| g.cluster == 0).count() > 1 {
+        let zwj = font.tt().glyph_index('\u{200D}').map_or(0, |g| g.0);
+        // A right-to-left run comes back in visual order, its logically first glyph last.
+        let lead = if visual_rtl { glyphs.len() - 1 } else { 0 };
+        if glyphs[lead].cluster == 0 && (glyphs[lead].id == space || glyphs[lead].id == zwj) {
+            for (k, g) in glyphs.iter_mut().enumerate() {
+                if g.cluster == 0 && k != lead {
+                    g.cluster = '\u{200D}'.len_utf8() as u32;
+                }
+            }
         }
     }
     // HarfBuzz joins a regional-indicator pair into one cluster; DirectWrite keeps one cluster per indicator
@@ -1157,23 +1363,22 @@ fn hidden_ignorable(ch: char) -> bool {
 /// Whether the character at byte `b` continues the cluster before it: a combining mark, a joiner or
 /// selector, an emoji modifier, tag or keycap, or the character after a ZWJ or a virama. A regional indicator
 /// does not continue its partner: native splits a flag pair at a family boundary (r25 30858).
-fn continues_cluster(text: &str, b: usize) -> bool {
+pub(crate) fn continues_cluster(text: &str, b: usize) -> bool {
+    use unicode_properties::{GeneralCategory as G, UnicodeGeneralCategory};
     let (Some(ch), Some(prev)) = (text.get(b..).and_then(|t| t.chars().next()), text.get(..b).and_then(|t| t.chars().next_back())) else { return false };
-    // A consonant after a virama joins its conjunct (r25 30247: a range starting on the त of स्ते).
+    // A consonant after a virama joins its conjunct (r25 30247: a range starting on the त of स्ते), and after the
+    // Khmer coeng its subscript (r45 45715: a range starting on the ម of ខ្មែ).
+    // Any combining mark continues the cluster before it, in every script (r44 44017: an underline range ending
+    // between 'ব' and its vowel sign 'া' leaves 'বা' one cluster), as do the joiners, emoji modifiers and tags.
     prev == '\u{200D}'
-        || matches!(prev as u32, 0x094D | 0x09CD | 0x0A4D | 0x0ACD | 0x0B4D | 0x0BCD | 0x0C4D | 0x0CCD | 0x0D4D | 0x0DCA)
-        || matches!(ch as u32,
-            0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7
-            | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06DC | 0x06DF..=0x06E4 | 0x06E7..=0x06E8 | 0x06EA..=0x06ED
-            | 0x0900..=0x0903 | 0x093A..=0x093C | 0x093E..=0x094F | 0x0951..=0x0957 | 0x0962..=0x0963
-            | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E
-            | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x200C..=0x200D | 0x20D0..=0x20FF | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F
-            | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F | 0xE0100..=0xE01EF)
+        || matches!(prev as u32, 0x094D | 0x09CD | 0x0A4D | 0x0ACD | 0x0B4D | 0x0BCD | 0x0C4D | 0x0CCD | 0x0D4D | 0x0DCA | 0x17D2)
+        || matches!(ch.general_category(), G::NonspacingMark | G::SpacingMark | G::EnclosingMark)
+        || matches!(ch as u32, 0x200C..=0x200D | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F)
 }
 
 /// Whitespace a line can end in as trailing whitespace; a tab is content (VM r25 30843: a line ending in a
 /// tab reports no trailing whitespace).
-fn is_trailing_space(ch: char) -> bool {
+pub(crate) fn is_trailing_space(ch: char) -> bool {
     ch.is_whitespace() && ch != '\t'
 }
 
@@ -1219,6 +1424,116 @@ fn itemize(text: &str, s: usize, e: usize, levels: &[Level], breaks: &[usize]) -
     runs
 }
 
+/// Each glyph's (advance, ascender) offset in DIPs: the shaper's placement, under a GDI mode in whole shaping pixels.
+#[allow(clippy::too_many_arguments)]
+fn glyph_offsets(fonts: &Fonts, font: &Font, s: usize, glyphs: &[Glyph], advances: &[f32], scale: f32, rtl: bool, up: bool, gdi: Option<&super::gdi::GdiMeasure>, gdi_rtl: Option<&super::gdi::GdiMeasure>) -> Vec<(f32, f32)> {
+    let bold = fonts.bold_delta(font, s) != 0;
+    let (mut pen_du, mut pen) = (0i32, 0f32);
+    // The last advancing glyph, the base a mark hangs on: (id, shaper's placement, design advance, design pen, pen,
+    // reported offset, own advance, shaper's y placement, reported y offset).
+    let mut base: Option<(u16, i32, i32, i32, f32, f32, f32, i32, f32)> = None;
+    let tt = font.tt();
+    glyphs
+        .iter()
+        .zip(advances)
+        .map(|(g, &a)| {
+            // Under a GDI mode a zero-advance glyph on a mark anchor of the advancing glyph before it rounds its anchors
+            // and placement separately ([`super::gdi::GdiMeasure::mark_offset`]). The shaper's placement is the base's
+            // anchor less the mark's, plus the base's own placement and the mark's remainder, less the design advances
+            // between them in visual order (a right-to-left mark sits left of its base, its pen past the base's advance).
+            // Its y rounds the same way, the base's anchor, the mark's and the rest each on its own (VM print page r47 47807:
+            // Arial's acute on 'x' at ppem 9, anchors at 1219 and 1547 units, 5 − 7 = −2 px where one rounding of −328
+            // units gives −1).
+            let anchors = gdi.or(gdi_rtl).zip(base).filter(|_| g.advance == 0).and_then(|(m, b)| Some((m, b, font.mark_anchors(b.0, g.id)?)));
+            let mark = anchors.and_then(|(m, (_, b_dx, b_adv, b_pen_du, b_pen, b_x, b_own, ..), (ba, ma))| {
+                let between = if rtl { b_adv + b_pen_du - pen_du } else { pen_du - b_pen_du };
+                m.mark_offset((ba[0], ma[0]), g.dx - (ba[0] - ma[0]) - b_dx + between, rtl, if rtl { b_x + b_own } else { b_x }, pen - b_pen)
+            });
+            let mark_y = anchors.and_then(|(m, (.., b_dy, b_y), (ba, ma))| m.mark_offset_y((ba[1], ma[1]), g.dy - (ba[1] - ma[1]) - b_dy, b_y));
+            // Under design advances a left-to-right mark keeps to its base, so the base's bold widening comes off its
+            // placement (r25 30086, 30902: Segoe UI Emoji's family girl 41 design units, round(upem/50), further left). A
+            // right-to-left mark's offset already counts it through the base's own advance.
+            let widen = base
+                .filter(|&(b, ..)| bold && gdi.is_none() && !rtl && !up && g.advance == 0 && font.has_outline(b) && font.mark_anchors(b, g.id).is_some())
+                .map_or(0, |_| fonts.bold_delta(font, s));
+            let x = gdi.filter(|_| g.dx != 0).and_then(|m| m.offset(pen_du + g.dx, pen)).unwrap_or((g.dx - widen) as f32 * scale);
+            // A right-to-left glyph's offset is DirectWrite's: the renderer ends the glyph's own advance at the pen
+            // and points the offset left (`text::rtl_glyphs`), so the shaper's visual offset becomes
+            // `advance − own − offset` (a kern moves the advance alone; VM: native reports no offset for it).
+            // Under a GDI mode the shaper's offset rounds to shaping pixels on its own; a zero-advance glyph instead
+            // lands on its shaping position in whole pixels from the run's right edge, less the whole-pixel pen (the
+            // left-to-right rule mirrored). r25 census: every non-bold right-to-left GDI glyph.
+            // ponytail: a bold-simulated run's zero-advance glyphs off a mark anchor keep the unsnapped offset; native
+            // lands them a pixel or two from this rule, the bold pixels' share of the pen being open.
+            let (x, own) = if rtl && !up {
+                let own = fonts.advance(font, s, g.id, tt.glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(g.id)).map_or(0, i32::from), scale);
+                let rest = a - own;
+                let x = match gdi_rtl.and_then(|m| m.offset(0, 0.0).map(|_| m)) {
+                    Some(_) if g.dx != 0 && g.advance == 0 && bold => rest - x,
+                    Some(m) if g.dx != 0 && g.advance == 0 => rest + m.offset(pen_du - g.dx, pen).unwrap_or(0.0),
+                    Some(m) if g.dx != 0 => rest + m.offset(-g.dx, 0.0).unwrap_or(0.0),
+                    Some(_) => rest,
+                    None => rest - x,
+                };
+                (x, own)
+            } else {
+                (x, 0.0)
+            };
+            let x = mark.unwrap_or(x);
+            let y = mark_y.or_else(|| gdi.or(gdi_rtl).and_then(|m| m.offset_y(g.dy))).unwrap_or(g.dy as f32 * scale);
+            if g.advance != 0 {
+                base = Some((g.id, g.dx, g.advance, pen_du, pen, x, own, g.dy, y));
+            }
+            (pen_du, pen) = (pen_du + g.advance, pen + a);
+            (x, y)
+        })
+        .collect()
+}
+
+/// An upright cluster's glyph offsets from the run's horizontal shaping (`hg`, its advances `ha` and offsets `ho`): across
+/// the column `x − w/2 + own/2` for the glyph's horizontal position `x`, its cluster's horizontal advance `w` and its own
+/// advance, in design units halved whole, or whole pixels under a GDI mode; along it, back over the vertical advances of
+/// the cluster's glyphs before it.
+#[allow(clippy::too_many_arguments)]
+fn upright_offsets(fonts: &Fonts, font: &Font, s: usize, hg: &[Glyph], ha: &[f32], ho: &[(f32, f32)], vadv: &[f32], scale: f32, gdi: Option<&super::gdi::GdiMeasure>, rtl: bool, out: &mut [(f32, f32)]) {
+    let delta = fonts.bold_delta(font, s);
+    let tt = font.tt();
+    let own_du = |g: &Glyph| tt.glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(g.id)).map_or(0, i32::from);
+    // The design-unit width a natural layout gives a glyph: the bold widening on an inked advancing glyph.
+    let widened = |id: u16, adv: i32| adv + if delta != 0 && adv != 0 && font.has_outline(id) { delta } else { 0 };
+    let mut i = 0;
+    while i < hg.len() {
+        let end = (i..hg.len()).find(|&k| hg[k].cluster != hg[i].cluster).unwrap_or(hg.len());
+        let (mut x, mut x_du, mut along) = (0.0f32, 0i32, 0.0f32);
+        let w: f32 = ha[i..end].iter().sum();
+        let w_du: i32 = hg[i..end].iter().map(|g| widened(g.id, g.advance)).sum();
+        for k in i..end {
+            let own = own_du(&hg[k]);
+            // A right-to-left reference places the glyph from the cluster's right end.
+            let (xp, xp_du) = if rtl { (w - x - ha[k], w_du - x_du - widened(hg[k].id, hg[k].advance)) } else { (x, x_du) };
+            let across = match gdi.and_then(|m| m.whole(0.0).map(|_| m)) {
+                // The cluster's whole-pixel width and the glyph's own advance each halve whole, down, as the design ones do
+                // (VM probes, Segoe UI Emoji's family upright at device em 40, GDI classic and natural, 96 and 144 DPI: the
+                // woman, 21 px own in a 50 px cluster at 27, sits 12 px across top to bottom and -15 bottom to top; r25 30743:
+                // 14 own in 33 at 18, 9).
+                Some(m) => {
+                    let p = m.ppd();
+                    let own_px = (fonts.advance(font, s, hg[k].id, own, scale) * p).round();
+                    let at = m.whole(xp + ho[k].0).unwrap_or(0.0) * p;
+                    (at - ((w * p).round() / 2.0).floor() + (own_px / 2.0).floor()) / p
+                }
+                None => (xp_du + (ho[k].0 / scale).round() as i32 - w_du / 2 + widened(hg[k].id, own) / 2) as f32 * scale,
+            };
+            out[k] = (-along, across);
+            x += ha[k];
+            x_du += widened(hg[k].id, hg[k].advance);
+            along += vadv[k];
+        }
+        i = end;
+    }
+}
+
+
 /// Build a shaped glyph run (DIP advances/offsets, UTF-16 cluster map) from a logical run.
 /// `cut`: the run ends where the line (or its visible part) is cut, not at a format or script change. Such a
 /// run keeps the kerning its last cluster has with the next one: DirectWrite shapes the paragraph before it
@@ -1229,23 +1544,47 @@ fn itemize(text: &str, s: usize, e: usize, levels: &[Level], breaks: &[usize]) -
 /// cluster when the span continues there at the same em and script, keeping only `[s,e)`'s glyphs, so its last
 /// glyph kerns against what follows.
 #[allow(clippy::too_many_arguments)]
-fn shape_cut(fonts: &Fonts, font: &Font, text: &str, s: usize, e: usize, ctx: (usize, usize), rtl: bool, feats: &[rustybuzz::Feature], up: bool, extend: bool) -> Vec<Glyph> {
-    let script = |b: usize| text[b..].chars().next().map(|c| c.script()).filter(|&c| c != Script::Common && c != Script::Inherited);
-    let own = text[s..e].chars().rev().map(|c| c.script()).find(|&c| c != Script::Common && c != Script::Inherited);
-    let next = (extend && e < ctx.1 && fonts.em_at(e) == fonts.em_at(s) && (own.is_none() || script(e).is_none() || script(e) == own)).then(|| {
-        let mut z = e + text[e..].chars().next().map_or(0, char::len_utf8);
-        while z < ctx.1 && continues_cluster(text, z) {
-            z += text[z..].chars().next().map_or(0, char::len_utf8);
+fn shape_cut(font: &Font, text: &str, s: usize, e: usize, ctx: (usize, usize), rtl: bool, feats: &[rustybuzz::Feature], up: bool, soft: (usize, usize)) -> Vec<Glyph> {
+    // DirectWrite shapes a span once and splits it into runs afterwards, at the splits shaping does not cross: a run
+    // between softer ones (a decoration, a style resolving to the same face) takes its glyphs from the span shaped whole,
+    // so its letters still kern, join and substitute against the text around it, each cluster in the run it starts (VM
+    // r25 30475: 'V' kerns against the struck-through 'A' after it; r51 54942: an underline range starting on the alef of
+    // 'سلام' keeps the alef's form after the lam, a contextual one). The span ends where the script changes.
+    let script = |c: char| Some(c.script()).filter(|&c| c != Script::Common && c != Script::Inherited);
+    // A neutral-only run keeps the preceding script. Its shaping context stops before a
+    // following script change, so a space after a fallback run keeps its unkerned advance.
+    let own = text[s..e].chars().rev().find_map(script).or_else(|| text[..s].chars().rev().find_map(script));
+    let fits = |c: char| own.is_none() || script(c).is_none_or(|sc| Some(sc) == own);
+    let (lo_max, hi_max) = (soft.0.max(ctx.0), soft.1.min(ctx.1));
+    let mut lo = s;
+    while lo > lo_max {
+        let Some((p, c)) = text[..lo].char_indices().next_back() else { break };
+        if p < lo_max || !fits(c) {
+            break;
         }
-        z
-    });
-    match next {
-        Some(z) => shape_run(font, text, s, z, ctx, rtl, feats, up).into_iter().filter(|g| (g.cluster as usize) < e - s).collect(),
-        None => shape_run(font, text, s, e, ctx, rtl, feats, up),
+        lo = p;
     }
+    let mut hi = e;
+    while hi < hi_max {
+        let Some(c) = text[hi..].chars().next() else { break };
+        if !fits(c) {
+            break;
+        }
+        hi += c.len_utf8();
+    }
+    if (lo, hi) == (s, e) {
+        return shape_run(font, text, s, e, ctx, rtl, feats, up);
+    }
+    let (a, b) = ((s - lo) as u32, (e - lo) as u32);
+    shape_run(font, text, lo, hi, ctx, rtl, feats, up).into_iter().filter(|g| (a..b).contains(&g.cluster)).map(|g| Glyph { cluster: g.cluster - a, ..g }).collect()
 }
 
-fn build_run(fonts: &Fonts, fmt: &TextFormat, text: &str, s: usize, e: usize, level: u8, levels: &[Level], feats: &[Feature], cut: bool, line: (usize, usize)) -> ShapedRun {
+/// The span between the hard splits around `[s, e)`, the splits shaping does not cross (see [`shape_cut`]).
+fn soft_span(hard: &[usize], s: usize, e: usize, len: usize) -> (usize, usize) {
+    (hard.iter().copied().filter(|&h| h <= s).max().unwrap_or(0), hard.iter().copied().filter(|&h| h >= e).min().unwrap_or(len))
+}
+
+fn build_run(fonts: &Fonts, fmt: &TextFormat, text: &str, s: usize, e: usize, level: u8, levels: &[Level], feats: &[Feature], soft: (usize, usize), line: (usize, usize)) -> ShapedRun {
     let font = fonts.at(s);
     // Per-range SetFontSize: this run's em is the span's override (if any), else the base format em.
     // One itemized run never straddles a format boundary (they are break points), so `em_at(s)` is the
@@ -1259,10 +1598,14 @@ fn build_run(fonts: &Fonts, fmt: &TextFormat, text: &str, s: usize, e: usize, le
     // break (VM: 'مرحبا' wrapped a letter a line joins its letters across the breaks, but with any feature set,
     // even kern on, shows an isolated meem; r25 30477), yet aligns the line on the width it had shaped as part
     // of the paragraph (r25 30009: 'AV' broken under an explicit kern range draws unkerned, centred kerned).
+    // The line's piece stops where its trailing whitespace starts (VM r50 52053: Calibri's Arabic under an explicit kern
+    // range wrapped after 'مرحبا ' draws its alef unkerned, 9.67 DIPs, not the 8.27 it kerns to before the space, the line
+    // still aligned on the kerned width; unwrapped and trimmed there, the space inside the line, it stays kerned).
     let (s16, e16) = (u16_pos(text, s), u16_pos(text, e));
     let typography = feats.iter().any(|f| f.start <= s16 && e16 <= f.end);
-    let ctx = if typography { (para_ctx.0.max(line.0), para_ctx.1.min(line.1)) } else { para_ctx };
-    let shape = |ctx: (usize, usize)| shape_cut(fonts, font, text, s, e, ctx, rtl, &active_features(feats, text, s, e), up, cut);
+    let line_end = trailing_ws_start(text, line.0, line.1).max(e);
+    let ctx = if typography { (para_ctx.0.max(line.0), para_ctx.1.min(line_end)) } else { para_ctx };
+    let shape = |ctx: (usize, usize)| shape_cut(font, text, s, e, ctx, rtl, &active_features(feats, text, s, e), up, soft);
     let glyphs = shape(ctx);
     let width_of = |gs: &[Glyph]| -> f32 { gs.iter().map(|g| fonts.advance_dir(font, s, g.id, g.advance, scale, up)).sum() };
     let align_delta = if ctx != para_ctx { width_of(&shape(para_ctx)) - width_of(&glyphs) } else { 0.0 };
@@ -1288,56 +1631,43 @@ fn build_run(fonts: &Fonts, fmt: &TextFormat, text: &str, s: usize, e: usize, le
     // ponytail: left-to-right horizontal runs only; a right-to-left or upright run keeps the design offset.
     let gdi = if fonts.design_advances || up || rtl { None } else { fonts.gdi_at(font, s) };
     let gdi_rtl = if fonts.design_advances || up || !rtl { None } else { fonts.gdi_at(font, s) };
-    let bold = fonts.bold_delta(font, s) != 0;
-    let (mut pen_du, mut pen) = (0i32, 0f32);
-    // The last advancing glyph, the base a mark hangs on: (id, shaper's placement, design advance, design pen, pen,
-    // reported offset, own advance).
-    let mut base: Option<(u16, i32, i32, i32, f32, f32, f32)> = None;
-    let tt = font.tt();
-    let offsets = glyphs
-        .iter()
-        .zip(&advances)
-        .map(|(g, &a)| {
-            // Under a GDI mode a zero-advance glyph on a mark anchor of the advancing glyph before it rounds its anchors
-            // and placement separately ([`super::gdi::GdiMeasure::mark_offset`]). The shaper's placement is the base's
-            // anchor less the mark's, plus the base's own placement and the mark's remainder, less the design advances
-            // between them in visual order (a right-to-left mark sits left of its base, its pen past the base's advance).
-            let mark = gdi.or(gdi_rtl).zip(base).filter(|_| g.advance == 0).and_then(|(m, (b, b_dx, b_adv, b_pen_du, b_pen, b_x, b_own))| {
-                let (ba, ma) = font.mark_anchors(b, g.id)?;
-                let between = if rtl { b_adv + b_pen_du - pen_du } else { pen_du - b_pen_du };
-                m.mark_offset((ba, ma), g.dx - (ba - ma) - b_dx + between, rtl, if rtl { b_x + b_own } else { b_x }, pen - b_pen)
-            });
-            let x = gdi.filter(|_| g.dx != 0).and_then(|m| m.offset(pen_du + g.dx, pen)).unwrap_or(g.dx as f32 * scale);
-            // A right-to-left glyph's offset is DirectWrite's: the renderer ends the glyph's own advance at the pen
-            // and points the offset left (`text::rtl_visual`), so the shaper's visual offset becomes
-            // `advance − own − offset` (a kern moves the advance alone; VM: native reports no offset for it).
-            // Under a GDI mode the shaper's offset rounds to shaping pixels on its own; a zero-advance glyph instead
-            // lands on its shaping position in whole pixels from the run's right edge, less the whole-pixel pen (the
-            // left-to-right rule mirrored). r25 census: every non-bold right-to-left GDI glyph.
-            // ponytail: a bold-simulated run's zero-advance glyphs off a mark anchor keep the unsnapped offset; native
-            // lands them a pixel or two from this rule, the bold pixels' share of the pen being open.
-            let (x, own) = if rtl && !up {
-                let own = fonts.advance(font, s, g.id, tt.glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(g.id)).map_or(0, i32::from), scale);
-                let rest = a - own;
-                let x = match gdi_rtl.and_then(|m| m.offset(0, 0.0).map(|_| m)) {
-                    Some(_) if g.dx != 0 && g.advance == 0 && bold => rest - x,
-                    Some(m) if g.dx != 0 && g.advance == 0 => rest + m.offset(pen_du - g.dx, pen).unwrap_or(0.0),
-                    Some(m) if g.dx != 0 => rest + m.offset(-g.dx, 0.0).unwrap_or(0.0),
-                    Some(_) => rest,
-                    None => rest - x,
-                };
-                (x, own)
-            } else {
-                (x, 0.0)
-            };
-            let x = mark.unwrap_or(x);
-            if g.advance != 0 {
-                base = Some((g.id, g.dx, g.advance, pen_du, pen, x, own));
+    let mut offsets = glyph_offsets(fonts, font, s, &glyphs, &advances, scale, rtl, up, gdi, gdi_rtl);
+    // An upright cluster's glyphs sit where the run's horizontal shaping puts them, the cluster centred on the column
+    // (VM r25 30046, 30497, 30743: Segoe UI Emoji's family upright): across the column at the glyph's horizontal
+    // position less half the cluster's horizontal advance plus half its own advance, whole pixels under a GDI mode;
+    // along it, back at the cluster's start. A run whose horizontal shaping picks other glyphs keeps its centred glyphs.
+    // An odd-level run (a bottom-to-top column) takes its reference right to left (below; VM r25 30497).
+    // ponytail: the oblique simulation's share of the along offset (the sideways shear of the across one, VM r25 30046)
+    // is left to the renderer's shear.
+    if up {
+        // A bottom-to-top (odd-level) column shapes its reference right to left and places each cluster's glyphs from its
+        // right end (VM probes: Segoe UI Emoji's family upright at em 40, top to bottom across -438, 662, -383 units and
+        // bottom to top 723, -743, -1788, the girl's placement -505 right to left where left to right it is -1666; r49 49020).
+        let mut hg = shape_cut(font, text, s, e, ctx, rtl, &active_features(feats, text, s, e), false, soft);
+        // The right-to-left shaper hands its clusters back in visual order: put them in logical order, each cluster's glyphs
+        // as they came.
+        if rtl {
+            hg.sort_by_key(|g| g.cluster);
+        }
+        if hg.len() == glyphs.len() && hg.iter().zip(&glyphs).all(|(h, g)| h.id == g.id && h.cluster == g.cluster) {
+            let gdi_h = if fonts.design_advances { None } else { fonts.gdi_at(font, s) };
+            let ha: Vec<f32> = hg.iter().map(|g| fonts.advance(font, s, g.id, g.advance, scale)).collect();
+            let ho = glyph_offsets(fonts, font, s, &hg, &ha, scale, false, false, gdi_h, None);
+            upright_offsets(fonts, font, s, &hg, &ha, &ho, &advances, scale, gdi_h, rtl, &mut offsets);
+            // The vertical shaping's 'vpal' placement then moves each glyph along the column (`shape_run`).
+            for (o, g) in offsets.iter_mut().zip(&glyphs).filter(|(_, g)| g.dx != 0) {
+                let v = g.dx as f32 * scale;
+                o.0 += gdi_h.and_then(|m| m.whole(v)).unwrap_or(v);
             }
-            (pen_du, pen) = (pen_du + g.advance, pen + a);
-            (x, g.dy as f32 * scale)
-        })
-        .collect();
+        } else if let Some(m) = fonts.gdi_at(font, s).filter(|_| !fonts.design_advances) {
+            // A run whose glyphs the horizontal shaping does not pick (a 'vert' form) keeps its 'vpal' placement, in whole
+            // pixels under a GDI mode too (VM r49 49978: Yu Gothic's vertical '「' at em 253.9 and 120 DPI, its half-em
+            // placement -159 px, -127.2 DIPs, not -127.43).
+            for (o, g) in offsets.iter_mut().zip(&glyphs).filter(|(_, g)| g.dx != 0) {
+                o.0 = m.whole(o.0).unwrap_or(o.0);
+            }
+        }
+    }
     let width: f32 = advances.iter().sum();
     let (asc, desc) = fonts.vmetrics(font, s, em, up);
     // An upright run's offset only places its underline, which takes the unrounded design value (VM r25 30488).
@@ -1397,6 +1727,7 @@ impl ShapedRun {
         let rtl = self.level & 1 == 1;
         GlyphRun {
             x: if rtl { pen + self.width } else { pen },
+            left: pen,
             y,
             top: y - self.font_asc,
             level: self.level,
@@ -1411,8 +1742,64 @@ impl ShapedRun {
             em: self.em,
             orient: 0,
             vhalf: self.vhalf,
+            effect: 0,
         }
     }
+}
+
+/// `g` split where the drawing effect of a cluster's first character (`effect_at`, by byte of `text`) changes, each part
+/// carrying its effect, in visual order (a right-to-left run's last logical part first).
+fn split_by_effect(mut g: GlyphRun, text: &str, effect_at: &impl Fn(usize) -> u32) -> Vec<GlyphRun> {
+    let units: Vec<u16> = g.text.encode_utf16().collect();
+    if g.text_pos == u32::MAX || units.is_empty() || g.clusters.len() != units.len() {
+        g.effect = if g.text_pos == u32::MAX { 0 } else { effect_at(u16_to_byte(text, g.text_pos)) };
+        return vec![g];
+    }
+    // Cluster starts (UTF-16 units of the run) and their effects; parts start where the effect changes.
+    let starts: Vec<usize> = (0..units.len()).filter(|&i| i == 0 || g.clusters[i] != g.clusters[i - 1]).collect();
+    let fx: Vec<u32> = starts.iter().map(|&i| effect_at(u16_to_byte(text, g.text_pos + i as u32))).collect();
+    let mut parts: Vec<(usize, usize, u32)> = Vec::new();
+    for (j, &u) in starts.iter().enumerate() {
+        match parts.last_mut() {
+            Some(p) if p.2 == fx[j] => {}
+            _ => {
+                if let Some(p) = parts.last_mut() {
+                    p.1 = u;
+                }
+                parts.push((u, units.len(), fx[j]));
+            }
+        }
+    }
+    if parts.len() == 1 {
+        g.effect = parts[0].2;
+        return vec![g];
+    }
+    let rtl = g.level & 1 == 1;
+    let glyph_at = |u: usize| if u >= units.len() { g.glyphs.len() } else { g.clusters[u] as usize };
+    let mut before = 0.0f32;
+    let mut out = Vec::with_capacity(parts.len());
+    for &(u0, u1, effect) in &parts {
+        let (a, b) = (glyph_at(u0), glyph_at(u1));
+        let width: f32 = g.advances[a..b].iter().sum();
+        let x = if rtl { g.x - before } else { g.x + before };
+        out.push(GlyphRun {
+            x,
+            left: if rtl { x - width } else { x },
+            glyphs: g.glyphs[a..b].to_vec(),
+            advances: g.advances[a..b].to_vec(),
+            offsets: g.offsets[a..b].to_vec(),
+            clusters: g.clusters[u0..u1].iter().map(|&c| c - a as u16).collect(),
+            text_pos: g.text_pos + u0 as u32,
+            text: String::from_utf16_lossy(&units[u0..u1]),
+            effect,
+            ..g.clone()
+        });
+        before += width;
+    }
+    if rtl {
+        out.reverse();
+    }
+    out
 }
 
 /// One cluster of the content, for wrapping and cluster metrics (logical order).
@@ -1438,7 +1825,7 @@ fn content_clusters(fonts: &Fonts, fmt: &TextFormat, text: &str, s: usize, e: us
         let font = fonts.at(rs);
         let scale = fonts.em_at(rs).unwrap_or(fmt.em) / font.upm as f32;
         let up = fonts.upright_at(text, rs);
-        let glyphs = shape_cut(fonts, font, text, rs, re, fonts.shaping_span(font, text, rs, re, levels), l & 1 == 1, &active_features(feats, text, rs, re), up, !hard.contains(&re));
+        let glyphs = shape_cut(font, text, rs, re, fonts.shaping_span(font, text, rs, re, levels), l & 1 == 1, &active_features(feats, text, rs, re), up, soft_span(hard, rs, re, text.len()));
         let mut i = 0;
         while i < glyphs.len() {
             let c = glyphs[i].cluster;
@@ -1499,7 +1886,8 @@ fn level_runs(levels: &[Level], a: usize, b: usize) -> u32 {
 /// as `DWRITE_WORD_WRAPPING_WRAP` does (it breaks an over-long word, not overflows it).
 /// `emergency`: a word wider than the line may be split at cluster boundaries (DWrite's emergency
 /// break); `any_cluster`: every cluster boundary is a break opportunity (CHARACTER wrapping).
-fn wrap_lines(text: &str, cls: &[Cl], brk: &std::collections::HashMap<usize, BreakOpportunity>, max_width: f32, emergency: bool, any_cluster: bool, tab_step: f32) -> Vec<(usize, usize)> {
+/// `over(w)`: a line `w` DIPs wide overflows the box.
+fn wrap_lines(text: &str, cls: &[Cl], brk: &std::collections::HashMap<usize, BreakOpportunity>, over: &dyn Fn(f32) -> bool, emergency: bool, any_cluster: bool, tab_step: f32) -> Vec<(usize, usize)> {
     // Widths from a pen position: a tab runs to the next tab stop.
     let width_at = |ci: usize, pen: f32| if &text[cls[ci].bs..cls[ci].be] == "\t" { next_tab_stop(pen, tab_step) - pen } else { cls[ci].width };
     // Summed from zero as the cluster widths are (r11 16155: 'fox' after a 7.2-DIP 'The quick brown ' fits an
@@ -1525,7 +1913,7 @@ fn wrap_lines(text: &str, cls: &[Cl], brk: &std::collections::HashMap<usize, Bre
     let mut split_piece: Vec<bool> = Vec::new();
     let mut seg_start = 0;
     let mut push_seg = |a: usize, b: usize, segs: &mut Vec<(usize, usize)>, split_piece: &mut Vec<bool>| {
-        if !emergency || visible(a, b) <= max_width {
+        if !emergency || !over(visible(a, b)) {
             segs.push((a, b));
             split_piece.push(false);
             return;
@@ -1537,7 +1925,7 @@ fn wrap_lines(text: &str, cls: &[Cl], brk: &std::collections::HashMap<usize, Bre
         for ci in a..b {
             let w = cls[ci].width;
             let space = text[cls[ci].bs..cls[ci].be].chars().next().unwrap().is_whitespace();
-            if ci > sub && !space && cum + w > max_width {
+            if ci > sub && !space && over(cum + w) {
                 segs.push((sub, ci));
                 split_piece.push(true);
                 (sub, cum) = (ci, 0.0);
@@ -1570,7 +1958,7 @@ fn wrap_lines(text: &str, cls: &[Cl], brk: &std::collections::HashMap<usize, Bre
         // cluster starts the next line after an overflowing base (VM r25 30483: 'a' and its fallback-face diaeresis,
         // 'n' and a tilde split off by a format range, each mark on a line of its own).
         let blank = (ss..se).all(|ci| text[cls[ci].bs..cls[ci].be].chars().all(|c| c.is_whitespace() || c == '\u{200B}'));
-        if k > line_seg && (split_piece[k] || (!blank && cur_full + visible_at(ss, se, cur_full) > max_width)) {
+        if k > line_seg && (split_piece[k] || (!blank && over(cur_full + visible_at(ss, se, cur_full)))) {
             lines.push((cls[segs[line_seg].0].bs, cls[segs[k - 1].1 - 1].be));
             line_seg = k;
             cur_full = 0.0;
@@ -1584,23 +1972,43 @@ fn wrap_lines(text: &str, cls: &[Cl], brk: &std::collections::HashMap<usize, Bre
 /// Itemize `[a,b)`, shape each run, reorder visually, emit at pen `pen0` on baseline `y`.
 /// Returns the pen after the range.
 fn emit_range(fonts: &Fonts, fmt: &TextFormat, text: &str, a: usize, b: usize, line: (usize, usize), align_delta: &mut f32, levels: &[Level], feats: &[Feature], breaks: &[usize], hard: &[usize], objs: &[ObjSpan], pen0: f32, y: f32, out: &mut Vec<Run>, obj_recs: &mut Vec<(u32, u32, InlinePlacement)>) -> f32 {
-    if b <= a {
-        return pen0;
-    }
-    // Items in logical order: shaped text runs and inline objects (whose glyphs are replaced).
+    emit_ranges(fonts, fmt, text, &[(a, b, true)], None, line, align_delta, levels, feats, breaks, hard, objs, pen0, y, out, obj_recs).0
+}
+
+/// [`emit_range`] over several ranges laid out as one stretch of the line: their runs, in logical order, reorder
+/// visually together, with `sign` (its bidi level and width) standing after the first range. Only the ranges flagged
+/// count toward `align_delta`. Returns the pen after the stretch and the sign's left edge.
+#[allow(clippy::too_many_arguments)]
+fn emit_ranges(fonts: &Fonts, fmt: &TextFormat, text: &str, ranges: &[(usize, usize, bool)], sign: Option<(u8, f32)>, line: (usize, usize), align_delta: &mut f32, levels: &[Level], feats: &[Feature], breaks: &[usize], hard: &[usize], objs: &[ObjSpan], pen0: f32, y: f32, out: &mut Vec<Run>, obj_recs: &mut Vec<(u32, u32, InlinePlacement)>) -> (f32, f32) {
+    // Items in logical order: shaped text runs, inline objects (whose glyphs are replaced) and a trimming sign.
     enum Emit {
         Text(ShapedRun),
         Obj(ObjSpan),
+        Sign(f32),
     }
-    let mut items: Vec<(u8, Emit)> = Vec::new();
-    for &(s, e, l) in itemize(text, a, b, levels, breaks).iter() {
-        match objs.iter().find(|o| o.s <= s && e <= o.e) {
-            Some(o) if s == o.s => items.push((l, Emit::Obj(*o))),
-            Some(_) => {} // object interior already emitted at its start
-            None => items.push((l, Emit::Text(build_run(fonts, fmt, text, s, e, l, levels, feats, !hard.contains(&e), line)))),
+    let mut items: Vec<(u8, Emit, bool)> = Vec::new();
+    for (k, &(a, b, aligns)) in ranges.iter().enumerate() {
+        if k == 1 {
+            if let Some((l, w)) = sign {
+                items.push((l, Emit::Sign(w), false));
+            }
+        }
+        if b <= a {
+            continue;
+        }
+        for &(s, e, l) in itemize(text, a, b, levels, breaks).iter() {
+            match objs.iter().find(|o| o.s <= s && e <= o.e) {
+                Some(o) if s == o.s => items.push((l, Emit::Obj(*o), aligns)),
+                Some(_) => {} // object interior already emitted at its start
+                None => items.push((l, Emit::Text(build_run(fonts, fmt, text, s, e, l, levels, feats, soft_span(hard, s, e, text.len()), line)), aligns)),
+            }
         }
     }
-    let order = BidiInfo::reorder_visual(&items.iter().map(|(l, _)| Level::new(*l).unwrap()).collect::<Vec<_>>());
+    if items.is_empty() {
+        return (pen0, pen0);
+    }
+    let mut sign_x = pen0;
+    let order = BidiInfo::reorder_visual(&items.iter().map(|(l, ..)| Level::new(*l).unwrap()).collect::<Vec<_>>());
     // A right-to-left paragraph counts its tab stops from its right edge, the line start (r25 30038): resolve
     // the tabs walking from the right, the glyphs of a left-to-right run last to first.
     let mut rtl_tabs: Vec<Vec<f32>> = vec![Vec::new(); items.len()];
@@ -1613,20 +2021,21 @@ fn emit_range(fonts: &Fonts, fmt: &TextFormat, text: &str, a: usize, b: usize, l
                     let from_right: Vec<usize> = if r.level & 1 == 1 { (0..a.len()).collect() } else { (0..a.len()).rev().collect() };
                     for i in from_right {
                         if r.tabs.contains(&i) {
-                            a[i] = next_tab_stop(q, 4.0 * fmt.em) - q;
+                            a[i] = next_tab_stop(q, fmt.tab_step()) - q;
                         }
                         q += a[i];
                     }
                     rtl_tabs[vi] = a;
                 }
                 Emit::Obj(o) => q += o.obj.width,
+                Emit::Sign(w) => q += w,
             }
         }
     }
-    *align_delta += items.iter().map(|(_, it)| if let Emit::Text(r) = it { r.align_delta } else { 0.0 }).sum::<f32>();
+    *align_delta += items.iter().filter(|it| it.2).map(|(_, it, _)| if let Emit::Text(r) = it { r.align_delta } else { 0.0 }).sum::<f32>();
     let mut pen = pen0;
     for &vi in &order {
-        let (l, item) = &items[vi];
+        let (l, item, _) = &items[vi];
         match item {
             Emit::Text(r) if !r.tabs.is_empty() && fmt.base_rtl => {
                 let w: f32 = rtl_tabs[vi].iter().sum();
@@ -1645,7 +2054,7 @@ fn emit_range(fonts: &Fonts, fmt: &TextFormat, text: &str, a: usize, b: usize, l
                 let mut p = pen;
                 for (i, a) in g.advances.iter_mut().enumerate() {
                     if r.tabs.contains(&i) {
-                        *a = next_tab_stop(p, 4.0 * fmt.em) - p;
+                        *a = next_tab_stop(p, fmt.tab_step()) - p;
                     }
                     p += *a;
                 }
@@ -1666,14 +2075,20 @@ fn emit_range(fonts: &Fonts, fmt: &TextFormat, text: &str, a: usize, b: usize, l
                     rtl: l & 1 == 1,
                     sideways: o.obj.sideways,
                     sign: None,
+                    cell: [0.0, o.obj.width],
+                    effect: 0,
                 };
                 out.push(Run::Inline(pl));
                 obj_recs.push((o.obj.start, o.obj.end, pl));
                 pen += o.obj.width;
             }
+            Emit::Sign(w) => {
+                sign_x = pen;
+                pen += w;
+            }
         }
     }
-    pen
+    (pen, sign_x)
 }
 
 /// Effective horizontal alignment `TextLayout::AlignHorizontally` resolves `(textAlignment,
@@ -1724,8 +2139,14 @@ fn aligned_offset(align: u8, max_width: f32, vis: f32, gdi: bool, ppd: f32) -> f
 /// Width of the ellipsis sign (`CreateEllipsisTrimmingSign`) — the advance of the font's horizontal
 /// ellipsis glyph. DirectWrite reports height/baseline 0 for it, so only the width matters.
 pub fn ellipsis_width(font: &Font, fmt: &TextFormat) -> f32 {
+    ellipsis_width_bold(font, fmt, 0)
+}
+
+/// [`ellipsis_width`] for a face whose bold simulation widens the sign's glyph by `bold` design units, added to
+/// the design advance before it scales, as every bold-simulated advance is.
+pub fn ellipsis_width_bold(font: &Font, fmt: &TextFormat, bold: i32) -> f32 {
     let scale = fmt.em / font.upm as f32;
-    shaping::shape(font, "\u{2026}", false, None, None).iter().map(|g| g.advance as f32 * scale).sum()
+    shaping::shape(font, "\u{2026}", false, None, None).iter().enumerate().map(|(i, g)| (g.advance + if i == 0 { bold } else { 0 }) as f32 * scale).sum()
 }
 
 /// A vertical layout's trimming sign stands upright: the vertical ellipsis U+22EE, which the layout's faces lack,
@@ -1743,7 +2164,7 @@ pub fn upright_sign_per_em(bytes: Vec<u8>, index: u32, sims: u32) -> Option<f32>
 
 /// An ellipsis sign placed at `x` on baseline `y`.
 fn ellipsis_place(x: f32, y: f32, w: f32, sign: Option<(u16, f32)>) -> InlinePlacement {
-    InlinePlacement { x, y, width: w, height: 0.0, baseline: 0.0, rtl: false, sideways: false, sign }
+    InlinePlacement { x, y, width: w, height: 0.0, baseline: 0.0, rtl: false, sideways: false, sign, cell: [0.0, w], effect: 0 }
 }
 
 /// Where a trimmed line keeps content: `[keep_start,keep_end)` preserved (before trailing-whitespace
@@ -1752,6 +2173,9 @@ struct TrimPlan {
     keep_start: usize,
     keep_end: usize,
     ellipsis_front: bool,
+    /// A path trim's head: `[line start, head_end)` kept before the sign (before trailing-whitespace stripping), the
+    /// line start when it keeps none.
+    head_end: usize,
 }
 
 /// Decide what a trimmed line keeps. Character/word granularity keep the longest fitting leading run
@@ -1771,14 +2195,43 @@ fn plan_trim(text: &str, line_cls: &[&Cl], a: usize, line_end: usize, max_width:
             let tail: Vec<&&Cl> = line_cls.iter().filter(|c| c.bs >= hits[hits.len() - n]).collect();
             let mut width: f32 = tail.iter().map(|c| c.width).sum();
             let mut keep_start = hits[hits.len() - n];
+            // By word, the tail is cut only where a word starts (a break opportunity, or after whitespace); a tail with
+            // none that fits keeps nothing (r45 45248: ' ψυχοφθόρα' in a 64-DIP box, where by character it keeps 'θόρα').
+            let tail_start = keep_start;
+            let word_start = |b: usize| tr.granularity != 2 || b == tail_start || brk.contains_key(&b) || text[..b].ends_with(char::is_whitespace);
+            let mut last_cut = keep_start;
             for c in &tail {
-                if width <= budget {
+                if width <= budget && word_start(keep_start) {
                     break;
                 }
                 width -= c.width;
-                keep_start = c.be;
+                (last_cut, keep_start) = (c.bs, c.be);
             }
-            return TrimPlan { keep_start, keep_end: line_end, ellipsis_front: true };
+            // As the end trim does, a walk that runs out at exactly zero keeps one more cluster: widths that sum and
+            // subtract back to 0 in f32 (whole pixels under GDI measuring, a bold simulation's) keep the tail's last
+            // cluster, where natural ones leave a residue and keep nothing (VM r50 51387: Lucida Console ' fox' by word
+            // keeps its 'x' measured GDI or bold-simulated, nothing natural and regular).
+            if width == 0.0 && keep_start != tail_start {
+                keep_start = last_cut;
+                width = tail.iter().filter(|c| c.bs >= keep_start).map(|c| c.width).sum();
+            }
+            // The line's start fills what the tail and the sign leave, cut as an end trim at the granularity (VM: Segoe
+            // UI 'The quick brown fox jumps over the lazy dog again and again' in a 90-DIP box keeps 'The quic', the sign
+            // and ' again' by character, 'The', the sign and ' again' by word, 'The', the sign and ' and again' with two
+            // delimiters).
+            let head_cls: Vec<&Cl> = line_cls.iter().filter(|c| c.be <= keep_start).copied().collect();
+            // A head with no cluster that fits keeps none (the end trim's one-cluster floor does not apply: a 90-DIP box
+            // over Arial 16 'C:/Users/name/documents/report.txt' path-trimmed at '/' is the sign and '/report.txt').
+            // A tail cut down to fit leaves no head (VM r25 30500: ' two' in a 43-DIP box keeps only its 'o').
+            let head_budget = budget - width;
+            let whole_tail = keep_start == hits[hits.len() - n];
+            let head_end = if whole_tail && head_budget > 0.0 && !head_cls.is_empty() { trim_walk(text, &head_cls, a, head_budget, tr.granularity, brk) } else { a };
+            let head_w: f32 = head_cls.iter().filter(|c| c.be <= head_end).map(|c| c.width).sum();
+            // Nor does a word cut that is not one: a head with no break opportunity or whitespace after what fits keeps
+            // none (r44 44907: a space-delimited Telugu path whose first word does not fit keeps only the sign and tail).
+            let word_cut = tr.granularity != 2 || head_end == a || brk.contains_key(&head_end) || text[head_end..].starts_with(char::is_whitespace);
+            let head_end = if head_w > head_budget || !word_cut { a } else { head_end };
+            return TrimPlan { keep_start, keep_end: line_end, ellipsis_front: true, head_end };
         }
     }
     // dwrite `TrimRange`: from the line's width including trailing whitespace (the clusters summed in
@@ -1789,6 +2242,12 @@ fn plan_trim(text: &str, line_cls: &[&Cl], a: usize, line_end: usize, max_width:
     // need not be usable. A cut never lands at the very end. When the remaining width is exactly 0 the
     // walk keeps one more cluster.
     let budget = (max_width - if tr.ellipsis { ellipsis_w } else { 0.0 }).max(0.0);
+    let keep_end = trim_walk(text, line_cls, a, budget, tr.granularity, brk);
+    TrimPlan { keep_start: a, keep_end, ellipsis_front: false, head_end: a }
+}
+
+/// The end of what an end trim keeps of `line_cls` (from `a`) within `budget`, at `granularity` (see [`plan_trim`]).
+fn trim_walk(text: &str, line_cls: &[&Cl], a: usize, budget: f32, granularity: u8, brk: &std::collections::HashMap<usize, BreakOpportunity>) -> usize {
     let n = line_cls.len();
     let ws_first = |c: &Cl| text[c.bs..c.be].chars().next().is_some_and(char::is_whitespace);
     let ws_last = |c: &Cl| text[c.bs..c.be].chars().next_back().is_some_and(char::is_whitespace);
@@ -1801,7 +2260,7 @@ fn plan_trim(text: &str, line_cls: &[&Cl], a: usize, line_end: usize, max_width:
     let mut before_ws = false;
     while k > 0 {
         if budget >= width {
-            let ok = tr.granularity != 2 || brk.contains_key(&line_cls[k - 1].be) || (k < n && ws_first(line_cls[k]));
+            let ok = granularity != 2 || brk.contains_key(&line_cls[k - 1].be) || (k < n && ws_first(line_cls[k]));
             if ok {
                 found = true;
                 before_ws = ws_last(line_cls[k - 1]);
@@ -1816,8 +2275,7 @@ fn plan_trim(text: &str, line_cls: &[&Cl], a: usize, line_end: usize, max_width:
     if width == 0.0 && k < n {
         k += 1;
     }
-    let keep_end = if k > 0 { line_cls[k - 1].be } else { a };
-    TrimPlan { keep_start: a, keep_end, ellipsis_front: false }
+    if k > 0 { line_cls[k - 1].be } else { a }
 }
 
 /// Lay out with default options (no typography features/inline objects/trimming).
@@ -1826,12 +2284,57 @@ pub fn layout(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_hei
 }
 
 pub fn layout_ex(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_height: f32, opts: &LayoutOpts) -> Layout {
+    // An inline object set over any of an earlier one's text replaces it, as a later SetInlineObject does (r44 44041:
+    // two objects on one position, the second drawn).
+    // ponytail: the earlier object is dropped whole, not cut to what the later one leaves; no scene overlaps partly.
+    let kept: Vec<InlineObject> =
+        opts.inline.iter().enumerate().filter(|&(i, o)| !opts.inline[i + 1..].iter().any(|l| l.start < o.end && o.start < l.end)).map(|(_, o)| *o).collect();
+    let opts = &LayoutOpts { inline: &kept, ..*opts };
     // A flow across the page (left-to-right 2, right-to-left 3) means a vertical reading direction: the
     // only pairing CreateTextLayout accepts.
     if fmt.flow >= 2 {
         return layout_vertical(font, fmt, text, max_width, max_height, opts);
     }
-    layout_core(font, fmt, text, max_width, max_height, opts, &[])
+    let mut lay = layout_core(font, fmt, text, max_width, max_height, opts, &[]);
+    lay.fast = fast_spans(font, fmt, text, opts);
+    lay
+}
+
+/// The format spans DirectWrite's fast path takes (UTF-16 ranges): its analysis walks the spans of one format in
+/// order, a span the fast path refuses setting off the bidi analysis for every later span when its own text needs
+/// it; a right-to-left paragraph or a text past 32000 units takes none ([`fastpath`]).
+fn fast_spans(font: &Font, fmt: &TextFormat, text: &str, opts: &LayoutOpts) -> Vec<(u32, u32)> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if fmt.base_rtl || units.is_empty() || units.len() > 0x7D00 {
+        return Vec::new();
+    }
+    let mut cuts: Vec<u32> = vec![0, units.len() as u32];
+    let bytes = |b: usize| u16_pos(text, b.min(text.len()));
+    cuts.extend(opts.fonts.iter().filter(|f| !f.fallback).flat_map(|f| [bytes(f.start), bytes(f.end)]));
+    cuts.extend(opts.features.iter().flat_map(|f| [f.start, f.end]));
+    cuts.extend(opts.inline.iter().flat_map(|o| [o.start, o.end]));
+    cuts.extend(opts.underline.iter().chain(opts.strikethrough).flat_map(|&(a, b)| [bytes(a), bytes(b)]));
+    cuts.extend(opts.effects.iter().flat_map(|&(a, b, _)| [bytes(a), bytes(b)]));
+    cuts.retain(|&c| c as usize <= units.len());
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out = Vec::new();
+    let mut bidi = false;
+    for w in cuts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let face = opts.fonts.iter().find(|f| !f.fallback && bytes(f.start) <= a && a < bytes(f.end)).map_or(font, |f| f.font);
+        let fast = !bidi
+            && !opts.features.iter().any(|f| f.start < b && a < f.end)
+            && !opts.inline.iter().any(|o| o.start < b && a < o.end)
+            && !face.legacy_kern()
+            && fastpath::span_fast(&face.tt(), || face.simple_glyphs(), &units, a as usize, b as usize);
+        if fast {
+            out.push((a, b));
+        } else if !bidi {
+            bidi = fastpath::bidi_needed(&units[a as usize..b as usize], false);
+        }
+    }
+    out
 }
 
 /// [`layout_ex`] for a horizontal reading direction; `extra_breaks` are byte offsets where runs must split.
@@ -1856,16 +2359,29 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
         }
         _ => (base_ppd, false, 1.0),
     };
+    // The line breaker's fit, the justification and the alignment offsets work on the inline axis's own scale (dwrite
+    // `InitializeTextMetrics`): a uniform axis scale or quarter turn scales both axes alike, any other transform the
+    // inline axis by the length of its row, x for a horizontal reading direction and y for a vertical one (round 47
+    // 47005's print page: Arial 'Hello' under [0.293, −0.956, 3.904, 1.199] in a 30.58-DIP GDI natural box breaks
+    // as 'Hell' / 'o', 30.78 DIPs fitting at 0.9997 pixels per DIP, not at the y row's 4.08).
+    let inline_ppd = match opts.transform {
+        Some(m) if matches!(opts.measuring, 1 | 2) && !super::gdi::transform_scale_factor(m) => {
+            let r = if fmt.flow >= 2 { [m[2], m[3]] } else { [m[0], m[1]] };
+            base_ppd * (r[1] * r[1] + r[0] * r[0]).sqrt()
+        }
+        _ => ppd,
+    };
     let gdi = matches!(opts.measuring, 1 | 2)
-        .then(|| super::gdi::GdiMeasure::new(font, fmt.em, base_ppd, opts.measuring == 1, opts.transform))
+        .then(|| super::gdi::GdiMeasure::new_in_frame(font, fmt.em, base_ppd, opts.measuring == 1, opts.transform, fmt.flow >= 2, opts.base_oblique))
         .flatten();
     // Under a GDI measuring mode every span (a per-range format or a fallback face) is measured like the
     // base face: whole-pixel advances and line metrics at its own em (VM, Yu Gothic UI fallback under
     // GDI classic: advances 38/32 and a 51/41 line box at em 37.75).
     let span_gdi = opts.fonts.iter()
-        .map(|sp| matches!(opts.measuring, 1 | 2).then(|| super::gdi::GdiMeasure::new(sp.font, sp.em.unwrap_or(fmt.em), base_ppd, opts.measuring == 1, opts.transform)).flatten())
+        .map(|sp| matches!(opts.measuring, 1 | 2).then(|| super::gdi::GdiMeasure::new_in_frame(sp.font, sp.em.unwrap_or(fmt.em), base_ppd, opts.measuring == 1, opts.transform, fmt.flow >= 2, sp.oblique)).flatten())
         .collect();
-    let fonts = Fonts { base: font, spans: opts.fonts, gdi, span_gdi, bold_delta_du: opts.base_bold_delta_du, design_advances, metric_scale, vertical: fmt.flow >= 2 };
+    let fonts = Fonts { base: font, spans: opts.fonts, gdi, span_gdi, bold_delta_du: opts.base_bold_delta_du, base_oblique: opts.base_oblique, design_advances, metric_scale, vertical: fmt.flow >= 2,
+        objects: opts.inline.iter().map(|o| (u16_to_byte(text, o.start), u16_to_byte(text, o.end))).collect() };
     // Base-font line box (DirectWrite default spacing, gap above the baseline): used for the empty
     // layout, the newline run and the caret default. Per-line metrics below take the tallest run.
     let (base_asc, base_desc) = fonts.vmetrics(font, usize::MAX, fmt.em, false);
@@ -1885,14 +2401,48 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
     // A format or decoration boundary splits a cluster only where the face or the size changes; otherwise the
     // cluster stays in the run it starts (VM r25 30422: a strikethrough range ending between 👍 and its skin-tone
     // modifier leaves 👍🏽 one ligature run; 30139: 'ते' stays whole across a family range both sides of which
-    // fall back to Nirmala UI). A size change does split one (r25 30036: a size range starting at a virama).
-    let same_face = |b: usize| text.get(..b).and_then(|t| t.char_indices().next_back()).is_some_and(|(p, _)| std::ptr::eq(fonts.at(p), fonts.at(b)) && fonts.em_at(p) == fonts.em_at(b));
+    // fall back to Nirmala UI; r48 48664: one from a Times New Roman range to Nirmala UI, the other the base Nirmala UI;
+    // r25 30497: a fallback and a format range's Segoe UI Emoji keep 👨‍👩‍👧 whole). A size change does split one (r25 30036:
+    // a size range starting at a virama).
+    let same_face = |b: usize| text.get(..b).and_then(|t| t.char_indices().next_back()).is_some_and(|(p, _)| {
+        use unicode_script::UnicodeScript;
+        // A Thai mark at a nominal family change starts a separate dotted-circle cluster even if fallback finds one face.
+        let thai_mark = text[b..].chars().next().is_some_and(|ch| ch.script() == unicode_script::Script::Thai && continues_cluster(text, b));
+        fonts.at(p).same_face(fonts.at(b)) && fonts.sims_at(p) == fonts.sims_at(b)
+            && fonts.em_at(p) == fonts.em_at(b)
+            && (!thai_mark || fonts.format_at(p).same_family(fonts.format_at(b)))
+    });
     // Such a boundary moves to its cluster's end instead, where the run splits (VM r25 30625: a family range
     // starting on the vowel sign of 'दु' leaves the cluster whole and starts its run at 'नि').
+    // An inline object's edge is a cluster edge: the text it covers is not shaped, so nothing joins across it (r44
+    // 44402: an object over a Khmer coeng, and the consonant after it its own cluster).
+    let object_edge = |b: usize| obj_spans.iter().any(|o| o.s == b || o.e == b);
+    // A mark with no base since its run started (the text start, a face change or an object edge, a consonant after a
+    // coeng no base) shapes onto a dotted circle of its own ([`shape_run`]) and starts a cluster (VM: a weight range
+    // splitting 'ខ្មែរ' after 'ខ', a strikethrough over 'ខ្' strikes 'ខ' and '◌្ម', not '◌ែ'; r44 44402).
+    let baseless = |p: usize| {
+        use unicode_properties::{GeneralCategory as G, UnicodeGeneralCategory};
+        use unicode_script::{Script as Sc, UnicodeScript};
+        let indic_mark = |c: char| matches!(c.general_category(), G::NonspacingMark | G::SpacingMark | G::EnclosingMark)
+            && matches!(c.script(), Sc::Devanagari | Sc::Bengali | Sc::Gurmukhi | Sc::Gujarati | Sc::Oriya | Sc::Tamil | Sc::Telugu | Sc::Kannada | Sc::Malayalam | Sc::Sinhala | Sc::Khmer);
+        if !text[p..].chars().next().is_some_and(indic_mark) {
+            return false;
+        }
+        let mut q = p;
+        while q > 0 && same_face(q) && !object_edge(q) {
+            let (i, c) = text[..q].char_indices().next_back().unwrap_or((0, ' '));
+            let after_coeng = text[..i].ends_with('\u{17D2}');
+            if !indic_mark(c) && c.general_category() != G::Format && !after_coeng {
+                return !c.is_alphabetic();
+            }
+            q = i;
+        }
+        true
+    };
     let at_cluster_end = |b: usize| {
         let mut p = b;
-        if continues_cluster(text, p) && same_face(p) {
-            while p < text.len() && continues_cluster(text, p) {
+        if continues_cluster(text, p) && same_face(p) && !object_edge(p) {
+            while p < text.len() && continues_cluster(text, p) && !object_edge(p) && !baseless(p) {
                 p += text[p..].chars().next().map_or(1, char::len_utf8);
             }
         }
@@ -1900,6 +2450,9 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
     };
     breaks.extend(opts.fonts.iter().flat_map(|s| [s.start, s.end]).map(at_cluster_end));
     breaks.extend(opts.underline.iter().chain(opts.strikethrough).flat_map(|&(s, e)| [s, e]).map(at_cluster_end));
+    // The drawing effect at a byte: the last effect range covering it, else 0. It does not split shaping: the shaped runs
+    // split by it afterwards, at cluster boundaries ([`split_by_effect`]).
+    let effect_at = |b: usize| opts.effects.iter().rev().find(|&&(s, e, _)| s <= b && b < e).map_or(0, |&(_, _, id)| id);
     breaks.extend_from_slice(extra_breaks);
     // A tab is a run of its own (DirectWrite draws it as a run of no glyphs, with its own underline or
     // strikethrough: r25 30156 strikes 'b' and the tab after it as two segments).
@@ -1919,14 +2472,12 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
         }
     }
 
-    // Line-break classes per UAX#14, keyed by the byte *after* the break.
-    let mut brk: std::collections::HashMap<usize, BreakOpportunity> = linebreaks(text).collect();
+    // Break opportunities keyed by the byte *after* the break. A Thai run breaks between its words, which DirectWrite
+    // finds with its dictionary breaker before the pair table runs.
+    let thai_words = super::thai::word_breaks(text);
+    let mut brk: std::collections::HashMap<usize, BreakOpportunity> = linebreaks(text, &thai_words).collect();
     // `linebreaks` always reports a Mandatory break at end-of-text; keep it for canWrapAfter.
     brk.entry(text.len()).or_insert(BreakOpportunity::Mandatory);
-    // A Thai run breaks between its words, which DirectWrite finds with its dictionary breaker.
-    for b in super::thai::word_breaks(text) {
-        brk.entry(b).or_insert(BreakOpportunity::Allowed);
-    }
 
     let align = effective_align(fmt.align, fmt.base_rtl);
     let no_wrap = fmt.wrap == 1; // DWRITE_WORD_WRAPPING_NO_WRAP
@@ -1937,7 +2488,7 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
         Some(Trimming { sign: Some((_, w)), .. }) => w * fmt.em,
         // A bold-simulated face widens the sign's ellipsis as it does any inked glyph (VM r25 30062: Lucida Console
         // at weight 900 spans its ellipsis plus round(upem/50) units).
-        Some(_) => ellipsis_width(font, fmt) + fonts.bold_delta_du as f32 * fmt.em / font.upm as f32,
+        Some(_) => ellipsis_width_bold(font, fmt, fonts.bold_delta_du),
     };
     let ellipsis_glyph = trim.and_then(|t| t.sign).map(|(g, _)| (g, fmt.em)).or_else(|| shaping::shape(font, "\u{2026}", false, None, None).first().map(|g| (g.id, fmt.em)));
 
@@ -1954,6 +2505,9 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
     let upward = (fmt.flow.wrapping_add(1) & 2) != 0;
     // Glyph runs per line, in order (an underline groups runs within one line).
     let mut line_glyph_runs: Vec<usize> = Vec::new();
+    // Keep each upward line's unshifted baseline and run span so paragraph alignment can form its
+    // final origin with the line end before adding the baseline.
+    let mut upward_run_lines: Vec<(std::ops::Range<usize>, f32, f32, f32)> = Vec::new();
     let mut max_w = 0.0f32;
     let mut min_off = f32::INFINITY; // metrics.left = min over lines of the alignment offset
     let mut max_right = 0.0f32; // max over lines of (offset + width incl. trailing whitespace)
@@ -1973,18 +2527,20 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
         } else if no_wrap {
             vec![(ps, content_end)]
         } else {
-            // GDI measuring: cluster advances are whole device pixels, so the wrap fit compares against the
-            // box rounded to a whole device pixel (not the fractional DIP box). A word whose whole-pixel
-            // width is within half a device pixel of the box fits on one line (fuzz 9716: 'Ag' width 44 in a
-            // 43.92 box stays one line; the raw-box compare wrongly broke it into 'A'/'g'). Natural: raw box.
-            // The box converts back to DIPs as the whole-pixel advances do, px·(1/ppd) (r25 30975: two 5-px clusters,
-            // 3.3333335 DIP each, fill a box of 10 px at 1.5 ppd).
-            let wrap_w = if matches!(opts.measuring, 1 | 2) { (max_width * ppd).round() * (1.0 / ppd) } else { max_width };
+            // GDI measuring fits in whole device pixels: the line's DIP width and the box each scale by ppd and round
+            // to the nearest pixel (a tie going up), and the line overflows when its pixels exceed the box's (dwrite's
+            // line breaker). Natural compares DIPs. So 'Ag' 44 px wide fits a 43.92 box (fuzz 9716), and a line of
+            // whole-pixel advances filling the box exactly fits though its f32 DIP sum lands an ulp past it (VM 120 and
+            // 144 dpi, Segoe UI, Tahoma, Arial, Calibri, Verdana, Yu Gothic UI, Malgun Gothic: the last word wrapped
+            // early; vertical Malgun Gothic CJK filling 165 px of a 110-DIP column sums to 110.0000076).
+            let gdi = matches!(opts.measuring, 1 | 2);
+            let px = |v: f32| { let s = v * inline_ppd; if s.abs() < 8388608.0 { round_half_up(s) } else { s } };
+            let over = |w: f32| if gdi { px(w) > px(max_width) } else { w > max_width };
             // DWRITE_WORD_WRAPPING: WRAP (0) and EMERGENCY_BREAK (2) split an over-wide word at cluster
             // boundaries — WRAP only when no trimming is set (dwrite `BreakLines`: a trimmed layout trims
             // the overflowing word instead); WHOLE_WORD (3) never splits; CHARACTER (4) breaks anywhere.
             let emergency = match fmt.wrap { 0 => trim.is_none(), 3 => false, _ => true };
-            wrap_lines(text, &cls, &brk, wrap_w, emergency, fmt.wrap == 4, 4.0 * fmt.em)
+            wrap_lines(text, &cls, &brk, &over, emergency, fmt.wrap == 4, fmt.tab_step())
         };
         for (li, &(a, b)) in line_ranges.iter().enumerate() {
             // Line ascent/descent: the max over the run fonts on the line (mixed-font fallback),
@@ -2068,7 +2624,7 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
                 .iter()
                 .filter(|c| c.bs >= a && c.bs < b)
                 .map(|c| {
-                    let width = if &text[c.bs..c.be] == "\t" { next_tab_stop(tab_pen, 4.0 * fmt.em) - tab_pen } else { c.width };
+                    let width = if &text[c.bs..c.be] == "\t" { next_tab_stop(tab_pen, fmt.tab_step()) - tab_pen } else { c.width };
                     tab_pen += width;
                     Cl { width, ..*c }
                 })
@@ -2095,50 +2651,100 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
                 // in a box narrower than its sign keeps and draws the space).
                 let keep_vis = Some(trailing_ws_start(text, plan.keep_start, plan.keep_end)).filter(|&v| v > plan.keep_start).unwrap_or(plan.keep_end);
                 // The sign stands for what was cut, trailing whitespace included (r25 30885: '→ ' gives up its space
-                // to the sign). A line that keeps all its text shows one only when lines below it were cut and the
-                // sign fits after it (VM r18 23231: a lone overflowing inline object reports no sign; r25 30759: a
-                // lone 'A' over cut lines, with no room for the sign, has none; 30998 fits one).
+                // to the sign). A line that keeps all its text has none, even over cut lines with room for it (VM r18
+                // 23231: a lone overflowing inline object; r25 30759: a lone 'A'; r49 49422: a lone '한' in a box with
+                // room for the sign; of 126 such lines over cut ones in r25-r49, the 49 that cut nothing have no sign).
                 let kept_all = plan.keep_start == a && plan.keep_end >= b;
-                let sign = tr.ellipsis && (!kept_all || (cut_trim[g] && line_visible_w + ellipsis_w <= max_width));
+                let sign = tr.ellipsis && !kept_all;
                 let sign_w = if sign { ellipsis_w } else { 0.0 };
-                let content_x = if plan.ellipsis_front { sign_w } else { 0.0 };
-                let first = runs_out.len();
-                let content_end_x = emit_range(&fonts, fmt, text, plan.keep_start, keep_vis, (a, b), &mut 0.0, &levels, feats, &breaks, &hard, &obj_spans, content_x, y, &mut runs_out, &mut obj_recs);
-                // The sign follows the kept text's last character in its direction: right of a left-to-right run,
-                // left of a right-to-left one, reported right-to-left there (VM r25 30453: after 'אבג' it sits
-                // between 'abc' and the Hebrew; 30161: after Latin in a right-to-left paragraph, on the right).
-                // What lies visually beyond it moves over. Path trimming puts it in front.
-                let last = text[plan.keep_start..keep_vis].char_indices().next_back().map(|(i, _)| plan.keep_start + i);
-                let at = last.map(|l| u16_pos(text, l));
-                let run = at.and_then(|p| runs_out[first..].iter().filter_map(Run::glyph).find(|g| g.text_pos <= p && p < g.text_pos + g.clusters.len() as u32));
-                let rtl = run.is_some_and(|g| g.level & 1 == 1);
-                let sign_x = match run {
-                    _ if plan.ellipsis_front => 0.0,
-                    Some(g) if rtl => g.x - g.advances.iter().sum::<f32>(),
-                    Some(g) => g.x + g.advances.iter().sum::<f32>(),
-                    None => content_end_x,
-                };
-                if sign && !plan.ellipsis_front {
-                    for r in &mut runs_out[first..] {
-                        let left = match r {
-                            Run::Glyph(g) if g.level & 1 == 1 => g.x - g.advances.iter().sum::<f32>(),
-                            Run::Glyph(g) => g.x,
-                            Run::Inline(p) => p.x,
-                        };
-                        if left >= sign_x - 1e-4 {
-                            r.shift_x(sign_w);
+                // A path trim's head draws first, without its trailing whitespace, the sign after it (VM layout queries: the
+                // head's cut-off space is trimmed, its caret on the sign).
+                let head_vis = Some(trailing_ws_start(text, a, plan.head_end)).filter(|&v| v > a).unwrap_or(plan.head_end);
+                // A path trim's head, sign and tail are one stretch of the line, reordered together, the sign standing for
+                // the text it replaces at the bidi level of that text's first character (VM r51 54274: a Hebrew head and its
+                // ' 123' tail in a left-to-right paragraph draw as '123', the space, then the head; with a sign and no head,
+                // '123', the space, then the sign; r49 50957: after an Arabic head in a left-to-right paragraph the sign
+                // sits left of the head; with no head and a left-to-right text it leads the line, and in a right-to-left
+                // paragraph over an Arabic tail it sits right of it).
+                let (content_end_x, sign_x, rtl) = if plan.ellipsis_front {
+                    let cut = if plan.head_end > a { head_vis } else { a };
+                    let level = levels.get(cut).map_or(fmt.base_rtl as u8, |l| l.number());
+                    let ranges = [(a, head_vis.max(a), false), (plan.keep_start, keep_vis, true)];
+                    // A tail that is only the line's trailing whitespace takes the paragraph's level (UAX #9 L1), on the
+                    // line's far end (VM r49 50957: 'مرحبا ' path-trimmed at its space draws the sign, the head, then the space).
+                    let mut tail_levels;
+                    let lv: &[Level] = if keep_vis > plan.keep_start && trailing_ws_start(text, plan.keep_start, keep_vis) == plan.keep_start {
+                        tail_levels = levels.clone();
+                        tail_levels[plan.keep_start..keep_vis].fill(base);
+                        &tail_levels
+                    } else {
+                        &levels
+                    };
+                    let (end, sx) = emit_ranges(&fonts, fmt, text, &ranges, sign.then_some((level, sign_w)), (a, b), &mut vis_delta, lv, feats, &breaks, &hard, &obj_spans, 0.0, y, &mut runs_out, &mut obj_recs);
+                    (end - sign_w, sx, level & 1 == 1)
+                } else {
+                    let first = runs_out.len();
+                    // The kept text aligns on the width the paragraph's shaping gave it, as an untrimmed line does ([`build_run`]).
+                    let content_end_x = emit_range(&fonts, fmt, text, plan.keep_start, keep_vis, (a, b), &mut vis_delta, &levels, feats, &breaks, &hard, &obj_spans, 0.0, y, &mut runs_out, &mut obj_recs);
+                    // The sign follows the kept text's last character in its direction: right of a left-to-right run,
+                    // left of a right-to-left one, reported right-to-left there (VM r25 30453: after 'אבג' it sits
+                    // between 'abc' and the Hebrew; 30161: after Latin in a right-to-left paragraph, on the right).
+                    // What lies visually beyond it moves over.
+                    let last = text[plan.keep_start..keep_vis].char_indices().next_back().map(|(i, _)| plan.keep_start + i);
+                    let at = last.map(|l| u16_pos(text, l));
+                    let run = at.and_then(|p| runs_out[first..].iter().filter_map(Run::glyph).find(|g| g.text_pos <= p && p < g.text_pos + g.clusters.len() as u32));
+                    // An inline object kept last places the sign by its own direction too (r44 44938: a right-to-left
+                    // object at a Hebrew line's start, its sign on its left).
+                    let obj = at.filter(|_| run.is_none()).and_then(|p| obj_recs[obj_start..].iter().find(|(s, e, _)| *s <= p && p < *e)).map(|r| r.2);
+                    let rtl = run.map_or(obj.as_ref().is_some_and(|o| o.rtl), |g| g.level & 1 == 1);
+                    let sign_x = match (run, &obj) {
+                        (Some(g), _) if rtl => g.x - g.advances.iter().sum::<f32>(),
+                        (Some(g), _) => g.x + g.advances.iter().sum::<f32>(),
+                        (None, Some(o)) if o.rtl => o.x,
+                        (None, Some(o)) => o.x + o.width,
+                        (None, None) => content_end_x,
+                    };
+                    if sign {
+                        for r in &mut runs_out[first..] {
+                            let left = match r {
+                                Run::Glyph(g) if g.level & 1 == 1 => g.x - g.advances.iter().sum::<f32>(),
+                                Run::Glyph(g) => g.x,
+                                Run::Inline(p) => p.x,
+                            };
+                            if left >= sign_x - 1e-4 {
+                                r.shift_x(sign_w);
+                            }
                         }
                     }
-                }
+                    (content_end_x, sign_x, rtl)
+                };
                 if sign {
-                    runs_out.push(Run::Inline(InlinePlacement { rtl, ..ellipsis_place(sign_x, y, ellipsis_w, ellipsis_glyph) }));
+                    let effect = effect_at(if plan.ellipsis_front { plan.head_end } else { plan.keep_end });
+                    let cut_rtl = text[plan.keep_end..b]
+                        .char_indices()
+                        .find(|(_, c)| !c.is_whitespace())
+                        .and_then(|(i, _)| levels.get(plan.keep_end + i))
+                        .is_some_and(|level| level.number() & 1 != 0);
+                    let draw_sign_x = if fmt.base_rtl && cut_rtl && (fonts.vertical || !rtl) && !plan.ellipsis_front {
+                        // The sign follows the first cut run's direction. In a bottom-to-top
+                        // column or horizontal right-to-left paragraph, a right-to-left cut
+                        // puts it before the kept left-to-right glyphs. Its caret still marks
+                        // the logical cut after them.
+                        for r in &mut runs_out[line_start..] {
+                            r.shift_x(sign_w);
+                        }
+                        0.0
+                    } else {
+                        sign_x
+                    };
+                    runs_out.push(Run::Inline(InlinePlacement { rtl, effect, ..ellipsis_place(draw_sign_x, y, ellipsis_w, ellipsis_glyph) }));
                 }
                 trim_rec = Some(if plan.ellipsis_front {
-                    (u16_pos(text, a), u16_pos(text, plan.keep_start), 0.0, sign_w)
+                    (u16_pos(text, if plan.head_end > a { head_vis } else { a }), u16_pos(text, plan.keep_start), sign_x, sign_w)
                 } else {
                     (u16_pos(text, keep_vis), u16_pos(text, text.len()) + 1, sign_x, sign_w)
                 });
-                let total_w = if plan.ellipsis_front { content_end_x } else { content_end_x + sign_w };
+                let total_w = content_end_x + sign_w;
                 (total_w, total_w)
             } else {
                 let visible_w = emit_range(&fonts, fmt, text, a, vis_byte, (a, b), &mut vis_delta, &levels, feats, &breaks, &hard, &obj_spans, 0.0, y, &mut runs_out, &mut obj_recs);
@@ -2150,6 +2756,7 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
             if is_last && content_end < pe {
                 runs_out.push(Run::Glyph(GlyphRun {
                     x: after_ws,
+                    left: after_ws,
                     y,
                     top: y - baseline,
                     level: base.number(),
@@ -2164,6 +2771,7 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
                     vhalf: 0.0,
                     em: fmt.em,
                     orient: 0,
+                    effect: 0,
                 }));
             }
 
@@ -2179,7 +2787,29 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
                 let tt = f.tt();
                 tt.glyph_index(' ').and_then(|g| tt.glyph_hor_advance(g)).unwrap_or(0) as f32 / f.upm as f32
             };
-            let just = justify::justify_line(&mut runs_out[line_start..], visible_runs, fmt.align, skip, max_width, matches!(opts.measuring, 1 | 2).then_some(ppd), &space_em);
+            let kashida = |pos: u32| {
+                let f = fonts.at(u16_to_byte(text, pos));
+                let tt = f.tt();
+                let g = tt.glyph_index('\u{640}')?;
+                let adv = tt.glyph_hor_advance(g).filter(|&a| a > 0)?;
+                Some((g.0, adv as f32 / f.upm as f32))
+            };
+            let joining_context = |pos: u32| {
+                let b = u16_to_byte(text, pos);
+                let Some(ch) = text.get(b..).and_then(|s| s.chars().next()) else { return (pos, 0) };
+                let f = fonts.at(b);
+                let (a, e) = fonts.shaping_span(f, text, b, b + ch.len_utf8(), &levels);
+                let chars: Vec<char> = text[a..e].chars().collect();
+                (u16_pos(text, a), justify::kashida_char_class(&chars, text[a..b].chars().count()))
+            };
+            let objects: Vec<(u32, String, f32, bool)> = obj_recs[obj_start..]
+                .iter()
+                .map(|(s, e, pl)| {
+                    let (bs, be) = (u16_to_byte(text, *s), u16_to_byte(text, *e));
+                    (*s, text.get(bs..be).unwrap_or_default().to_string(), fonts.em_at(bs).unwrap_or(fmt.em), pl.rtl)
+                })
+                .collect();
+            let just = justify::justify_line(&mut runs_out[line_start..], visible_runs, &objects, fmt.align, skip, max_width, matches!(opts.measuring, 1 | 2).then_some(inline_ppd), fonts.vertical, &space_em, &kashida, Some(&joining_context));
             if just.is_some() {
                 // GetClusterMetrics reports the justified widths, so record them (keyed by UTF-16
                 // start) to override the natural widths `cluster_metrics` computes below.
@@ -2188,8 +2818,17 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
                         justified.extend(g.cluster_widths());
                     }
                 }
+                // The objects' records follow their re-laid runs (pushed in the same order).
+                let placed = runs_out[line_start..].iter().filter_map(|r| if let Run::Inline(o) = r { Some((o.x, o.cell)) } else { None });
+                for ((_, _, o), (x, cell)) in obj_recs[obj_start..].iter_mut().zip(placed) {
+                    (o.x, o.cell) = (x, cell);
+                }
             }
             let (visible_w, after_ws) = just.unwrap_or((visible_w, after_ws));
+            // A justified line fills the box with its own glyphs' widths, so the paragraph shaping's width difference no
+            // longer moves it (VM r50 52053 wrapped: Calibri's Arabic under a kern range, its justified lines at the box
+            // edge, where the last line, unjustified, still aligns on the paragraph's kerned width).
+            let vis_delta = if just.is_some() { 0.0 } else { vis_delta };
             // A right-to-left paragraph puts the line's trailing whitespace at its visual end, the left, at the
             // paragraph's level (UAX #9 L1): it ends where the content begins (VM r25 30091: the space after
             // 'Y' is a level-1 run whose origin is Y's left edge, and TEXT_METRICS.left reaches its left edge).
@@ -2215,6 +2854,7 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
                         if let Run::Glyph(g) = &mut runs_out[i] {
                             g.level = 0;
                             g.x = pen;
+                            g.left = pen;
                             pen += g.advances.iter().sum::<f32>();
                         }
                     }
@@ -2225,13 +2865,52 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
             // Alignment: translate the whole line (visible runs, trailing-whitespace run and the
             // newline run) by the per-line offset (see `aligned_offset`: natural keeps the sub-pixel
             // DIP offset, GDI computes it on the whole device-pixel grid).
-            let offset = aligned_offset(align, max_width, visible_w + vis_delta, matches!(opts.measuring, 1 | 2), ppd);
+            // An ordinary natural horizontal line measures its emitted advances in sequence for alignment.
+            // Adding pre-summed run widths loses a float bit when format runs have different glyph sizes.
+            let line_draws = &runs_out[line_start..ws_start.min(runs_out.len())];
+            let multiple_runs = line_draws.iter().filter(|r| matches!(r, Run::Glyph(_))).take(2).count() == 2;
+            let alignment_width = if fmt.base_rtl && just.is_none() && !trimmed && opts.measuring == 0 && !fonts.vertical && multiple_runs && vis_delta == 0.0 {
+                line_draws.iter().fold(0.0f32, |mut w, r| {
+                    match r {
+                        Run::Glyph(g) => for &a in &g.advances { w += a; },
+                        Run::Inline(o) => w += o.width,
+                    }
+                    w
+                })
+            } else { visible_w };
+            let offset = aligned_offset(align, max_width, alignment_width + vis_delta, matches!(opts.measuring, 1 | 2), inline_ppd);
             if offset != 0.0 {
                 for r in &mut runs_out[line_start..] {
+                    // A right-to-left run still at its pen ends at the shifted pen plus its width (`GlyphRun::left`).
+                    let end = match r {
+                        Run::Glyph(g) if g.level & 1 == 1 => Some(g.advances.iter().sum::<f32>()).filter(|&w| g.x == g.left + w),
+                        _ => None,
+                    };
                     r.shift_x(offset);
+                    if let (Some(w), Run::Glyph(g)) = (end, r) {
+                        g.x = g.left + w;
+                    }
                 }
                 for (_, _, o) in &mut obj_recs[obj_start..] {
                     o.x += offset;
+                }
+            }
+            // DirectWrite (`AlignHorizontally`) places a right-to-left line from its visual left: the alignment start less
+            // the trailing whitespace hung there, snapped to the pixel grid under GDI measuring, then each run at that
+            // start plus the widths before it, the whitespace first. Summed from the content's own left instead, a run
+            // lands an ulp apart (VM renderer-callback probes: bottom-to-top GDI-classic columns, every run on native's
+            // bits this way, 2 of 8 an ulp off before).
+            if fmt.base_rtl && ws_left > 0.0 && just.is_none() && !trimmed && obj_recs.len() == obj_start {
+                let base = align_offset(align, max_width, alignment_width + vis_delta) - ws_left;
+                let start = if matches!(opts.measuring, 1 | 2) { snap_gdi(base, inline_ppd) } else { base };
+                let mut acc = 0.0f32;
+                for i in (ws_start..runs_out.len()).rev().chain(line_start..ws_start) {
+                    if let Run::Glyph(g) = &mut runs_out[i] {
+                        let w = g.advances.iter().sum::<f32>();
+                        g.left = acc + start;
+                        g.x = if g.level & 1 == 1 { g.left + w } else { g.left };
+                        acc += w;
+                    }
                 }
             }
 
@@ -2255,6 +2934,7 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
                 baseline: line_bl,
                 is_trimmed: trimmed,
             });
+            if upward { upward_run_lines.push((line_start..runs_out.len(), y, cum_top + line_h, line_bl)); }
             line_glyph_runs.push(runs_out[line_start..].iter().filter(|r| matches!(r, Run::Glyph(_))).count());
             cum_top += line_h;
             max_w = max_w.max(visible_w);
@@ -2282,7 +2962,7 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
         // under GDI carries the snap residual as its trailing-whitespace width (r11: trailing 16129/16605,
         // centre 16222/16932, exact). Natural measuring has ideal == offset, so this is a no-op there.
         let ideal = align_offset(align, max_width, 0.0);
-        let offset = if matches!(opts.measuring, 1 | 2) { snap_gdi(ideal, ppd) } else { ideal };
+        let offset = if matches!(opts.measuring, 1 | 2) { snap_gdi(ideal, inline_ppd) } else { ideal };
         lines.push(LineMetrics { length: 0, trailing_ws: 0, newline: 0, height: line_h, baseline: line_bl, is_trimmed: false });
         cum_top += line_h;
         min_off = min_off.min(offset).min(ideal);
@@ -2314,9 +2994,21 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
     let voffset = if matches!(opts.measuring, 1 | 2) { snap_gdi(voffset, ppd) } else { voffset };
     // One shift for every line: the offset, plus the total height for an upward stack.
     let shift = if upward { voffset + cum_top } else { voffset };
+    if upward {
+        for (span, old_base, line_end, baseline) in upward_run_lines {
+            let new_base = (shift - line_end) + baseline;
+            for r in &mut runs_out[span] {
+                if let Run::Glyph(g) = r {
+                    let (dy, dt) = (g.y - old_base, g.top - old_base);
+                    g.y = new_base + dy;
+                    g.top = new_base + dt;
+                }
+            }
+        }
+    }
     if shift != 0.0 {
         for r in &mut runs_out {
-            r.shift_y(shift);
+            if !upward || !matches!(r, Run::Glyph(_)) { r.shift_y(shift); }
         }
         for (_, _, o) in &mut obj_recs {
             o.y += shift;
@@ -2327,10 +3019,27 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
 
     // DirectWrite draws every glyph run first (all lines), then every inline object, so a text
     // renderer sees DrawGlyphRun calls before DrawInlineObject. Stable-partition to match.
-    let runs_out: Vec<Run> = {
+    let mut runs_out: Vec<Run> = {
         let (glyphs, inlines): (Vec<Run>, Vec<Run>) = runs_out.into_iter().partition(|r| matches!(r, Run::Glyph(_)));
         glyphs.into_iter().chain(inlines).collect()
     };
+    // A drawing effect splits each shaped run where the effect of a cluster's first character changes, as DirectWrite
+    // splits its glyph runs without reshaping: a ligature takes the effect at its start.
+    if !opts.effects.is_empty() {
+        let mut runs = std::mem::take(&mut runs_out).into_iter();
+        for n in line_glyph_runs.iter_mut() {
+            let line: Vec<Run> = runs.by_ref().take(*n).collect();
+            let start = runs_out.len();
+            for r in line {
+                match r {
+                    Run::Glyph(g) => runs_out.extend(split_by_effect(g, text, &effect_at).into_iter().map(Run::Glyph)),
+                    other => runs_out.push(other),
+                }
+            }
+            *n = runs_out.len() - start;
+        }
+        runs_out.extend(runs);
+    }
 
     let clusters = cluster_metrics(&fonts, fmt, text, &bidi, &levels, &brk, feats, &breaks, &hard, &obj_spans, &justified);
 
@@ -2382,22 +3091,76 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
         let is_trailing = |g: &GlyphRun| glyph_runs.iter().position(|r| std::ptr::eq(*r, g)).is_some_and(|i| trailing[i]);
         let underlined = |g: &GlyphRun| {
             let (bs, be) = span(g);
-            !g.glyphs.is_empty() && !is_trailing(g) && opts.underline.iter().any(|&(s, e)| s <= bs && be <= e)
+            !g.glyphs.is_empty() && !is_trailing(g) && opts.underline.iter().any(|&(s, e)| s <= bs && be <= at_cluster_end(e))
         };
+        // An inline object on a decorated range is decorated with it: it joins its line's underline groups as a run of its
+        // width at the em there, in its place among the runs, and is struck through on its own (r45 45365, r44 44402:
+        // native's underline runs on under the objects of its range).
+        let stand_ins: Vec<GlyphRun> = obj_recs
+            .iter()
+            .map(|(s, e, pl)| {
+                let (bs, be) = (u16_to_byte(text, *s), u16_to_byte(text, *e));
+                let t = text.get(bs..be).unwrap_or_default().to_string();
+                // It is decorated across its cell, the justified width included (r44 44402: under a justified Khmer line,
+                // native's strikethroughs over its objects 0.414 and 0.829 wider than them, the underline running on).
+                let [lead, adv] = pl.cell;
+                let left = pl.x - lead;
+                // It takes the bidi level of the text it stands over, so a level change cuts the underline where the text's
+                // does, not at the object (VM r50 52583: an object over the Persian '۳' of 'سلام دنیا ۱۲۳', level 2, underlined
+                // in one piece with the '۱۲' before it at 144 DPI, no seam pixel).
+                let level = levels.get(bs).map_or(pl.rtl as u8, |l| l.number());
+                GlyphRun {
+                    x: if level & 1 == 1 { left + adv } else { left }, left, y: pl.y + pl.baseline, top: 0.0, level,
+                    glyphs: vec![0], advances: vec![adv], offsets: vec![(0.0, 0.0)], clusters: vec![0; t.encode_utf16().count().max(1)],
+                    text_pos: *s, text: t, font_asc: 0.0, font_height: 0.0, em: fonts.em_at(bs).unwrap_or(fmt.em), orient: 0, vhalf: 0.0, effect: 0,
+                }
+            })
+            .collect();
+        let left_of = |g: &GlyphRun| if g.level & 1 == 1 { g.x - g.advances.iter().sum::<f32>() } else { g.x };
+        let is_stand_in = |g: &GlyphRun| stand_ins.iter().any(|o| std::ptr::eq(o, g));
+        // A run's decoration metrics come from its own face; an object's from the format's face at its text, which is
+        // not shaped and so takes no fallback face (r45 45611: an object struck through at Bahnschrift's strikeout, not
+        // Ebrima's; 45365: an object in a bold range weighs in at Arial Bold's underline).
+        let deco_font = |g: &GlyphRun| if is_stand_in(g) { fonts.format_at(span(g).0) } else { fonts.at(span(g).0) };
+        // An object over a line's trailing whitespace is trailing whitespace too (r45 45365: one over the space ending a
+        // line is not underlined).
+        let mut obj_trailing = vec![false; stand_ins.len()];
+        let mut ls = 0u32;
+        for m in &lines {
+            let le = ls + m.length;
+            for (k, o) in stand_ins.iter().enumerate() {
+                if o.text_pos >= le.saturating_sub(m.trailing_ws + m.newline) && o.text_pos < le && o.text.chars().all(char::is_whitespace) {
+                    obj_trailing[k] = true;
+                }
+            }
+            ls = le;
+        }
+        let stand_ins_kept: Vec<&GlyphRun> = stand_ins.iter().zip(&obj_trailing).filter(|(_, t)| !**t).map(|(o, _)| o).collect();
+        let mut line_start_u16 = 0u32;
         let mut first = 0;
-        for n in &line_glyph_runs {
-            let line = &glyph_runs[first..first + n];
+        for (li, n) in line_glyph_runs.iter().enumerate() {
+            let line_end_u16 = line_start_u16 + lines.get(li).map_or(0, |m| m.length);
+            let mut line: Vec<&GlyphRun> = glyph_runs[first..first + n].to_vec();
             first += n;
+            let objs: Vec<&GlyphRun> = stand_ins_kept.iter().copied().filter(|o| (line_start_u16..line_end_u16).contains(&o.text_pos)).collect();
+            line_start_u16 = line_end_u16;
+            if !objs.is_empty() {
+                line.extend(objs);
+                line.sort_by(|a, b| left_of(a).total_cmp(&left_of(b)));
+            }
             let mut k = 0;
             while k < line.len() {
                 if !underlined(line[k]) {
                     k += 1;
                     continue;
                 }
+                // The underline's offset and thickness are weighted over the whole underlined stretch, whatever draws it; a
+                // drawing effect only cuts it into pieces, each effect drawing its own (r45 45769: a 35-DIP run's underline under
+                // its own brush is as thin as the 20-DIP runs after it make the stretch).
                 let end = (k..line.len()).find(|&j| !underlined(line[j])).unwrap_or(line.len());
                 let (mut off, mut thick, mut total_w, mut base) = (0.0f32, 0.0f32, 0.0f32, f32::MIN);
                 for g in &line[k..end] {
-                    let font = fonts.at(span(g).0);
+                    let font = deco_font(g);
                     let (pos, th) = font.underline();
                     let width: f32 = g.advances.iter().sum();
                     off -= pos as f32 * g.em / font.upm as f32 * width;
@@ -2408,27 +3171,42 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
                 if total_w > 0.0 {
                     let offset = snap_underline_offset(off / total_w, opts.pixels_per_dip);
                     let y = snap_pixel(base, opts.pixels_per_dip) + offset;
-                    // One DrawUnderline for the whole group, its width the runs' total (VM r21 26167: a single
-                    // 10.44-wide underline over a 4.95 and a 5.49 run), so their seam pixel blends once.
-                    let left = line[k..end].iter().map(|g| { let width: f32 = g.advances.iter().sum(); if g.level & 1 == 1 { g.x - width } else { g.x } }).fold(f32::INFINITY, f32::min);
-                    decorations.push(Decoration { x: left, y, width: total_w, thickness: thick / total_w, offset, strike: false, base, raw_offset: off / total_w, orient: 0 });
+                    // One DrawUnderline per piece of one effect and one bidi level, its width the runs' total (VM r21 26167:
+                    // a single 10.44-wide underline over a 4.95 and a 5.49 run), so their seam pixel blends once; a level
+                    // change cuts it as an effect change does (VM RENDERCB of r44 44111: a level-2 "42" and the level-1
+                    // space after it underlined as 26.54 and 6.50, at the stretch's one thickness and offset).
+                    let mut p = k;
+                    while p < end {
+                        let (fx, lvl) = (effect_at(span(line[p]).0), line[p].level);
+                        let q = (p..end).find(|&j| effect_at(span(line[j]).0) != fx || line[j].level != lvl).unwrap_or(end);
+                        let width: f32 = line[p..q].iter().map(|g| g.advances.iter().sum::<f32>()).sum();
+                        let left = line[p..q].iter().map(|g| { let width: f32 = g.advances.iter().sum(); if g.level & 1 == 1 { g.x - width } else { g.x } }).fold(f32::INFINITY, f32::min);
+                        decorations.push(Decoration { x: left, y, width, thickness: thick / total_w, offset, strike: false, base, raw_offset: off / total_w, orient: 0, effect: fx });
+                        p = q;
+                    }
                 }
                 k = end;
             }
         }
-        for g in &glyph_runs {
+        // Each strikethrough draws in text order, an inline object's among its runs' (VM: r50 52640, an object's
+        // strikethrough meeting the next run's at x 43.14 over a gradient brush, its seam pixel blended object first).
+        let mut struck: Vec<&GlyphRun> = glyph_runs.iter().copied().chain(stand_ins_kept.iter().copied()).collect();
+        struck.sort_by_key(|g| g.text_pos);
+        for g in struck {
             if g.glyphs.is_empty() || is_trailing(g) {
                 continue;
             }
             let (bs, be) = span(g);
-            let font = fonts.at(bs);
+            let font = deco_font(g);
             let scale = g.em / font.upm as f32;
             let width: f32 = g.advances.iter().sum();
             let x = if g.level & 1 == 1 { g.x - width } else { g.x };
-            if opts.strikethrough.iter().any(|&(s, e)| s <= bs && be <= e) {
+            // A cluster is decorated as its first character: a range ending inside it runs on to its end, as it splits the
+            // runs (r45 45470: a strikethrough on 'प' alone strikes 'पा').
+            if opts.strikethrough.iter().any(|&(s, e)| s <= bs && be <= at_cluster_end(e)) {
                 let (pos, thick) = font.strikeout();
                 let soff = -(pos as f32) * scale;
-                decorations.push(Decoration { x, y: g.y + soff, width, thickness: thick as f32 * scale, offset: soff, strike: true, base: g.y, raw_offset: soff, orient: 0 });
+                decorations.push(Decoration { x, y: g.y + soff, width, thickness: thick as f32 * scale, offset: soff, strike: true, base: g.y, raw_offset: soff, orient: 0, effect: effect_at(bs) });
             }
         }
     }
@@ -2444,6 +3222,8 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
         trimmed_spans,
         objects: obj_recs,
         empty_line_caret,
+        column_width: None,
+        fast: Vec::new(),
     }
 }
 
@@ -2491,32 +3271,6 @@ fn cluster_metrics(
     out
 }
 
-// Done: leading/trailing/centre alignment (`AlignHorizontally`, natural measuring).
-//
-// Not yet implemented. The harness `text_layout` op (frozen for this task) cannot yet express
-// the inputs/outputs for the starred items, so they need a scene-format change before they can
-// be captured and verified; the rest are blocked on another track:
-//  - justification (align 3): byte-exact spread needs DirectWrite's per-glyph
-//    DWRITE_JUSTIFICATION_OPPORTUNITY model (`TextAnalyzer::GetJustificationOpportunities`) plus
-//    the priority/residual distribution in `JustifyGlyphAdvances`/`GetJustifiedGlyphAdvanceAdjustments`.
-//    rustybuzz exposes HarfBuzz glyph props, not DWrite justification opportunities, so this is a
-//    separate reimplementation. Lays out leading until then.
-//  - GDI-compatible measuring (whole-pixel advances + baseline snapping, and the pixel-grid snap
-//    of the alignment offset in `AlignHorizontally`). BLOCKED on hinted GDI advances: e.g. Arial
-//    'f' at 21px is 6px under GDI_CLASSIC but 5px rounded from the natural advance, so it is not a
-//    rounding of the natural metric — it needs TrueType-hinted GdiCompatibleGlyphMetrics, which
-//    rustybuzz/ttf_parser do not compute. Source: dwrite GetGdiCompatibleGlyphMetrics /
-//    the TrueType rasteriser; coordinate with the hinting-interpreter agent.
-//  - System font fallback. BLOCKED on fonts, not algorithm. The harness records the resolved family
-//    per run (text2c-05-fallback: "Hi 日本語" at Arial → run0 "Hi " Arial, run1 "日本語" Yu Gothic UI),
-//    so fallback IS captured and testable. But reproducing run1 byte-for-byte needs the VM's system
-//    fallback collection (`IDWriteFactory::GetSystemFontFallback` → `MapCharacters`) AND the actual
-//    fallback faces (Yu Gothic UI, …), which are neither installed here (ref/windows/Fonts holds only
-//    Arial) nor redistributable into the repo/tests. Itemizing by cmap coverage would reproduce the
-//    run split and the Arial run, but not run1's glyphs/advances/family. By design:
-//    cross-platform text fallback stays functional coverage until a portable, licensed collection
-//    with the VM's fallback order exists. Stop here; the capture is the reference for that day.
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2529,7 +3283,7 @@ mod tests {
     fn inf_em_alignment_left_is_non_finite() {
         let font = Font::from_bytes(include_bytes!("../color/testdata/colrtest.ttf").to_vec(), 0)
             .expect("load test font");
-        let mk = |align| TextFormat { em: f32::INFINITY, base_rtl: false, align, wrap: 1, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0) };
+        let mk = |align| TextFormat { em: f32::INFINITY, base_rtl: false, align, wrap: 1, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0), tab: 0.0 };
         for align in [1u8, 2] {
             let left = layout(&font, &mk(align), "Ag", 200.0, 200.0).metrics.left;
             assert!(!left.is_finite(), "align {align}: expected non-finite left, got {left}");
@@ -2552,12 +3306,59 @@ mod tests {
             (79.57112, 2, true, 41, [5.0, 3.0, 19.0]),
             (41.58361, 1, false, 41, [9.0, 0.0, -36.0]),
         ] {
-            let fmt = TextFormat { em, base_rtl: rtl, align: 0, wrap: 1, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0) };
-            let opts = LayoutOpts { features: &[], trimming: None, inline: &[], fonts: &[], underline: &[], strikethrough: &[], measuring, pixels_per_dip: 1.0, base_bold_delta_du: bold, transform: None };
+            let fmt = TextFormat { em, base_rtl: rtl, align: 0, wrap: 1, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0), tab: 0.0 };
+            let opts = LayoutOpts { features: &[], trimming: None, inline: &[], fonts: &[], underline: &[], strikethrough: &[], measuring, pixels_per_dip: 1.0, base_bold_delta_du: bold, base_oblique: false, transform: None, effects: &[] };
             let lay = layout_ex(&font, &fmt, "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", 200.0, 200.0, &opts);
             let run = lay.runs.iter().filter_map(Run::glyph).find(|g| g.glyphs.len() == 3).expect("one family run");
             assert_eq!(run.glyphs, [1285, 1466, 1273]);
             assert_eq!(run.offsets.iter().map(|o| o.0).collect::<Vec<_>>(), want, "em {em} measuring {measuring} rtl {rtl} bold {bold}");
+        }
+    }
+
+    /// VM (GDI classic at 1.25 pixels per DIP): a line whose whole-pixel advances fill the box exactly keeps its last
+    /// word, though the f32 sum of their DIP widths lands past the box. Segoe UI 9 'The quick brown fox ' is 105 px in an
+    /// 84-DIP (105-px) box; Arial 12 '... jumps over ' is 174 px in 139.2 DIPs.
+    #[test]
+    fn a_gdi_line_that_fills_the_box_to_the_pixel_fits() {
+        let Some(dir) = d2d_reference::fonts_dir() else { return };
+        for (file, em, box_w, want) in [("segoeui.ttf", 9.0, 84.0, vec![20, 20, 3]), ("arial.ttf", 12.0, 139.2, vec![26, 17])] {
+            let Ok(bytes) = std::fs::read(dir.join(file)) else { return };
+            let font = Font::from_bytes(bytes, 0).expect("load font");
+            let fmt = TextFormat { em, base_rtl: false, align: 0, wrap: 0, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0), tab: 0.0 };
+            let opts = LayoutOpts { features: &[], trimming: None, inline: &[], fonts: &[], underline: &[], strikethrough: &[], measuring: 1, pixels_per_dip: 1.25, base_bold_delta_du: 0, base_oblique: false, transform: None, effects: &[] };
+            let lay = layout_ex(&font, &fmt, "The quick brown fox jumps over the lazy dog", box_w, 90.0, &opts);
+            assert_eq!(lay.lines.iter().map(|l| l.length).collect::<Vec<_>>(), want, "{file}");
+        }
+    }
+
+    /// VM r25 30743 (Segoe UI Emoji's family sequence upright in a top-to-bottom column, GDI natural, em 15.77 at 1.5
+    /// pixels per DIP, bold-simulated): the cluster takes one vertical advance; its glyphs sit across the column where
+    /// the horizontal shaping puts them, the cluster centred, and the girl back at the cluster's start along it.
+    #[test]
+    fn an_upright_cluster_sits_where_its_horizontal_shaping_puts_it() {
+        let Some(bytes) = d2d_reference::fonts_dir().and_then(|d| std::fs::read(d.join("seguiemj.ttf")).ok()) else { return };
+        let font = Font::from_bytes(bytes, 0).expect("load Segoe UI Emoji");
+        let fmt = TextFormat { em: 15.768087, base_rtl: false, align: 0, wrap: 1, para: 0, flow: 2, line_spacing: (0, 0.0, 0.0), tab: 0.0 };
+        let opts = LayoutOpts { features: &[], trimming: None, inline: &[], fonts: &[], underline: &[], strikethrough: &[], measuring: 2, pixels_per_dip: 1.5, base_bold_delta_du: 41, base_oblique: false, transform: None, effects: &[] };
+        let lay = layout_ex(&font, &fmt, "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", 200.0, 200.0, &opts);
+        let run = lay.runs.iter().filter_map(Run::glyph).find(|g| g.glyphs.len() == 3).expect("one family run");
+        assert_eq!(run.glyphs, [1285, 1466, 1273]);
+        assert_eq!(run.advances, [0.0, 16.0, 0.0]);
+        let offsets: Vec<(f32, f32)> = run.offsets.iter().map(|&(a, b)| (a + 0.0, b)).collect();
+        assert_eq!(offsets, [(0.0, -4.0), (0.0, 6.0), (-16.0, -8.0 / 3.0)]);
+    }
+
+    /// VM r25 30497 (a range boundary inside 👨 of the family sequence): the next run, "ZWJ 👩 ZWJ 👧", clusters its
+    /// leading ZWJ alone, as Unicode's extended grapheme clusters of the run's own text do; the rest is one cluster.
+    #[test]
+    fn a_zwj_starting_its_run_is_a_cluster_of_its_own() {
+        let Some(bytes) = d2d_reference::fonts_dir().and_then(|d| std::fs::read(d.join("seguiemj.ttf")).ok()) else { return };
+        let font = Font::from_bytes(bytes, 0).expect("load Segoe UI Emoji");
+        let text = "\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        for upright in [false, true] {
+            let glyphs = shape_run(&font, text, 0, text.len(), (0, text.len()), false, &[], upright);
+            let got: Vec<(u16, u32)> = glyphs.iter().map(|g| (g.id, g.cluster)).collect();
+            assert_eq!(got, [(3, 0), (1466, 3), (1273, 3)], "upright {upright}");
         }
     }
 
@@ -2577,8 +3378,8 @@ mod tests {
             (2, 2, 14.349650382995605, 1.25, 7.174825191497803, 0.025174617767333984),
         ];
         for (align, measuring, mw, ppd, el, ewt) in cases {
-            let fmt = TextFormat { em: 16.0, base_rtl: false, align, wrap: 0, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0) };
-            let opts = LayoutOpts { features: &[], trimming: None, inline: &[], fonts: &[], underline: &[], strikethrough: &[], measuring, pixels_per_dip: ppd, base_bold_delta_du: 0, transform: None };
+            let fmt = TextFormat { em: 16.0, base_rtl: false, align, wrap: 0, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0), tab: 0.0 };
+            let opts = LayoutOpts { features: &[], trimming: None, inline: &[], fonts: &[], underline: &[], strikethrough: &[], measuring, pixels_per_dip: ppd, base_bold_delta_du: 0, base_oblique: false, transform: None, effects: &[] };
             let m = layout_ex(&font, &fmt, "", mw, 200.0, &opts).metrics;
             assert_eq!(m.left, el, "align {align} meas {measuring}: left");
             assert_eq!(m.width_trailing, ewt, "align {align} meas {measuring}: width_trailing");
@@ -2593,8 +3394,8 @@ mod tests {
     fn vertical_align_caret_top_no_cancellation() {
         let font = Font::from_bytes(include_bytes!("../color/testdata/colrtest.ttf").to_vec(), 0)
             .expect("load test font");
-        let fmt = TextFormat { em: 44.0, base_rtl: false, align: 0, wrap: 1, para: 1, flow: 0, line_spacing: (0, 0.0, 0.0) }; // far
-        let opts = LayoutOpts { features: &[], trimming: None, inline: &[], fonts: &[], underline: &[], strikethrough: &[], measuring: 0, pixels_per_dip: 1.0, base_bold_delta_du: 0, transform: None };
+        let fmt = TextFormat { em: 44.0, base_rtl: false, align: 0, wrap: 1, para: 1, flow: 0, line_spacing: (0, 0.0, 0.0), tab: 0.0 }; // far
+        let opts = LayoutOpts { features: &[], trimming: None, inline: &[], fonts: &[], underline: &[], strikethrough: &[], measuring: 0, pixels_per_dip: 1.0, base_bold_delta_du: 0, base_oblique: false, transform: None, effects: &[] };
         let max_height = 300.0;
         let lay = layout_ex(&font, &fmt, "x", 400.0, max_height, &opts);
         let top = lay.hit_test_text_position(0).top;
@@ -2636,8 +3437,8 @@ fn upright_at(text: &str, mut b: usize) -> bool {
 /// Each run keeps its position along the column as `y`; across, a rotated run sits at the column centre
 /// less half its ascent-descent difference (its em box centred on the column), an upright one on the
 /// centre. VM (r25 vertical queries): Segoe UI and Calibri offsets match their win ascent/descent.
-/// ponytail: underline/strikethrough are not placed vertically yet (dropped), and the line, caret and
-/// metrics queries keep the column frame.
+/// Underlines and strikethroughs turn with their runs (below). ponytail: the line, caret and metrics queries keep
+/// the column frame.
 fn layout_vertical(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_height: f32, opts: &LayoutOpts) -> Layout {
     let mut cuts = Vec::new();
     let mut prev = None;
@@ -2659,6 +3460,9 @@ fn layout_vertical(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, ma
     // and far paragraph alignment swapped — `layout_core`'s upward flow (VM r25 30160: NEAR left 0.57 =
     // width − floor(width − total)).
     let mut lay = layout_core(font, fmt, text, max_height, max_width, opts, &cuts);
+    // The whole-pixel grid a GDI-measured layout's line boxes sit on, unless a world y-scale moves it.
+    let unscaled = opts.transform.is_none_or(|m| ((m[2] * m[2] + m[3] * m[3]).sqrt() - 1.0).abs() <= 1e-6);
+    let grid = (matches!(opts.measuring, 1 | 2) && unscaled).then(|| if opts.pixels_per_dip > 0.0 { opts.pixels_per_dip } else { 1.0 });
     // A decoration starts at its first run's origin and turns with it (VM r25: every vertical underline and
     // strikethrough reports orientation 90° at its run's x and y). An upright run's strikethrough is centred
     // on the central baseline; its underline hangs from the run's own baseline, as a rotated run's does (VM r25
@@ -2675,14 +3479,27 @@ fn layout_vertical(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, ma
         })
         .collect();
     for d in &mut lay.decorations {
-        let run = frame_runs.iter().find(|r| (r.2 - d.base).abs() < 1e-3 && (r.0 - d.x).abs() < 1e-3);
+        // A zero-advance mark shares the next visible run's column. Its own ink width must not
+        // determine the turned strikethrough position (vertical combining-mark range probe).
+        let run = frame_runs.iter().find(|r| r.1 > r.0 && (r.2 - d.base).abs() < 1e-3 && (r.0 - d.x).abs() < 1e-3);
         let (vhalf, up) = run.map_or((0.0, false), |r| (r.3, r.4));
+        // A rotated stretch over runs of several faces hangs from the farthest of their baselines, as a horizontal one
+        // sits on the line's lowest (VM r49 49330: an underline over Calibri '6' and Palatino '789' at Palatino's; 49436:
+        // one over Tahoma 'با' and Times New Roman 'لعالم' at Tahoma's).
+        let vhalf = if up {
+            vhalf
+        } else {
+            frame_runs.iter().filter(|r| (r.2 - d.base).abs() < 1e-3 && r.0 < d.x + d.width - 1e-3 && r.1 > d.x + 1e-3).fold(vhalf, |m, r| m.max(r.3))
+        };
         let centred = up && d.strike;
         d.offset = if centred { -d.thickness / 2.0 } else { d.raw_offset };
         (d.x, d.y) = (max_width - d.base - if centred { 0.0 } else { vhalf }, d.x);
         d.base = f32::NAN;
         d.orient = 1;
     }
+    lay.column_width = Some((max_width, if opts.pixels_per_dip > 0.0 { opts.pixels_per_dip } else { 1.0 }));
+    // A bottom-to-top column draws its sign upward from the foot of the box, with the glyph's own advance, so a bold
+    // sign's widening lands above it: the dots stay where the regular sign's are (VM r25 30351, bold and regular).
     for r in &mut lay.runs {
         // A trimming sign stands upright down the column (VM r25 30351 reports it sideways).
         if let Run::Inline(p) = r {
@@ -2692,7 +3509,16 @@ fn layout_vertical(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, ma
         let up = upright_at(text, u16_to_byte(text, g.text_pos));
         // `g.y` is the central baseline in the frame. An upright run hangs on it; a rotated run's own
         // baseline sits `vhalf` further left.
-        let x = max_width - g.y - if up { 0.0 } else { g.vhalf };
+        // An upright run keeps its unrounded place across the columns in every measuring mode; the renderer's pixel
+        // snapper rounds the column once origin and place are summed (VM sweeps: Segoe UI Emoji upright at em 40 under
+        // natural measuring reports 26.6015625 and 53.3984375 and steps where the origin brings that sum to a half pixel).
+        // Under a GDI mode a rotated run's own baseline sits a whole number of device pixels below its line top, its
+        // central baseline and central offset counted together and turned to DIPs once; the two turned on their own
+        // can sum to a hair short of a half pixel the renderer then rounds down (VM renderer-callback probes: Lucida
+        // Console turned in a right-to-left GDI-classic column at device em 58 sits 46 px = 37.2 DIP across, where
+        // 29 px + 17 px gave 37.199997 and drew a pixel left; Consolas and Tahoma columns either way unchanged).
+        let off = if up { g.y } else { grid.map_or(g.y + g.vhalf, |p| g.top + round_half_up((g.y - g.top + g.vhalf) * p) * (1.0 / p)) };
+        let x = max_width - off;
         (g.x, g.y, g.top) = (x, g.x, g.x);
         g.orient = if up { 2 } else { 1 };
     }

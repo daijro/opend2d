@@ -161,7 +161,9 @@ impl Zone {
 
     /// Interpolate untouched points along `axis` (IUP). Reproduces the reference
     /// rasterizer's contour walk.
-    pub fn iup(&mut self, axis: CoordAxis) {
+    /// `scaled_refs`: interpolate against the original scaled points rather than the font units (a transformed
+    /// component hinted at its own scale).
+    pub fn iup(&mut self, axis: CoordAxis, scaled_refs: bool) {
         let mut point = 0usize;
         for c in 0..self.contours.len() {
             let mut end = self.contour(c) as usize;
@@ -178,7 +180,7 @@ impl Zone {
                 point += 1;
                 while point <= end {
                     if self.is_touched(point, axis) {
-                        self.iup_interp(axis, cur_touched + 1, point - 1, cur_touched, point);
+                        self.iup_interp(axis, cur_touched + 1, point - 1, cur_touched, point, scaled_refs);
                         cur_touched = point;
                     }
                     point += 1;
@@ -186,9 +188,9 @@ impl Zone {
                 if cur_touched == first_touched {
                     self.iup_shift(axis, first, end, cur_touched);
                 } else {
-                    self.iup_interp(axis, cur_touched + 1, end, cur_touched, first_touched);
+                    self.iup_interp(axis, cur_touched + 1, end, cur_touched, first_touched, scaled_refs);
                     if first_touched > 0 {
-                        self.iup_interp(axis, first, first_touched - 1, cur_touched, first_touched);
+                        self.iup_interp(axis, first, first_touched - 1, cur_touched, first_touched, scaled_refs);
                     }
                 }
             }
@@ -225,7 +227,8 @@ impl Zone {
         }
     }
 
-    fn iup_interp(&mut self, axis: CoordAxis, p1: usize, p2: usize, mut r1: usize, mut r2: usize) {
+    fn iup_interp(&mut self, axis: CoordAxis, p1: usize, p2: usize, mut r1: usize, mut r2: usize, scaled_refs: bool) {
+        let orus = |z: &Self, i: usize| Self::coord(if scaled_refs { z.original(i) } else { z.unscaled(i) }, axis);
         if p1 > p2 {
             return;
         }
@@ -233,9 +236,10 @@ impl Zone {
         if r1 >= n || r2 >= n {
             return;
         }
-        let mut orus1 = Self::coord(self.unscaled(r1), axis);
-        let mut orus2 = Self::coord(self.unscaled(r2), axis);
-        if orus1 > orus2 {
+        let mut orus1 = orus(self, r1);
+        let mut orus2 = orus(self, r2);
+        // The preceding reference is the lower one only when its unscaled coordinate is strictly smaller.
+        if orus1 >= orus2 {
             core::mem::swap(&mut orus1, &mut orus2);
             core::mem::swap(&mut r1, &mut r2);
         }
@@ -258,19 +262,22 @@ impl Zone {
                 break;
             }
             let a = Self::coord(self.original[i], axis);
-            let new = if a <= org1 {
-                a.wrapping_add(delta1)
-            } else if a >= org2 {
-                a.wrapping_add(delta2)
-            } else if orus_range == 0 {
+            let new = if orus_range == 0 {
                 // orus1 == orus2: native breaks before scaling and shifts the span by the lower
                 // reference's delta.
                 a.wrapping_add(delta1)
+            } else if a <= org1 {
+                // On the narrow (integer muldiv) path a point at or below the lower reference that is not below the
+                // upper one takes the upper's delta (r43 43327: Palatino 'γ', both references and the point at one
+                // scaled x); the wide 16.16 path keeps the lower's.
+                if a < org2 || scale.is_some() { a.wrapping_add(delta1) } else { a.wrapping_add(delta2) }
+            } else if a >= org2 {
+                a.wrapping_add(delta2)
             } else if let Some(scale) = scale {
-                let o = Self::coord(self.unscaled(i), axis);
+                let o = orus(self, i);
                 cur1.wrapping_add(math::fixmul(o.wrapping_sub(orus1), scale))
             } else {
-                let o = Self::coord(self.unscaled(i), axis) as i64;
+                let o = orus(self, i) as i64;
                 let num = cur_range as i64 * (o - orus1 as i64) + orus_range as i64 / 2;
                 cur1.wrapping_add((num / orus_range as i64) as i32)
             };
@@ -319,6 +326,8 @@ pub struct Retained {
     pub instruct_control: u8,
     /// FDEF bytecode recognition: function 58 constructs a temporary phantom-point slope vector.
     pub slope_function: bool,
+    /// Which recognised font-tool functions the font program defined (`engine::KNOWN_*` bits).
+    pub known_functions: u8,
     pub min_distance: i32,
     /// The raw `SCANCTRL` word, evaluated per glyph as native's glyph setup does ([`Self::dropout_on`]):
     /// the last SCANCTRL wins. Native's pre-program setup seeds it with 0x120 (dropout at ppem <= 32).
@@ -339,6 +348,12 @@ pub struct Retained {
     pub ppem: i32,
     pub is_rotated: bool,
     pub is_stretched: bool,
+    /// How the glyph→device matrix rotates, selecting a composite's component-offset rounding
+    /// ([`super::Instance::hint_composite`]): `0` axis-aligned (base rule — x on the subpixel bank iff
+    /// not vertical-LCD, y the reverse); `1` a pure quarter turn (both diagonals collapse — native swaps
+    /// the two axes' tests); `2` a general rotation or skew (an off-diagonal AND a diagonal both live —
+    /// both axes round on the subpixel bank).
+    pub rotation_kind: u8,
     pub getinfo: GetInfoFlags,
     /// GDI-classic render pass: enables x-subpixel hinting even under
     /// compatible width. See [`super::Config::gdi_render`].
@@ -360,6 +375,7 @@ impl Default for Retained {
             delta_shift: 3,
             instruct_control: 0,
             slope_function: false,
+            known_functions: 0,
             min_distance: 64, // 1 px
             scan_word: 0x120,
             scan_type: 0,
@@ -373,6 +389,7 @@ impl Default for Retained {
             ppem: 0,
             is_rotated: false,
             is_stretched: false,
+            rotation_kind: 0,
             getinfo: GetInfoFlags::default(),
             gdi_render: false,
             compatible_advance: false,
@@ -391,9 +408,14 @@ impl Retained {
     /// (bit 8 with the ppem, clamped to 255, at most the low-byte threshold; or threshold 0xFF with bit 8),
     /// or for a rotated (bit 9) or stretched (bit 10) glyph. The "off" bits 11-13 play no part.
     pub fn dropout_on(&self) -> bool {
-        let (w, ppem) = (self.scan_word, self.ppem.clamp(0, 255));
+        self.dropout_on_at(self.ppem, self.is_rotated, self.is_stretched)
+    }
+
+    /// [`Self::dropout_on`] for the scaler's own ppem and rotated and stretched bits.
+    pub fn dropout_on_at(&self, ppem: i32, rotated: bool, stretched: bool) -> bool {
+        let (w, ppem) = (self.scan_word, ppem.clamp(0, 255));
         let on = w & 0x100 != 0;
-        (on && ppem <= w & 0xFF) || (on && w & 0xFF == 0xFF) || (w & 0x200 != 0 && self.is_rotated) || (w & 0x400 != 0 && self.is_stretched)
+        (on && ppem <= w & 0xFF) || (on && w & 0xFF == 0xFF) || (w & 0x200 != 0 && rotated) || (w & 0x400 != 0 && stretched)
     }
 }
 
@@ -417,6 +439,9 @@ pub struct GraphicsState {
     pub zp2: ZonePointer,
     pub zones: [Zone; 2],
     pub is_composite: bool,
+    /// A transformed component hinted at its own scale: its font units are not at the scale its points are, so the
+    /// original distances (MD, MDRP, IP) come from the scaled original points, as in the twilight zone.
+    pub child_scaled: bool,
     /// True only while running the glyph program. The 1/16-px subpixel round bank (`subpixel_round`)
     /// is selected in native's interpreter for the glyph program only; `fpgm`/`prep` run with the
     /// default whole-pixel round function, so CVT rounding there is whole-pixel. Gating on this keeps
@@ -470,6 +495,7 @@ impl GraphicsState {
             zp2: ZonePointer::Glyph,
             zones: [twilight, glyph],
             is_composite: false,
+            child_scaled: false,
             is_glyph: false,
             subpixel_round: false,
             gdi_overscale: ret.getinfo.compatible_width && !ret.getinfo.subpixel_positioned,
@@ -570,8 +596,13 @@ impl GraphicsState {
         // ClearType/grayscale and y for vertical LCD, enabled only when the per-mode subpixel
         // bit is set (our `subpixel_hinting`) and not in compatible-width (GDI) mode, which uses the
         // overscale path instead.
+        // dwrite's SVTCA/RTG pick the subpixel round functions on the subpixel axis inside a glyph program, and in the
+        // prep too once its INSTCTRL has set selector 3 (bit 2): a font that does so rounds its CVTs on the subpixel
+        // axis to the 1/16-px bank, which for vertical LCD is y (VM mover and contour captures, Yu Gothic UI turned in
+        // vertical GDI columns: a prep-rounded y CVT 492/64 px where whole-pixel rounding gave 512, every hinted point of
+        // 'a', 'b' and 'c' native-exact this way).
         let g = &self.ret.getinfo;
-        self.subpixel_round = self.is_glyph
+        self.subpixel_round = (self.is_glyph || self.ret.instruct_control & 4 != 0)
             && g.subpixel_hinting
             // The GDI-classic render pass does x-subpixel hinting even under compatible width (hint-13);
             // every other compatible-width path (metric pass, GDI-natural) keeps whole-pixel x.
@@ -808,7 +839,7 @@ mod tests {
             flags: vec![TOUCHED_X, 0, 0, TOUCHED_X],
             contours: vec![3],
         };
-        z.iup(CoordAxis::X);
+        z.iup(CoordAxis::X, false);
         // cur1=0, cur_range=260, orus_range=400. p1: (260*100+200)/400 = 65; p2: (260*300+200)/400 = 195.
         assert_eq!(z.cur[1].x, 65);
         assert_eq!(z.cur[2].x, 195);

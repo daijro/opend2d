@@ -44,20 +44,19 @@ pub(super) fn horizontal_one_pixel(outline: &mut HintedOutline) {
         let r = rev.get(k).copied().unwrap_or(false);
         let end = end as usize;
         if end >= outline.points.len() || end < start { return; }
-        let original: Vec<[i64; 2]> = outline.points[start..=end].iter().map(|p| [p.x as i64, p.y as i64]).collect();
-        let n = original.len();
-        if n >= 3 {
-            for i in 0..n {
-                let cur = original[i];
-                let Some(prev) = (1..n).map(|k| original[(i + n - k) % n]).find(|p| *p != cur) else { continue };
-                let Some(next) = (1..n).map(|k| original[(i + k) % n]).find(|p| *p != cur) else { continue };
+        let original: Vec<(i32, i32)> = outline.points[start..=end].iter().map(|p| (p.x, p.y)).collect();
+        if original.len() >= 3 {
+            for (i, last, prev, next) in super::outline_embold::point_runs(&original) {
+                let (cur, prev, next) = ([original[i].0 as i64, original[i].1 as i64], [prev.0 as i64, prev.1 as i64], [next.0 as i64, next.1 as i64]);
                 let left = if (prev[1] > cur[1]) != r && prev[1] != cur[1] { 64 } else { 0 };
                 let right = if (cur[1] > next[1]) != r && cur[1] != next[1] { 64 } else { 0 };
+                // Only the point moves: each edge pivots on its unmoved far end, so a joint where one edge
+                // widens lands short of the parallel offset (VM: Verdana bold 'W' at ppem 13, the inner
+                // apexes move 25/64 px, not 32).
                 let x = if left == right { cur[0] + left } else {
-                    intersect([prev[0] + left, prev[1]], [cur[0] + left, cur[1]],
-                        [cur[0] + right, cur[1]], [next[0] + right, next[1]])[0].clamp(cur[0], cur[0] + 64)
+                    intersect(prev, [cur[0] + left, cur[1]], [cur[0] + right, cur[1]], next)[0].clamp(cur[0], cur[0] + 64)
                 };
-                outline.points[start + i].x = x as i32;
+                for p in &mut outline.points[start + i..=start + last] { p.x = x as i32; }
             }
         }
         start = end + 1;

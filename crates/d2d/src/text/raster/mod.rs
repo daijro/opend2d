@@ -30,7 +30,8 @@
 //! * **Vertex topology** ([`check_horiz_topology`]): a piece endpoint exactly on
 //!   a scanline centre is covered by neither adjacent piece (the entry/exit rounding leaves a one-row
 //!   gap); the fill crossing is added from the 3-point window (the on-crossing `(x+31)>>6` / the off-crossing
-//!   `(x+32)>>6`). A horizontal edge on a centre likewise fills its span there.
+//!   `(x+32)>>6`). A horizontal edge on a centre fills its span only through that window at its corners,
+//!   which depends on its direction; the edge itself marks no row crossing.
 //! * **Sweep** ([`scan_bitmap`]): per row, nonzero-winding the crossings and fill
 //!   columns `[on, off−1]`.
 //! * **Bounds** ([`extrema_box`] + `GetAlphaTextureBounds` [`device_bounds`]): the
@@ -75,11 +76,9 @@
 //!   fixtures; and [`calc_line`]/[`calc_spline`] match the native line/spline fill marks —
 //!   hand-traced crossing-for-crossing on the right arc, where our DDA reproduces the sample-centre
 //!   rule exactly for the given geometry.)
-//! * **The 2-sample gaps were the fill — FIXED by [`x_on_center`].** Verified against
-//!   native's exact glyph-scan-converter contour list (grid-fit oracle, from native's contour dump): fed native's
-//!   own hinted points, our coverage was still 1 sample short at a vertical stem whose edge is a `Quad`
-//!   with the control on the line (`p0.x==c.x==p1.x`, `x ≡ 32 mod 64`). The X-on-centre rule matched
-//!   only `Seg::Line`, missing that quad-encoded stem; matching it too makes them byte-exact.
+//! * **The 2-sample gaps were the fill.** A vertical stem edge on a sample centre (`x ≡ 32 mod 64`), a `Line` or a
+//!   `Quad` with its control on the line, now gets its centre column from the faithful line/spline marks and
+//!   topology alone, as native's: filled on the upright winding, left out on a reversed one.
 //! * **Thin-stem scenes (e.g. `textx-glyph-512`, Tahoma `#` at 27 px).** Dropout runs with the right
 //!   mode (`SCANTYPE 5`) but finds no dropped span: our hinted stem edges don't round to the same
 //!   oversampled column as native's — again the hinting placement, upstream.
@@ -94,7 +93,7 @@ use super::GlyphRun;
 mod fillsubrect; // d2d1 GlyphRunFiller::FillSubrect coverage-resolve tables (port in progress)
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::raw::tables::glyf::{Anchor, Glyf, Glyph};
+use skrifa::raw::tables::glyf::{Anchor, CompositeGlyphFlags, Glyf, Glyph};
 use skrifa::raw::tables::loca::Loca;
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
@@ -121,6 +120,21 @@ impl AlphaTexture {
     pub(crate) fn empty() -> Self {
         AlphaTexture { left: 0, top: 0, right: 0, bottom: 0, data: Vec::new() }
     }
+
+    /// This texture grown to cover `rect` too, the new texels empty (`bpp` bytes each).
+    pub(crate) fn padded_to(self, rect: [i32; 4], bpp: usize) -> Self {
+        let [l, t, r, b] = [self.left.min(rect[0]), self.top.min(rect[1]), self.right.max(rect[2]), self.bottom.max(rect[3])];
+        if [l, t, r, b] == [self.left, self.top, self.right, self.bottom] {
+            return self;
+        }
+        let (w, ow) = ((r - l) as usize * bpp, self.width() as usize * bpp);
+        let mut data = vec![0; w * (b - t) as usize];
+        for (row, src) in self.data.chunks_exact(ow).enumerate() {
+            let at = (row + (self.top - t) as usize) * w + (self.left - l) as usize * bpp;
+            data[at..at + ow].copy_from_slice(src);
+        }
+        AlphaTexture { left: l, top: t, right: r, bottom: b, data }
+    }
 }
 
 /// Synthetic-bold embolden amount for `DWRITE_FONT_SIMULATIONS_BOLD` at an integer device `ppem`
@@ -135,18 +149,17 @@ pub fn bold_amount(ppem: i32) -> (i32, i32) {
 /// The bitmap embolden turned with the glyph, as the scaler's emboldening rotation factor turns it: a flip
 /// mirrors each axis's growth, a quarter turn moves `boldX` onto device y and `boldY` onto device x. Returns
 /// `(x, y)` signed device pixels, x right and y up positive; any other matrix keeps the upright directions.
-/// `mono`: the aliased (1-bit) bitmap, whose quarter-turned growth runs the other way from ClearType's.
-pub fn bold_dir(dt: &[f64; 6], (bx, by): (i32, i32), mono: bool) -> (i32, i32) {
+/// Only the aliased bitmap dilates under a quarter turn; ClearType and grayscale embolden the outline there.
+pub fn bold_dir(dt: &[f64; 6], (bx, by): (i32, i32)) -> (i32, i32) {
     let sign = |v: f64| if v < 0.0 { -1 } else { 1 };
     if dt[1] == 0.0 && dt[2] == 0.0 {
         (sign(dt[0]) * bx, sign(dt[3]) * by)
     } else if dt[0] == 0.0 && dt[3] == 0.0 {
-        // The scaler's quarter-turn factors: boldX up when m12 > 0 (down otherwise), boldY right when m21 > 0
-        // (VM: a Palatino bold run turned for vertical text in ClearType goes from 39 px off to 2 only this way round).
-        // ponytail: the aliased flip is VM-checked on device y only (r25 30351: Leelawadee bold vertical text,
-        // 71 -> 37 px); its x arm is mirrored to match.
-        let s = if mono { -1 } else { 1 };
-        (s * sign(dt[2]) * by, s * sign(dt[1]) * bx)
+        // The scaler's quarter-turn factors on the aliased bitmap: boldX down when m12 > 0 (up otherwise), boldY left
+        // when m21 > 0.
+        // ponytail: VM-checked on device y only (r25 30351: Leelawadee bold vertical text, 71 -> 37 px); the x arm
+        // is mirrored to match.
+        (-sign(dt[2]) * by, -sign(dt[1]) * bx)
     } else {
         (bx, by)
     }
@@ -293,6 +306,22 @@ pub fn coverage_outline(contours: &[(Vec<[f64; 2]>, Vec<bool>)], mode: u16, kind
 /// CPU glyph-cache leaf scan. DirectWrite's fsc boundary rules differ from WARP's text fill.
 /// Reproduces DirectWrite's glyph-fill boundary rules, verified byte-identical.
 pub(crate) fn coverage_colr(contours: &[(Vec<[f64; 2]>, Vec<bool>)], mode: u16, kind: Kind, nudge: bool) -> AlphaTexture {
+    coverage_colr_impl(contours, mode, kind, nudge, false)
+}
+
+pub(crate) fn coverage_colr_phase(contours: &[(Vec<[f64; 2]>, Vec<bool>)], mode: u16, kind: Kind, nudge: bool) -> AlphaTexture {
+    coverage_colr_impl(contours, mode, kind, nudge, true)
+}
+
+fn coverage_colr_impl(contours: &[(Vec<[f64; 2]>, Vec<bool>)], mode: u16, kind: Kind, nudge: bool, phase: bool) -> AlphaTexture {
+    // D2D_LEAFCONTOURS: dump the (device-space, post-hint+embold) leaf outline for the outline-vs-scan
+    // split (30066); pair with D2D_LEAFLIST by call order. Inert without the env var.
+    if std::env::var_os("D2D_LEAFCONTOURS").is_some() {
+        let ends: Vec<usize> = contours.iter().map(|(p, _)| p.len()).collect();
+        let pts: Vec<[f64; 2]> = contours.iter().flat_map(|(p, _)| p.iter().copied()).collect();
+        let on: Vec<u8> = contours.iter().flat_map(|(_, o)| o.iter().map(|&b| b as u8)).collect();
+        eprintln!("LEAFCONTOURS n={} ends={:?} on={:?} pts={:?}", contours.len(), ends, on, pts);
+    }
     if !matches!(kind, Kind::Grayscale) { return coverage_outline(contours, mode, kind, (0, 0)); }
     let contours: Vec<_> = contours.iter().map(|(pts, on)| {
         let mut out: Vec<([f64; 2], bool)> = Vec::new();
@@ -306,7 +335,7 @@ pub(crate) fn coverage_colr(contours: &[(Vec<[f64; 2]>, Vec<bool>)], mode: u16, 
         }
         out.into_iter().unzip()
     }).collect();
-    coverage_box_inner(&contours, mode, 4, 4, (0, 0), false, false, nudge)
+    coverage_box_inner(&contours, mode, 4, 4, (0, 0), false, nudge, phase)
 }
 
 /// Scan `contours` in native's y-up frame: negate y, build the oversampled segs, run `resolve`, then
@@ -347,17 +376,17 @@ pub(crate) fn glyph_os_boxes(contours: &[(Vec<[f64; 2]>, Vec<bool>)], glyphs: &[
 
 // Native's 2×2 downsample: checkerboard majority of cached 4×4 bits.
 pub(crate) fn coverage_downsampled(
-    contours: &[(Vec<[f64; 2]>, Vec<bool>)], glyphs: &[(std::ops::Range<usize>, u16)], phases: &[bool], align_to_run: bool,
+    contours: &[(Vec<[f64; 2]>, Vec<bool>)], glyphs: &[(std::ops::Range<usize>, u16)], phases: &[bool], align_to_run: bool, widen: bool,
 ) -> AlphaTexture {
     let segs: Vec<_> = contours.iter().map(|(pts,on)| {
         let pts: Vec<_> = pts.iter().map(|p| [p[0],-p[1]]).collect();
         outline_contour_segs(&pts,on,4,4,false)
     }).collect();
-    downsample_segs(&segs, glyphs, phases, align_to_run)
+    downsample_segs(&segs, glyphs, phases, align_to_run, widen)
 }
 
 /// [`coverage_downsampled`] on y-up 4×4 segs, `glyphs` indexing them.
-fn downsample_segs(segs: &[Vec<Seg>], glyphs: &[(std::ops::Range<usize>, u16)], phases: &[bool], align_to_run: bool) -> AlphaTexture {
+fn downsample_segs(segs: &[Vec<Seg>], glyphs: &[(std::ops::Range<usize>, u16)], phases: &[bool], align_to_run: bool, widen: bool) -> AlphaTexture {
     let Some(os) = extrema_box(segs) else { return AlphaTexture::empty() };
     let [l,t,r,b] = device_bounds(os,4,4,false);
     if r <= l || b <= t { return AlphaTexture::empty(); }
@@ -376,9 +405,10 @@ fn downsample_segs(segs: &[Vec<Seg>], glyphs: &[(std::ops::Range<usize>, u16)], 
         let x_shift=(glyph_left & 1) as usize;
         let phase=phases.get(gi).copied().unwrap_or(false)
             ^ (align_to_run && multi && ((glyph_left>>1)+((glyph_top+1)>>1))&1!=0);
-        let mut bits=scan_glyph_bitmaps(c,4*l,4*r,4*t,4*b,*mode,Some(&[(0..c.len(),*mode)]),true);
-        x_on_center(&mut bits,c,4*l,4*r,4*t,4*b);
-        sloped_on_center(&mut bits,c,4*l,4*r,4*t,4*b);
+        // The downsampled scan takes no on-centre sample of a sloped edge back (VM pre-resolve bits of r50 51353's Segoe UI
+        // Emoji family glyph, bold and oblique at em 25.5: its contours ours point for point, the recovered sample a quarter
+        // pixel native leaves off).
+        let bits=scan_glyph_bitmaps(c,4*l,4*r,4*t,4*b,*mode,Some(&[(0..c.len(),*mode)]),0,(0,0));
         for y in 0..h*2 {
             for x in 0..w*2 {
                 let i=y*2*w*4+x*2+x_shift;
@@ -389,39 +419,84 @@ fn downsample_segs(segs: &[Vec<Seg>], glyphs: &[(std::ops::Range<usize>, u16)], 
             }
         }
     }
-    let mut data=vec![0;w*h];
+    // A thin face's cached bitmap packs every filled span one sample longer ([`resolve_box_glyphs`]' merge dilate),
+    // here on the reduced 2×2 grid (VM: Courier New italic at ppem 93, NATURAL_SYMMETRIC_DOWNSAMPLED; on the 4×4
+    // grid before the reduce it falls a level short at every right edge).
+    if widen {
+        for row in reduced.chunks_mut(w * 2) {
+            for x in (1..row.len()).rev() {
+                if row[x - 1] {
+                    row[x] = true;
+                }
+            }
+        }
+    }
+    let mut up=vec![0;w*h];
     for y in 0..h {
         for x in 0..w {
             let i=y*2*w*2+x*2;
             let count=reduced[i] as u32+reduced[i+1] as u32+reduced[i+w*2] as u32+reduced[i+w*2+1] as u32;
-            data[(h-1-y)*w+x]=((count*255+2)/4) as u8;
+            up[y*w+x]=((count*255+2)/4) as u8;
         }
     }
-    AlphaTexture {left:l,top:-b,right:r,bottom:-t,data}
+    // An empty top row or right column allocated for an edge on a pixel boundary is not reported, as on the other grids
+    // ([`drop_empty_tangent`]; VM DDI: Segoe UI Historic's emboldened box glyphs downsampled under a HIGH_QUALITY_CUBIC
+    // brush, the intermediate from the ink's top row 41, where our texture began at the empty row 40; r49 49342).
+    let tex=drop_empty_tangent(l,t,r,b,up,os,4,4,false,1);
+    let w=tex.width() as usize;
+    let data=tex.data.chunks(w.max(1)).rev().flatten().copied().collect();
+    AlphaTexture {left:tex.left,top:-tex.bottom,right:tex.right,bottom:-tex.top,data}
 }
 
 /// Scan glyphs with their post-program dropout modes, then merge coverage before filtering.
 /// Native dwrite's contour scan / run-bitmap fill retain this per-glyph state.
+/// `control_box`: the run is axis-aligned, so its texture spans the outline's control box (below).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn coverage_glyphs(
     contours: &[(Vec<[f64; 2]>, Vec<bool>)],
     glyphs: &[(std::ops::Range<usize>, u16)],
-    kind: Kind, sx: i32, sy: i32, bold: (i32, i32), dilate: bool,
+    kind: Kind, sx: i32, sy: i32, bold: (i32, i32), dilate: bool, control_box: bool,
 ) -> AlphaTexture {
     let ct = matches!(kind, Kind::ClearType | Kind::ClearTypeH);
+    let shift = if HINT45.with(|c| c.get()) { 1 - sx } else { 0 };
     let neg = contours.iter().map(|(pts, on)| {
         let pts: Vec<_> = pts.iter().map(|p| [p[0], -p[1]]).collect();
-        outline_contour_segs(&pts, on, sx, sy, ct)
+        let mut segs = outline_contour_segs(&pts, on, sx, sy, ct);
+        if shift != 0 {
+            translate_segs(&mut segs, [shift, 0]);
+        }
+        segs
     }).collect();
     let mut tex = if ct {
         resolve_cleartype_glyphs(neg, 2, if sy == 1 { &[1] } else { &CT_VWEIGHTS }, Some(glyphs), bold, dilate)
     } else if matches!(kind, Kind::Aliased) {
-        resolve_aliased_glyphs(neg, 2, Some(glyphs))
+        resolve_aliased_glyphs(neg, 2, Some(glyphs), bold)
     } else {
-        resolve_box_glyphs(neg, 2, sx, sy, bold, dilate, true, Some(glyphs))
+        resolve_box_glyphs(neg, 2, sx, sy, bold, dilate, Some(glyphs), false)
     };
     let (w, h, bpp) = (tex.width() as usize, tex.height() as usize, if ct { 3 } else { 1 });
     tex.data = (0..h).flat_map(|r| tex.data[(h - 1 - r) * w * bpp..(h - r) * w * bpp].to_vec()).collect();
     (tex.top, tex.bottom) = (-tex.bottom, -tex.top);
+    // DirectWrite sizes a bitmap-bold antialiased glyph texture from its outline's control box (off-curve points
+    // included), rounded out and widened by the bold; the coverage stays inside the tighter box the scan finds. A sheared
+    // curve's extremum leaves its control points outside it, so the texture keeps those empty columns, and a filtered
+    // brush's intermediate covers them (VM DDI of r25 30207 and probes: bold oblique Segoe UI Emoji and Lucida Console
+    // runs' textures up to a pixel wider each side than their ink, at 12, 24 and 40 px). A texture without the bitmap bold
+    // keeps the scan's box (VM DDI of r45 45250: a NATURAL grayscale Han run's intermediate over [47, 25, 154, 59], its
+    // control box reaching 155 and 60; a ClearType Khmer run's over [55, 59, 81, 66], not to 67). An aliased texture keeps
+    // its ink box (the same 30207 DDI: an oblique Arial Black run's), and so does a turned run's (r25 30673: padding the
+    // turned runs moved a CUBIC intermediate's last column).
+    let cbox = contours.iter().flat_map(|(p, _)| p.iter()).fold(None, |b: Option<[f64; 4]>, p| {
+        Some(b.map_or([p[0], p[1], p[0], p[1]], |b| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]))
+    });
+    if let Some(c) = cbox.filter(|c| control_box && bold != (0, 0) && !matches!(kind, Kind::Aliased) && tex.width() > 0 && tex.height() > 0 && c.iter().all(|v| v.abs() < 1e7)) {
+        // Its rows are those whose sample centres the control box holds (VM DDI of r49 50813: a bold and oblique GDI-classic
+        // ClearType digit run whose top off-curve point sits at y 56.75, a quarter above row 56's centre, its intermediate
+        // from row 57).
+        let k = sy as f64;
+        let (top, bottom) = (((c[1] * k - 0.5).ceil() / k).floor() as i32, ((c[3] * k - 0.5).floor() / k).floor() as i32 + 1);
+        tex = tex.padded_to([c[0].floor() as i32 + bold.0.min(0), top, c[2].ceil() as i32 + bold.0.max(0), bottom], bpp);
+    }
     tex
 }
 
@@ -437,17 +512,25 @@ pub fn coverage_bitmap(contours: &[(Vec<[f64; 2]>, Vec<bool>)], mode: u16, sx: i
     Some((dev, bits))
 }
 
+/// The `sx`×`sy` sample grid of y-up contours over the sample box `[l, b, r, t]` (columns `l..r`, rows `b..t` from the
+/// bottom), as the TrueType scaler's own bitmap pass scans them: in its y-up frame, over its box, a dropout that falls
+/// past the box set on its edge row ([`Dropout`]). Row-major from row `b`.
+pub fn coverage_bitmap_in(contours: &[(Vec<[f64; 2]>, Vec<bool>)], mode: u16, sx: i32, sy: i32, bx: [i32; 4]) -> Vec<bool> {
+    let segs: Vec<Vec<Seg>> = contours.iter().map(|(pts, on)| outline_contour_segs(pts, on, sx, sy, false)).collect();
+    scan_bitmap(&segs, bx[0], bx[2], bx[1], bx[3], mode)
+}
+
 /// Grayscale coverage at an arbitrary `sx`×`sy` oversample grid — the generalisation of
 /// [`resolve_grayscale`]'s 4×4 box. DirectWrite picks the grid per rendering mode from
 /// A native mode table `[8·aa + mode]` (low nibble = `sx`, next = `sy`): grayscale NATURAL and the GDI
 /// modes use **8×1** (horizontal-only, no vertical AA), NATURAL_SYMMETRIC the 4×4 of
 /// [`coverage_outline`]. The resolve is the same unweighted box, `round(255·count/(sx·sy))`.
 pub fn coverage_box(contours: &[(Vec<[f64; 2]>, Vec<bool>)], mode: u16, sx: i32, sy: i32, bold: (i32, i32), dilate: bool) -> AlphaTexture {
-    coverage_box_inner(contours, mode, sx, sy, bold, dilate, true, false)
+    coverage_box_inner(contours, mode, sx, sy, bold, dilate, false, false)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn coverage_box_inner(contours: &[(Vec<[f64; 2]>, Vec<bool>)], mode: u16, sx: i32, sy: i32, bold: (i32, i32), dilate: bool, boundary: bool, nudge: bool) -> AlphaTexture {
+fn coverage_box_inner(contours: &[(Vec<[f64; 2]>, Vec<bool>)], mode: u16, sx: i32, sy: i32, bold: (i32, i32), dilate: bool, nudge: bool, phase: bool) -> AlphaTexture {
     // Native scan-converts the glyph in its y-up frame (`fs_ContourScan`) and flips the 1-bit bitmap
     // into the device texture (the row-sweep bitmap fill writes row 0 = top). The implied on-curve midpoint
     // `(a+b+1)>>1` (round half up) and the scan's y-asymmetric entry/exit rounding do not commute with
@@ -464,7 +547,7 @@ fn coverage_box_inner(contours: &[(Vec<[f64; 2]>, Vec<bool>)], mode: u16, sx: i3
             segs
         })
         .collect();
-    let mut tex = resolve_box(neg, mode, sx, sy, bold, dilate, boundary);
+    let mut tex = resolve_box_glyphs(neg, mode, sx, sy, bold, dilate, None, phase);
     let (w, h) = (tex.width() as usize, tex.height() as usize);
     let flipped: Vec<u8> = (0..h).flat_map(|r| tex.data[(h - 1 - r) * w..(h - r) * w].to_vec()).collect();
     tex.data = flipped;
@@ -474,21 +557,27 @@ fn coverage_box_inner(contours: &[(Vec<[f64; 2]>, Vec<bool>)], mode: u16, sx: i3
 
 /// Resolve an `sx`×`sy` oversampled 1-bit fill to grayscale coverage (`round(255·count/(sx·sy))`),
 /// the box resolve native applies at any grid. `sx==sy==4` reproduces [`resolve_grayscale`].
-fn resolve_box(contours: Vec<Vec<Seg>>, mode: u16, sx: i32, sy: i32, bold: (i32, i32), dilate: bool, boundary: bool) -> AlphaTexture {
-    resolve_box_glyphs(contours, mode, sx, sy, bold, dilate, boundary, None)
+fn resolve_box(contours: Vec<Vec<Seg>>, mode: u16, sx: i32, sy: i32, bold: (i32, i32), dilate: bool) -> AlphaTexture {
+    resolve_box_glyphs(contours, mode, sx, sy, bold, dilate, None, false)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_box_glyphs(contours: Vec<Vec<Seg>>, mode: u16, sx: i32, sy: i32, bold: (i32, i32), dilate: bool, boundary: bool, glyphs: Option<&[(std::ops::Range<usize>, u16)]>) -> AlphaTexture {
+fn resolve_box_glyphs(contours: Vec<Vec<Seg>>, mode: u16, sx: i32, sy: i32, bold: (i32, i32), dilate: bool, glyphs: Option<&[(std::ops::Range<usize>, u16)]>, phase: bool) -> AlphaTexture {
     let Some(os) = extrema_box(&contours) else { return AlphaTexture::empty() };
     let [l, mut t, mut r, b] = device_bounds(os, sx, sy, false);
+    if phase { r += 1; }
     if r <= l || b <= t {
         return AlphaTexture::empty();
     }
-    // The old `if boundary { x_on_center; sloped_on_center }` 8×1 column-fill recovery is retired: those
+    // The old 8×1 on-centre column-fill recovery (vertical and sloped) is retired: those
     // heuristics faked native's vertical recovery for the transpose vscan, which the single-pass both-axis
     // scan's real vertical-dropout pass now does (keeping them would double-count against the dropout).
-    let mut bits = scan_glyph_bitmaps(&contours, sx * l, sx * r, sy * t, sy * b, mode, glyphs, boundary);
+    // A one-pixel bitmap bold at a small size runs per glyph inside the scan ([`bold_runs`]), on a grid one pixel wider.
+    let runs = sy == 1 && run_darkening(bold);
+    let mut bits = scan_glyph_bitmaps(&contours, sx * l, sx * (r + runs as i32), sy * t, sy * b, mode, glyphs, if runs { sx as usize } else { 0 }, (0, 0));
+    if runs {
+        r += 1;
+    }
     if std::env::var_os("D2D_GRAYBITS_GO").is_some() {
         // Raw sx×sy scan grid before the box resolve (y-up — these segs are negated, row 0 = bottom).
         let (gbw, grows) = ((sx * (r - l)) as usize, (sy * (b - t)) as usize);
@@ -506,7 +595,7 @@ fn resolve_box_glyphs(contours: Vec<Vec<Seg>>, mode: u16, sx: i32, sy: i32, bold
     // which the device-count-additive form over-filled. The bitmap grows right += boldX / up += boldY.
     let (bx, by) = bold;
     let (mut osw, mut osh) = ((sxu * (r - l) as usize), (syu * (b - t) as usize));
-    if bx > 0 || by > 0 {
+    if (bx > 0 || by > 0) && !runs {
         // The grid grows by boldX·sx / boldY·sy sub-samples so the device bounds stay pixel-aligned
         // (right += boldX, top -= boldY); the OR dilation reaches the same distance.
         let (gx, gy) = (bx.max(0) as usize * sxu, by.max(0) as usize * syu);
@@ -556,7 +645,8 @@ fn resolve_box_glyphs(contours: Vec<Vec<Seg>>, mode: u16, sx: i32, sy: i32, bold
             for j in 0..syu {
                 let rowbase = (syu * py + j) * bw + sxu * px;
                 for i in 0..sxu {
-                    count += bits[rowbase + i] as u32;
+                    let ix = rowbase + i;
+                    count += if phase && px == 0 && i == 0 { 0 } else { bits[ix - usize::from(phase)] as u32 };
                 }
             }
             data[py * w + px] = ((255 * count + total / 2) / total) as u8;
@@ -566,7 +656,9 @@ fn resolve_box_glyphs(contours: Vec<Vec<Seg>>, mode: u16, sx: i32, sy: i32, bold
     // maps to the grown box. Native still reports the tight ink box, so for the emboldened result trim any
     // fully-empty border row/column directly (frame-agnostic, and a no-op when every edge is inked — the
     // CT bold path's box is already tight). Matches native's gray sim-bold bounds on the ladder.
-    if bx == 0 && by == 0 {
+    if phase {
+        trim_empty_border(l, t, r, b, data, 1)
+    } else if bx == 0 && by == 0 {
         drop_empty_tangent(l, t, r, b, data, os, sx, sy, false, 1)
     } else {
         trim_empty_border(l, t, r, b, data, 1)
@@ -651,12 +743,179 @@ fn embolden_bits(bits: &[bool], osw: usize, osh: usize, grow_x: usize, grow_y: u
     (out, nw, nh)
 }
 
+thread_local! {
+    static BOLD_PPEM: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive, a one-pixel bitmap bold (`bold == (1, 0)`) on the 8×1 and 6×1 grids takes the scaler's small-size
+/// bitmap bold per glyph ([`bold_glyph`]) when `ppem`, the rounded y ppem, is at most 24. 0 keeps the plain dilation.
+pub(crate) struct BoldPpem(i32);
+
+impl BoldPpem {
+    pub(crate) fn set(ppem: i32) -> Self {
+        BoldPpem(BOLD_PPEM.with(|c| c.replace(ppem)))
+    }
+}
+
+impl Drop for BoldPpem {
+    fn drop(&mut self) {
+        BOLD_PPEM.with(|c| c.set(self.0));
+    }
+}
+
+thread_local! {
+    /// The device rect the run being drawn can composite in, and whether its glyph cache groups are culled to it ([`Cull`]).
+    static CULL: std::cell::Cell<Option<([f64; 4], bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// While alive, the run being drawn composites only within the device rect `window`. With `cull`, a glyph cache group
+/// whose glyphs all lie outside it is not scanned: its bitmap would composite nothing (r25 30873: a quarter-turned
+/// layout at em 5000, its glyphs thousands of pixels off a 64-wide target, took seconds to scan at 4×4). A run whose
+/// box passes the scan's size cap is cut to it ([`device_bounds`]).
+pub(crate) struct Cull(Option<([f64; 4], bool)>);
+
+impl Cull {
+    pub(crate) fn set(window: [f64; 4], cull: bool) -> Self {
+        Cull(CULL.with(|c| c.replace(Some((window, cull)))))
+    }
+}
+
+impl Drop for Cull {
+    fn drop(&mut self) {
+        CULL.with(|c| c.set(self.0));
+    }
+}
+
+thread_local! {
+    /// Whether the run being drawn takes native's 45-degree shift of its hinted outline ([`Hint45`]).
+    static HINT45: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While alive, a grid-fitted run whose matrix takes native's 45-degree trick ([`max45_nudge`]) scans its hinted outline
+/// `sx - 1` oversampled units left: the scaler's one-unit nudge less one 26.6 unit (VM: Arial at 12 px turned 45 and 135
+/// degrees with grid fit enabled, grayscale 4x4, NATURAL 8x1 and ClearType 6x, and Times, Verdana, Segoe UI and Georgia at
+/// 45, 135 and -45 degrees, all exact so, 9-216 px off before; aliased, one sample a pixel, unmoved and exact already; 44
+/// degrees untouched).
+pub(crate) struct Hint45(bool);
+
+impl Hint45 {
+    pub(crate) fn set(on: bool) -> Self {
+        Hint45(HINT45.with(|c| c.replace(on)))
+    }
+}
+
+impl Drop for Hint45 {
+    fn drop(&mut self) {
+        HINT45.with(|c| c.set(self.0));
+    }
+}
+
+/// Whether every glyph `ids` names has a box (y up, `s` samples a device pixel) outside the [`Cull`] window, or none.
+pub(crate) fn culled(boxes: &[Option<[i32; 4]>], ids: &[usize], s: [f64; 2]) -> bool {
+    let Some((w, true)) = CULL.with(|c| c.get()) else { return false };
+    ids.iter().all(|&i| {
+        boxes.get(i).copied().flatten().is_none_or(|[l, t, r, b]| {
+            let (x0, x1, y0, y1) = (l as f64 / s[0], r as f64 / s[0], -b as f64 / s[1], -t as f64 / s[1]);
+            x1 < w[0] || x0 > w[2] || y1 < w[1] || y0 > w[3]
+        })
+    })
+}
+
+/// A single scanned glyph past the bitmap cache's side or area limit contributes no coverage.
+fn oversized_glyph_grid([l, t, r, b]: [i32; 4]) -> bool {
+    let w = i128::from(r) - i128::from(l) + 1;
+    let h = i128::from(b) - i128::from(t) + 1;
+    w <= 0 || h <= 0 || w > 65535 || h > 65535 || w * h > 8388608
+}
+
+fn run_darkening(bold: (i32, i32)) -> bool {
+    bold == (1, 0) && BOLD_PPEM.with(|c| (1..=24).contains(&c.get()))
+}
+
+/// One glyph's one-pixel bitmap bold at a small size, on its `w`×`rows` overscaled grid (row 0 the bottom), `os`
+/// sub-samples a pixel. A glyph taller than 48 rows takes the plain dilation, every sample `os` to the right of ink;
+/// otherwise each run's right edge grows by [`bold_runs`].
+fn bold_glyph(bits: &mut [bool], w: usize, rows: usize, os: usize) {
+    if rows > 48 {
+        for row in bits.chunks_mut(w) {
+            let mut since = os + 1;
+            for x in 0..w {
+                if row[x] { since = 0 } else { since += 1 }
+                row[x] = since <= os;
+            }
+        }
+    } else {
+        bold_runs(bits, w, rows, os);
+    }
+}
+
+/// The scaler's small-size bitmap bold: every run's right edge, taken top row first and right to left, grows by
+/// the average over the edges connected below it ([`next_edge`]) of an amount set by each edge's gap to the next ink
+/// on its right in the scanned bits: nothing up to `2·os/3`, the excess over that up to `5·os/3`, `os` past it (or
+/// at the row end). The average rounds half up and is at least `os/3`; a grown edge stops short of ink.
+fn bold_runs(bits: &mut [bool], w: usize, rows: usize, os: usize) {
+    let orig = bits.to_vec();
+    let (lo, mid) = ((85 * os + 128) >> 8, (170 * os + 128) >> 8);
+    let hi = mid + os;
+    for r in (0..rows).rev() {
+        for x in (0..w).rev() {
+            if !orig[r * w + x] || (x + 1 < w && bits[r * w + x + 1]) || x + 1 == w {
+                continue;
+            }
+            let (mut chain, mut sum) = (Vec::new(), 0);
+            let (mut cr, mut cx) = (r, x);
+            loop {
+                let gap = (cx + 1..w).position(|i| orig[cr * w + i]).unwrap_or(hi).min(hi);
+                sum += if gap <= mid { 0 } else if gap < hi { gap - mid } else { os };
+                chain.push((cr, cx));
+                match next_edge(&orig, w, cr, cx, os) {
+                    Some(nx) => (cr, cx) = (cr - 1, nx),
+                    None => break,
+                }
+            }
+            let n = chain.len();
+            let grow = ((sum + n / 2) / n).max(lo);
+            for (cr, cx) in chain {
+                for i in cx + 1..(cx + 1 + grow).min(w) {
+                    if bits[cr * w + i] {
+                        break;
+                    }
+                    bits[cr * w + i] = true;
+                }
+            }
+        }
+    }
+}
+
+/// The right edge in the row below (`r − 1`) connected to the run edge at `x` in row `r`, in [`bold_runs`]: straight
+/// down; else the run below continues right, at most `os − 2` samples (1 below `os` 3) with row `r` empty up to two
+/// past its end; else it ends left of `x`, at most `os − 1` samples, under row `r`'s run. Samples outside the row are
+/// empty.
+fn next_edge(orig: &[bool], w: usize, r: usize, x: usize, os: usize) -> Option<usize> {
+    if r == 0 {
+        return None;
+    }
+    let at = |row: usize, i: isize| i >= 0 && (i as usize) < w && orig[row * w + i as usize];
+    let (below, here) = (|i: isize| at(r - 1, i), |i: isize| at(r, i));
+    let x = x as isize;
+    if below(x + 1) {
+        let run = (0..8).take_while(|&j| below(x + 1 + j)).count() as isize;
+        let reach = if os < 3 { 1 } else { os as isize - 2 };
+        (run < 8 && run - 1 <= reach && (1..=run + 1).all(|j| !here(x + j))).then_some((x + run) as usize)
+    } else if below(x) {
+        Some(x as usize)
+    } else {
+        let i = (x - 7..x).rev().find(|&i| below(i))?;
+        (i >= x + 1 - os.min(8) as isize && (i + 1..=x).all(here)).then_some(i as usize)
+    }
+}
+
 /// Reconstruct one TrueType contour (device-space points + on-curve flags) into oversampled-26.6
 /// [`Seg`]s, emitting a [`Seg::Quad`] per off-curve control point (inserting the implied on-curve
 /// midpoint between two consecutive off-curve points) and a [`Seg::Line`] per on-curve step — the same
 /// walk the font scaler does before spline decomposition. Mirrors the unhinted [`Builder`] pen, so both
 /// paths reach [`split_quad`] identically.
-fn outline_contour_segs(pts: &[[f64; 2]], on: &[bool], sx: i32, sy: i32, fine: bool) -> Vec<Seg> {
+fn outline_contour_segs(pts: &[[f64; 2]], on_in: &[bool], sx: i32, sy: i32, fine: bool) -> Vec<Seg> {
     let n = pts.len();
     // A one-point contour (an anchor, e.g. Consolas 'f') has no edges, and native's extrema pass skips any
     // contour whose start and end points coincide, so it never widens the glyph bounds either (r12 17700:
@@ -678,17 +937,39 @@ fn outline_contour_segs(pts: &[[f64; 2]], on: &[bool], sx: i32, sy: i32, fine: b
     // quantizes off the half-os-unit native keeps (an odd os-sum lands at `≡2 mod 4`, not `≡0`), which
     // flips one 4×4 sub-sample at a curve tangent.
     if std::env::var_os("D2D_PTSDUMP").is_some() {
-        let v: Vec<(i32, i32, bool)> = pts.iter().zip(on).map(|(&p, &o)| ((p[0] * 64.0).round() as i32, (p[1] * 64.0).round() as i32, o)).collect();
+        let v: Vec<(i32, i32, bool)> = pts.iter().zip(on_in).map(|(&p, &o)| ((p[0] * 64.0).round() as i32, (p[1] * 64.0).round() as i32, o)).collect();
         eprintln!("PTS {v:?}");
     }
-    let q: Vec<P> = pts.iter().map(|&p| to_2614(p, sx, sy, fine)).collect();
+    // The scan converter first drops a point equal to the next one, the one kept turning on-curve, then the first
+    // point when the last equals it, also turning the last on-curve (VM: a hinted Segoe UI Emoji mouth whose two
+    // collapsed controls sit on their on-curve corners; kept, they moved a flat edge's sample-centre fill a sub-row).
+    let mut q: Vec<P> = Vec::with_capacity(n);
+    let mut on: Vec<bool> = Vec::with_capacity(n);
+    for (&p, &o) in pts.iter().zip(on_in) {
+        let p = to_2614(p, sx, sy, fine);
+        if q.last() == Some(&p) {
+            *on.last_mut().unwrap() = true;
+        } else {
+            q.push(p);
+            on.push(o);
+        }
+    }
+    if q.len() > 1 && q.last() == q.first() {
+        q.remove(0);
+        on.remove(0);
+        *on.last_mut().unwrap() = true;
+    }
+    let n = q.len();
+    if n < 2 {
+        return Vec::new();
+    }
     let mid = |a: P, b: P| [(a[0] + b[0] + 1) >> 1, (a[1] + b[1] + 1) >> 1];
-    let first_on = (0..n).find(|&i| on[i]);
-    let s0 = first_on.unwrap_or(0);
-    let start = match first_on {
-        Some(i) => q[i],
-        None => mid(q[0], q[n - 1]),
-    };
+    // The scan converter walks each contour from its last point when that is on-curve (then the first point, the
+    // second, ...), else from the point before it when that is, else from the two last points' midpoint. The
+    // edge order sets the order equal-row crossings enter a column's list, which pairs the spans the exact dropout
+    // recovers (VM r43 43886: Yu Gothic UI's 'k' at ppem 4, two dropped spans in one column, the recovered sample a
+    // row higher than from the first on-curve point).
+    let (s0, start) = if on[n - 1] { (n - 1, q[n - 1]) } else if n >= 2 && on[n - 2] { (n - 2, q[n - 2]) } else { (n - 2, mid(q[n - 2], q[n - 1])) };
     let mut segs = Vec::new();
     let mut last = start;
     let mut i = 1;
@@ -761,11 +1042,20 @@ pub const OBLIQUE_SHEAR: f64 = 22272.0 / 65536.0;
 /// The oblique-simulated transform as per-font-unit 16.16 entries `[x←X, x←Y, y←X, y←Y]` (font Y up) for
 /// `dt`·`em`: each entry rounded to 16.16, the shear `FixMul(·, 22272)` added to the Y column, then
 /// `FixDiv(t, upem<<16)` (round half away from zero).
-fn oblique_entries(dt: &[f64; 6], em: f64, upem: f64) -> [i32; 4] {
+/// `side`: an upright glyph's sideways oblique, whose slant `dt` already carries (y by x): the X column takes it in
+/// the same fixed point off the unslanted Y entry, `y←X −= FixMul(y←Y, 22272)` (VM: Yu Gothic UI Light's 日 oblique
+/// upright with grid fit off at ppem 20, its contour points' slant products FixDiv's 217.5 rounded to 218, where the
+/// float slant gave 217; identity and x-mirrored columns; r49 49638).
+fn oblique_entries(dt: &[f64; 6], em: f64, upem: f64, side: bool) -> [i32; 4] {
     let e = |c: f64| (c * 65536.0).round().clamp(i32::MIN as f64, i32::MAX as f64) as i64;
     let fixmul = |a: i64, b: i64| { let v = a * b; (v + 0x8000 - i64::from(v < 0)) >> 16 };
     let u = (upem as i64) << 16;
     let fixdiv = |a: i64| { let q = ((a.abs() << 16) + u / 2) / u; (if a < 0 { -q } else { q }) as i32 };
+    if side {
+        let (t00, t01, t11) = (e(dt[0] * em), e(-dt[2] * em), e(-dt[3] * em));
+        let t10 = e((dt[1] - OBLIQUE_SHEAR * dt[3]) * em) - fixmul(t11, 22272);
+        return [fixdiv(t00), fixdiv(t01), fixdiv(t10), fixdiv(t11)];
+    }
     let (t00, t10) = (e(dt[0] * em), e(dt[1] * em));
     let (t01, t11) = (e(-dt[2] * em) + fixmul(t00, 22272), e(-dt[3] * em) + fixmul(t10, 22272));
     [fixdiv(t00), fixdiv(t01), fixdiv(t10), fixdiv(t11)]
@@ -790,26 +1080,42 @@ pub fn unhinted(dt: &[f64; 6], run: &GlyphRun, font: &FontRef, kind: Kind, h_onl
 /// re-aligns each glyph's checkerboard to the run, as the hinted brush path (VM r24 29703: a solid run
 /// under a generic matrix is byte-exact unaligned).
 pub fn unhinted_ds(dt: &[f64; 6], run: &GlyphRun, font: &FontRef, kind: Kind, h_only: bool, whole_px: bool, ds: Option<bool>, dropout: u16, design_bold: Option<(i32, i32)>) -> AlphaTexture {
+    unhinted_grouped(dt, run, font, kind, h_only, whole_px, ds, dropout, design_bold, false, None, false, false).pop().unwrap_or_else(AlphaTexture::empty)
+}
+
+/// The glyph groups a run draws as separate textures, from each glyph's oversampled box (`None` for no ink) and the
+/// row slack two boxes may be apart and still meet (one where y is oversampled), in glyph order ([`unhinted_grouped`]).
+pub type GroupFn<'a> = &'a dyn Fn(&[Option<[i32; 4]>], i32) -> Vec<Vec<usize>>;
+
+/// [`unhinted_ds`] drawn as d2d1's glyph cache draws it: `group` splits the run into the glyph groups that scan
+/// together, one texture each, in glyph order, on every grid but the aliased one, whose 0/255 coverage composites as
+/// its union (VM: joined Segoe UI Arabic under a transpose with grid fit disabled, ClearType 6×1 and 6×5, grayscale
+/// 8×1 and 4×4).
+#[allow(clippy::too_many_arguments)]
+pub fn unhinted_grouped(dt: &[f64; 6], run: &GlyphRun, font: &FontRef, kind: Kind, h_only: bool, whole_px: bool, ds: Option<bool>, dropout: u16, design_bold: Option<(i32, i32)>, widen: bool, group: Option<GroupFn>, physical: bool, design_side: bool) -> Vec<AlphaTexture> {
     let dt = &scaler_matrix(dt);
-    if let (Some(align_to_run), Kind::Grayscale) = (ds, kind) {
-        let up = [dt[0], -dt[1], dt[2], -dt[3], dt[4], -dt[5]];
-        let mut gl = Vec::new();
-        let segs = glyph_run_arcs_at(&up, run, font, 4, 4, 2, 2, Some(&mut gl), design_bold);
-        let modes: Vec<_> = gl.iter().map(|(r, _)| (r.clone(), DEFAULT_DROPOUT)).collect();
-        let phases: Vec<bool> = gl.iter().map(|g| g.1).collect();
-        return downsample_segs(&segs, &modes, &phases, align_to_run);
-    }
-    let scale = dt[0].abs().max(dt[3].abs()) as f32;
+    // An upright glyph's sideways oblique is the scaler's slant, set after it rescales the run's matrix: the em rounds as
+    // the unslanted matrix's (VM: Malgun Gothic oblique upright in a GDI-classic column at em 25.9 with grid fit
+    // disabled, its contours at ppem 26; r43 43906).
+    // The sideways slant is removed before the scaler classifies its axes. Its f32 matrix product
+    // can leave a tiny cross-axis term that is zero in the scaler's 16.16 matrix.
+    let sd = scaler_matrix(&super::scaler_dt(dt, run));
+    let scale = sd[..4].iter().fold(0.0f64, |a, b| a.max(b.abs())) as f32;
     let rounded = GlyphRun { em_size: (run.em_size * scale).round() / scale, ..*run };
-    // The GDI modes scale the outline at a whole-pixel em only on the axes; off-axis native scales the
-    // exact em (r20 25908: a sheared GDI_CLASSIC run drew 0.5% small, its 48.24 px em rounded to 48).
-    let axis = dt[1] == 0.0 && dt[2] == 0.0;
+    // The GDI modes scale the outline at a whole-pixel em under a uniform axis scale or a pure quarter turn; other
+    // off-axis matrices retain the exact em (r20 25908: a sheared GDI_CLASSIC run drew 0.5% small, its 48.24 px em rounded to 48), and so it does
+    // under a stretch (VM: Nirmala UI Bold at em 4.59 under 1.986 x 1.537, grid fit disabled, GDI natural and classic: its
+    // points at ppem 9.125 and 7.0625, the em's 16.16 scales, where the larger axis's whole 9 drew r45 45309 33 px off).
+    let axis = sd[1] == 0.0 && sd[2] == 0.0;
     // Grid-fit disabled, native still rescales a uniform axis-aligned or quarter-turn transform to a whole
     // device ppem (round half up) when the face asks for integer ppems: the face flag it tests is set from
     // head.flags FORCE_INTEGER_PPEM (bit 3). VM: Arial NAT_SYM em 4.45, grid-fit disabled, scales at ppem 4.
-    let (a, d) = if axis { (dt[0] as f32 * run.em_size, dt[3] as f32 * run.em_size) } else if dt[0] == 0.0 && dt[3] == 0.0 { (dt[1] as f32 * run.em_size, dt[2] as f32 * run.em_size) } else { (0.0, 0.0) };
+    let (a, d) = if axis { (sd[0] as f32 * run.em_size, sd[3] as f32 * run.em_size) } else if sd[0] == 0.0 && sd[3] == 0.0 { (sd[1] as f32 * run.em_size, sd[2] as f32 * run.em_size) } else { (0.0, 0.0) };
     let integer_ppem = font.head().is_ok_and(|h| h.flags().bits() & 8 != 0);
-    let ppem_run = if integer_ppem && a != 0.0 && (a.abs() - d.abs()).abs() < 1.0 / 65536.0 && a.abs() < 32768.0 {
+    // Aliased text keeps the whole ppem under a uniform scale for any face, as on the hinted path ([`super::fractional_em`])
+    // (VM: Segoe UI Emoji aliased with grid fit disabled at em 47.5 under the identity, flips and a quarter turn
+    // scales at ppem 48, under a shear at the exact em; grayscale keeps the exact em throughout).
+    let ppem_run = if (integer_ppem || matches!(kind, Kind::Aliased)) && a != 0.0 && (a.abs() - d.abs()).abs() < 1.0 / 65536.0 && a.abs() < 32768.0 {
         let v = a.abs();
         let mut n = v.round_ties_even();
         if n - v == -0.5 {
@@ -819,7 +1125,44 @@ pub fn unhinted_ds(dt: &[f64; 6], run: &GlyphRun, font: &FontRef, kind: Kind, h_
     } else {
         None
     };
-    let run = if whole_px && axis && scale > 0.0 { &rounded } else if let Some(r) = &ppem_run { r } else { run };
+    // The downsampled grid scales at that whole ppem too (VM: Malgun and Trebuchet bold, grid fit disabled, ppem 4.3 to 32).
+    if let (Some(align_to_run), Kind::Grayscale) = (ds, kind) {
+        let run = ppem_run.as_ref().unwrap_or(run);
+        let up = [dt[0], -dt[1], dt[2], -dt[3], dt[4], -dt[5]];
+        let mut gl = Vec::new();
+        let segs = glyph_run_arcs_at(&up, run, font, 4, 4, 2, 2, Some(&mut gl), design_bold, physical, design_side);
+        let modes: Vec<_> = gl.iter().map(|(r, _)| (r.clone(), dropout)).collect();
+        let phases: Vec<bool> = gl.iter().map(|g| g.1).collect();
+        // Drawn through the glyph cache, the run splits into its groups, each downsampled on its own with the
+        // checkerboard re-aligned within it, as the hinted path does. The groups meet by the glyphs' cached 2×2 boxes
+        // ([`downsampled_box`]), a design-bold glyph's emboldened outline included.
+        if let Some(group) = group {
+            let boxes: Vec<_> = gl.iter().map(|(r, _)| extrema_box(&segs[r.clone()]).map(downsampled_box)).collect();
+            let mut segs: Vec<Option<Vec<Seg>>> = segs.into_iter().map(Some).collect();
+            return group(&boxes, 1)
+                .iter()
+                .map(|ids| {
+                    if culled(&boxes, ids, [2.0, 2.0]) {
+                        return AlphaTexture::empty();
+                    }
+                    let (mut sub, mut gm, mut gp) = (Vec::new(), Vec::new(), Vec::new());
+                    for &i in ids {
+                        let s = sub.len();
+                        sub.extend(segs[gl[i].0.clone()].iter_mut().filter_map(Option::take));
+                        gm.push((s..sub.len(), dropout));
+                        gp.push(phases[i]);
+                    }
+                    downsample_segs(&sub, &gm, &gp, true, widen)
+                })
+                .collect();
+        }
+        return vec![downsample_segs(&segs, &modes, &phases, align_to_run, widen)];
+    }
+    let uniform = axis && (sd[0].abs() - sd[3].abs()).abs() * (run.em_size as f64) < 1.0 / 65536.0;
+    // A quarter turn has zero diagonal entries, so its scale must come from the off-diagonal pair. The native
+    // unhinted GDI-natural raster of a 50.243 px em uses 50 px there (r52 55983, Latin glyph contours).
+    let turn = sd[0] == 0.0 && sd[3] == 0.0 && (a.abs() - d.abs()).abs() < 1.0 / 65536.0;
+    let run = if whole_px && scale > 0.0 && (uniform || turn) { &rounded } else if let Some(r) = &ppem_run { r } else { run };
     // DWRITE_FONT_SIMULATIONS_BOLD on the grid-fit-disabled (`IDWriteGlyphRunAnalysis` / disabled DrawText)
     // surface: native emboldens the rasterized glyph bitmap per AA mode (not the outline). This path was
     // previously bold-blind (hardcoded `(0,0)`), so disabled bold runs rendered un-bolded; threading the
@@ -835,22 +1178,101 @@ pub fn unhinted_ds(dt: &[f64; 6], run: &GlyphRun, font: &FontRef, kind: Kind, h_
     // over-draws (r25 30299 Tahoma 900 under a 180° flip, 30425 Malgun 700 under rotation+shear — the
     // bitmap embolden is negligible at those ~4 px sizes, so native reads as un-bolded there and the grid
     // dilate spuriously inks a pixel). An off-axis matrix takes the design-outline bold (`design_bold`) instead.
-    // ponytail: a flip embolds along the scaler's quarter-turn factor, not ported; no corpus run there is
-    // unhinted, bold and big enough to show it.
-    let bold = if run.simulations & 1 != 0 && design_bold.is_none() && axis && dt[0] > 0.0 && dt[3] > 0.0 {
+    // Sideways simulated oblique keeps the unbolded outline and widens its scanned bitmap by the device-pixel amount.
+    let bold = if run.simulations & super::SIM_SIDEWAYS_OBLIQUE != 0 && run.simulations & 1 != 0 && design_bold.is_none() && font.colr().is_ok() {
+        bold_amount(super::bold_em(run, dt).round() as i32)
+    } else if run.simulations & 1 != 0 && design_bold.is_none() && dt[1] == 0.0 && dt[2] == 0.0 && dt[0] > 0.0 && dt[3] > 0.0 {
         bold_amount((run.em_size as f64 * dt[0].abs().max(dt[3].abs())).round() as i32)
     } else {
         (0, 0)
     };
+    // The aliased bits dilate under a flip too, mirrored with it ([`bold_dir`]), where grayscale and ClearType stay
+    // unbolded (VM: Impact bold at em 30 with grid fit off under x-, y- and double flips, aliased 89 px to exact,
+    // grayscale and ClearType exact unbolded).
+    let aliased_bold = if run.simulations & 1 != 0 && design_bold.is_none() && dt[1] == 0.0 && dt[2] == 0.0 && dt[0] != 0.0 && dt[3] != 0.0 {
+        bold_dir(dt, bold_amount((run.em_size as f64 * dt[0].abs().max(dt[3].abs())).round() as i32))
+    } else {
+        (0, 0)
+    };
     // `design_bold`: the bold is baked into the design outline, so the scans run un-bolded.
-    let arcs = |up: &[f64; 6], sx: i32, sy: i32, px: i32| glyph_run_arcs_at(up, run, font, sx, sy, px, sy, None, design_bold);
-    match kind {
-        Kind::ClearType | Kind::ClearTypeH if h_only => unhinted_yup(dt, 3, |up| resolve_cleartype(arcs(up, 6, 1, if whole_px { 1 } else { 6 }), dropout, &[1], bold)),
-        Kind::ClearType | Kind::ClearTypeH => unhinted_yup(dt, 3, |up| resolve_cleartype(arcs(up, 6, 5, 6), dropout, &CT_VWEIGHTS, bold)),
+    let arcs = |up: &[f64; 6], sx: i32, sy: i32, px: i32| glyph_run_arcs_at(up, run, font, sx, sy, px, sy, None, design_bold, physical, design_side);
+    // The grid each kind scans on (x and y oversample, the x pen grid) and its bytes per pixel.
+    let grid = match kind {
+        Kind::ClearType | Kind::ClearTypeH if h_only => Some((6, 1, if whole_px { 1 } else { 6 }, 3)),
+        Kind::ClearType | Kind::ClearTypeH => Some((6, 5, 6, 3)),
+        Kind::Grayscale if h_only => Some((8, 1, if whole_px { 1 } else { 8 }, 1)),
+        Kind::Grayscale => Some((4, 4, 4, 1)),
+        Kind::Aliased => None,
+    };
+    if let (Some(group), Some((sx, sy, px, bpp))) = (group, grid) {
+        let up = [dt[0], -dt[1], dt[2], -dt[3], dt[4], -dt[5]];
+        let mut gl = Vec::new();
+        let segs = glyph_run_arcs_at(&up, run, font, sx, sy, px, sy, Some(&mut gl), design_bold, physical, design_side);
+        // A glyph's bitmap is its emboldened one, so it meets its neighbours by that: the scaler widens the measured
+        // box by the embolden, boldX oversampled columns on the right and boldY rows on top (this frame is y-up),
+        // as the hinted path does (r25 30345, a tiny bold ClearType run native draws as one texture).
+        let (gx, gy) = (bold.0 * sx, bold.1 * sy);
+        let kept: Vec<bool> = gl.iter().map(|(r, _)| {
+            extrema_box(&segs[r.clone()]).is_some_and(|b| !oversized_glyph_grid(b))
+        }).collect();
+        let boxes: Vec<_> = gl
+            .iter()
+            .enumerate()
+            .map(|(i, (r, _))| kept[i].then(|| extrema_box(&segs[r.clone()])).flatten()
+                .map(|[l, t, r, b]| [l + gx.min(0), t + gy.min(0), r + gx.max(0), b + gy.max(0)]))
+            .collect();
+        // Each glyph's contours go to the one group that holds it.
+        let mut segs: Vec<Option<Vec<Seg>>> = segs.into_iter().map(Some).collect();
+        return group(&boxes, (sy > 1) as i32)
+            .iter()
+            .map(|ids| {
+                if ids.iter().all(|&i| !kept[i]) {
+                    return AlphaTexture::empty();
+                }
+                if culled(&boxes, ids, [sx as f64, sy as f64]) {
+                    return AlphaTexture::empty();
+                }
+                let (mut sub, mut glyphs) = (Vec::new(), Vec::new());
+                for &i in ids {
+                    if !kept[i] { continue; }
+                    let s = sub.len();
+                    sub.extend(segs[gl[i].0.clone()].iter_mut().filter_map(Option::take));
+                    glyphs.push((s..sub.len(), dropout));
+                }
+                let mut tex = match (kind, sy) {
+                    // Inside a group each glyph still scans on its own before the merge, as on the ungrouped 6×1 path.
+                    (Kind::ClearType | Kind::ClearTypeH, 1) => resolve_cleartype_glyphs(sub, dropout, &[1], Some(&glyphs), bold, widen),
+                    (Kind::ClearType | Kind::ClearTypeH, _) => resolve_cleartype_glyphs(sub, dropout, &CT_VWEIGHTS, Some(&glyphs), bold, widen),
+                    (_, 1) => resolve_box_glyphs(sub, dropout, 8, 1, bold, widen, Some(&glyphs), false),
+                    _ => resolve_box_glyphs(sub, dropout, 4, 4, bold, widen, Some(&glyphs), false),
+                };
+                flip_rows(&mut tex, bpp);
+                tex
+            })
+            .collect();
+    }
+    vec![match kind {
+        // Each glyph scans into its own bitmap before the merge, as on the grayscale path below: one scan of the whole
+        // run puts a glyph's rows in a taller frame, where a near-horizontal curve bottom crosses a row centre the
+        // glyph's own scan does not (VM: Courier New 'a' beside a 'g' at 17.3 px, GDI CT, grid fit disabled).
+        Kind::ClearType | Kind::ClearTypeH if h_only => unhinted_yup(dt, 3, |up| {
+            let mut gl = Vec::new();
+            let segs = glyph_run_arcs_at(up, run, font, 6, 1, if whole_px { 1 } else { 6 }, 1, Some(&mut gl), design_bold, physical, design_side);
+            let glyphs: Vec<(std::ops::Range<usize>, u16)> = gl.iter().map(|(r, _)| (r.clone(), dropout)).collect();
+            resolve_cleartype_glyphs(segs, dropout, &[1], Some(&glyphs), bold, widen)
+        }),
+        Kind::ClearType | Kind::ClearTypeH => unhinted_yup(dt, 3, |up| resolve_cleartype_glyphs(arcs(up, 6, 5, 6), dropout, &CT_VWEIGHTS, None, bold, widen)),
         Kind::Aliased => {
-            let tex = unhinted_yup(dt, 1, |up| resolve_aliased(arcs(up, 1, 1, 1), dropout));
-            let (bx, by) = bold;
-            if bx > 0 || by > 0 { embolden_aliased(&tex, bx, by) } else { tex }
+            // Each glyph scans on its own with its dropout control before the union, as on the antialiased grids (VM:
+            // Malgun Gothic 'fjord' at ppem 6.5, aliased, grid fit disabled, where a joint scan loses junction pixels).
+            let tex = unhinted_yup(dt, 1, |up| {
+                let mut gl = Vec::new();
+                let segs = glyph_run_arcs_at(up, run, font, 1, 1, 1, 1, Some(&mut gl), design_bold, physical, design_side);
+                let glyphs: Vec<(std::ops::Range<usize>, u16)> = gl.iter().map(|(r, _)| (r.clone(), dropout)).collect();
+                resolve_aliased_glyphs(segs, dropout, Some(&glyphs), aliased_bold)
+            });
+            let (bx, by) = aliased_bold;
+            if bx != 0 || by != 0 { embolden_aliased(&tex, bx, by) } else { tex }
         }
         // Native scan-converts each glyph of the run SEPARATELY into its own oversampled 1-bit bitmap
         // (one row-sweep bitmap fill per glyph, each with its own dropout control), then OR-merges those
@@ -861,13 +1283,13 @@ pub fn unhinted_ds(dt: &[f64; 6], run: &GlyphRun, font: &FontRef, kind: Kind, h_
         // per-glyph contour ranges so each glyph scans on its own, as native does.
         Kind::Grayscale if h_only => unhinted_yup(dt, 1, |up| {
             let mut gl = Vec::new();
-            let segs = glyph_run_arcs_at(up, run, font, 8, 1, if whole_px { 1 } else { 8 }, 1, Some(&mut gl), design_bold);
+            let segs = glyph_run_arcs_at(up, run, font, 8, 1, if whole_px { 1 } else { 8 }, 1, Some(&mut gl), design_bold, physical, design_side);
             let glyphs: Vec<(std::ops::Range<usize>, u16)> = gl.iter().map(|(r, _)| (r.clone(), dropout)).collect();
-            resolve_box_glyphs(segs, dropout, 8, 1, bold, false, true, Some(&glyphs))
+            resolve_box_glyphs(segs, dropout, 8, 1, bold, widen, Some(&glyphs), false)
         }),
-        Kind::Grayscale if bold != (0, 0) => unhinted_yup(dt, 1, |up| resolve_box(arcs(up, 4, 4, 4), dropout, 4, 4, bold, false, true)),
+        Kind::Grayscale if bold != (0, 0) || widen => unhinted_yup(dt, 1, |up| resolve_box(arcs(up, 4, 4, 4), dropout, 4, 4, bold, widen)),
         Kind::Grayscale => unhinted_yup(dt, 1, |up| resolve_grayscale(arcs(up, 4, 4, 4), dropout)),
-    }
+    }]
 }
 
 /// The device matrix as the TrueType scaler holds it: a 2×2 component below 2^-17, zero in the scaler's 16.16 fixed
@@ -928,7 +1350,7 @@ fn to_2614(p: [f64; 2], sx: i32, sy: i32, fine: bool) -> P {
 /// `px` is the pen phases per pixel in x: `sx` (the sub-pixel grid), or 1 for the GDI modes'
 /// whole-pixel origins.
 fn glyph_run_arcs(dt: &[f64; 6], run: &GlyphRun, font: &FontRef, sx: i32, sy: i32, px: i32) -> Vec<Vec<Seg>> {
-    glyph_run_arcs_at(dt, run, font, sx, sy, px, sy, None, None)
+    glyph_run_arcs_at(dt, run, font, sx, sy, px, sy, None, None, false, false)
 }
 
 /// Assemble a TrueType composite glyph into font-unit contours (points, on-curve flags, per-contour end
@@ -936,9 +1358,54 @@ fn glyph_run_arcs(dt: &[f64; 6], run: &GlyphRun, font: &FontRef, sx: i32, sy: i3
 /// so the unhinted scan path builds a composite's implied on-curve midpoints in os-integer space
 /// (`outline_contour_segs` `(a+b+1)>>1`, the native scan converter), exactly like a simple glyph. Skrifa's
 /// `OutlinePen` instead inserts those midpoints in float font units and the Builder re-rounds them, landing
-/// 1 os unit off at a curve apex — the café/é accented-Latin ClearType residual. Returns `None` for the
-/// cases the raw path can't reproduce byte-exactly (a point-anchored or non-identity-transform component,
-/// or excessive nesting); the caller then falls back to skrifa. Variable instances are gated out upstream.
+/// 1 os unit off at a curve apex — the café/é accented-Latin ClearType residual. A component's 2×2 applies to
+/// its font-unit points before the offset (VM: Segoe UI Emoji U+1F642, whose eyes are one swapped and scaled
+/// component, matches native's scan contours point for point at ppem 12 to 57). Returns `None` for a
+/// point-anchored component or excessive nesting; the caller then falls back to skrifa. Variable instances are
+/// gated out upstream.
+/// A static TrueType glyph's raw points in design units (positions, on-curve flags, contour ends), a composite
+/// assembled from its components; `None` for a CFF face or a composite with an anchored component.
+/// A glyph's 4×4 sample box in the 2×2 cells DirectWrite caches a downsampled glyph in, which is what Direct2D compares
+/// to merge glyphs: dwrite halves the 4×4 raster pairing columns from its left edge, so the box starts at half its left
+/// edge rounded down and is half its width rounded up wide, while rows pair on the even rows of the grid (VM: dwrite's
+/// cached layouts for Segoe UI Bold 'h' and 'e' at em 7.76, 8×12 and 8×8 cells from 15×24 and 15×16 samples, which meet
+/// and merge, and for Trebuchet MS simulated bold 'x', 'a' and 'b' at em 31.9, 33, 30 and 31 cells wide from 65, 60 and
+/// 61 samples, which do not).
+pub fn downsampled_box([l, t, r, b]: [i32; 4]) -> [i32; 4] {
+    [l.div_euclid(2), t.div_euclid(2), l.div_euclid(2) + (r - l + 1).div_euclid(2), (b + 1).div_euclid(2)]
+}
+
+pub fn glyf_points_fu(font: &FontRef, gid: GlyphId) -> Option<(Vec<[f64; 2]>, Vec<bool>, Vec<usize>)> {
+    composite_contours_fu(&font.glyf().ok()?, &font.loca(None).ok()?, gid, 0)
+}
+
+/// A simple glyph's points at a variable-font instance, gvar-interpolated as the scaler instances them, in design units.
+/// `None` for a composite.
+pub fn instanced_glyf_points_fu(font: &FontRef, gid: GlyphId, coords: &[skrifa::raw::types::F2Dot14]) -> Option<(Vec<[f64; 2]>, Vec<bool>, Vec<usize>)> {
+    let Glyph::Simple(s) = font.loca(None).ok()?.get_glyf(gid, &font.glyf().ok()?).ok()?? else { return None };
+    let pts = super::variations::instanced_simple(font, gid, coords, &s).unwrap_or_else(|| s.points().map(|p| [p.x as f64, p.y as f64]).collect());
+    Some((pts, s.points().map(|p| p.on_curve).collect(), s.end_pts_of_contours().iter().map(|e| e.get() as usize).collect()))
+}
+
+/// A simple glyph's points as GetGlyphRunOutline instances them at the 16.16 normalized `coords`
+/// ([`super::variations::outline_points_fu`]), in design units. `None` for a composite, no `gvar` data or the default
+/// instance.
+pub fn outline_glyf_points_fu(font: &FontRef, gid: GlyphId, coords: &[skrifa::raw::types::Fixed]) -> Option<super::outline_embold::RawGlyph> {
+    let Glyph::Simple(s) = font.loca(None).ok()?.get_glyf(gid, &font.glyf().ok()?).ok()?? else { return None };
+    let pts = super::variations::outline_points_fu(font, gid, coords, &s)?;
+    Some((pts.iter().map(|p| [p[0] as f64, p[1] as f64]).collect(), s.points().map(|p| p.on_curve).collect(), s.end_pts_of_contours().iter().map(|e| e.get() as usize).collect()))
+}
+
+/// A glyph as GetGlyphRunOutline returns it: hinted by its glyph program at ppem = upem (one pixel per design unit),
+/// in design units with the hinter's 26.6 fractions (VM sb39: Calibri 'O' at em 150, the counter's right stem edge
+/// one unit in from its control value, the rest of the counter interpolated). `None` when the face has no TrueType
+/// hinting tables.
+pub fn outline_points_fu(inst: &crate::text::hinting::Instance, gid: GlyphId) -> Option<(Vec<[f64; 2]>, Vec<bool>, Vec<usize>)> {
+    let h = inst.hint(gid.to_u32() as u16)?;
+    let pts = h.points.iter().map(|p| [p.x as f64 / 64.0, p.y as f64 / 64.0]).collect();
+    Some((pts, h.on_curve, h.contour_ends.iter().map(|&e| e as usize).collect()))
+}
+
 fn composite_contours_fu(gf: &Glyf, lc: &Loca, gid: GlyphId, depth: u8) -> Option<(Vec<[f64; 2]>, Vec<bool>, Vec<usize>)> {
     if depth > 4 {
         return None;
@@ -953,22 +1420,20 @@ fn composite_contours_fu(gf: &Glyf, lc: &Loca, gid: GlyphId, depth: u8) -> Optio
         Glyph::Composite(c) => {
             let (mut pts, mut on, mut ends) = (Vec::new(), Vec::new(), Vec::new());
             for comp in c.components() {
-                // Only a pure font-unit offset with an identity 2×2 is assembled here; a point-anchored
-                // or scaled/rotated component (rare in Latin text) falls back to skrifa so we never guess
-                // its fixed-point transform. The offset is added raw in font units (native scales the
-                // assembled outline uniformly for a grid-fit-disabled glyph), matching the hinting path.
-                let (dx, dy) = match comp.anchor {
+                // A font-unit offset after the component's 2×2 (through it too when the component says its offset is
+                // scaled); a point-anchored component falls back to skrifa. The offset is added in font units (native
+                // scales the assembled outline uniformly for a grid-fit-disabled glyph), matching the hinting path.
+                let (x, y) = match comp.anchor {
                     Anchor::Offset { x, y } => (x as f64, y as f64),
                     Anchor::Point { .. } => return None,
                 };
                 let t = &comp.transform;
-                if t.xx.to_bits() as i32 != 0x4000 || t.yy.to_bits() as i32 != 0x4000 || t.yx.to_bits() != 0 || t.xy.to_bits() != 0 {
-                    return None;
-                }
+                let [xx, yx, xy, yy] = [t.xx, t.yx, t.xy, t.yy].map(|v| v.to_f32() as f64);
+                let (dx, dy) = if comp.flags.contains(CompositeGlyphFlags::SCALED_COMPONENT_OFFSET) { (x * xx + y * xy, x * yx + y * yy) } else { (x, y) };
                 let (cp, con, cends) = composite_contours_fu(gf, lc, GlyphId::from(comp.glyph), depth + 1)?;
                 let base = pts.len();
                 for p in &cp {
-                    pts.push([p[0] + dx, p[1] + dy]);
+                    pts.push([p[0] * xx + p[1] * xy + dx, p[0] * yx + p[1] * yy + dy]);
                 }
                 on.extend_from_slice(&con);
                 for e in &cends {
@@ -983,7 +1448,7 @@ fn composite_contours_fu(gf: &Glyf, lc: &Loca, gid: GlyphId, depth: u8) -> Optio
 /// [`glyph_run_arcs`] with `py` pen phases per pixel in y, recording each glyph's contour range and its
 /// 2×2 dither phase (the parity of its half-pixel device origin, as the hinted path's) in `glyphs`.
 #[allow(clippy::too_many_arguments)]
-fn glyph_run_arcs_at(dt: &[f64; 6], run: &GlyphRun, font: &FontRef, sx: i32, sy: i32, px: i32, py: i32, mut glyphs: Option<&mut Vec<(std::ops::Range<usize>, bool)>>, design_bold: Option<(i32, i32)>) -> Vec<Vec<Seg>> {
+fn glyph_run_arcs_at(dt: &[f64; 6], run: &GlyphRun, font: &FontRef, sx: i32, sy: i32, px: i32, py: i32, mut glyphs: Option<&mut Vec<(std::ops::Range<usize>, bool)>>, design_bold: Option<(i32, i32)>, physical: bool, design_side: bool) -> Vec<Vec<Seg>> {
     let upem = font.metrics(Size::unscaled(), LocationRef::default()).units_per_em as f64;
     let scale = run.em_size as f64 / upem;
     let outlines = font.outline_glyphs();
@@ -999,8 +1464,33 @@ fn glyph_run_arcs_at(dt: &[f64; 6], run: &GlyphRun, font: &FontRef, sx: i32, sy:
     // the rasterizer adds FixMul(t00, 22272) to t01 and FixMul(t10, 22272) to t11, and the unscaled scaler path
     // (MPPEM = upem) divides every entry by upem (`FixDiv(t, upem<<16)`), so each term is its own rounded
     // product of a per-font-unit 16.16 entry (VM: Arial 'ca' em 4.45–20 contours, shear 44/128 at ppem 4).
-    let shear = if run.simulations & 2 != 0 && !run.is_sideways { OBLIQUE_SHEAR } else { 0.0 };
-    let ob = (shear != 0.0).then(|| oblique_entries(dt, em, upem));
+    let side = run.simulations & super::SIM_SIDEWAYS_OBLIQUE != 0;
+    let ob = ((run.simulations & 2 != 0 && !run.is_sideways) || side).then(|| oblique_entries(dt, em, upem, side));
+    // The physical pass scales each axis at its rounded row maximum, then applies a fixed residual matrix.
+    // Each 26.6 product rounds before the sum; rounding the composite in float moves contour edges.
+    let side_post = if side && physical {
+        let fixed = |v: f64| (v * 65536.0).round() as i64;
+        let mul = |a: i64| (a * 22272 + 32768 - i64::from(a < 0)) >> 16;
+        let t = [fixed(dt[0] * em), fixed(-dt[2] * em), fixed((dt[1] - OBLIQUE_SHEAR * dt[3]) * em) - mul(fixed(-dt[3] * em)), fixed(-dt[3] * em)];
+        let xs = t[0].abs().max(t[2].abs());
+        let ys = t[1].abs().max(t[3].abs());
+        let div = |a: i64, b: i64| ((a.abs() * 65536 + b / 2) / b * a.signum()) as f64;
+        (xs.min(ys) > 0).then(|| ([div(t[0], xs), div(t[1], ys), div(t[2], xs), div(t[3], ys)], [(xs as f64 / 65536.0).round(), (ys as f64 / 65536.0).round()]))
+    } else { None };
+    // Native's unscaled pass runs the glyph program at ppem = upem before the outline is scaled (VM r25 30215: Georgia
+    // 'i' at 239.5 degrees, grid-fit disabled; the program's y moves of points 5-15 reach the device contour). Its pass
+    // flags come from the real transform and scan grid, as on the hinted path: an x-subpixel pass that is not symmetric
+    // under a zero m11 toggles vertical LCD (r25 30700: sideways Georgia on the GDI 8x1 grid, whose program then leaves
+    // 'a', 'e', 'r' unmoved, while the 4x4 grid moves them).
+    // A variable instance runs it on its instanced outline and CVT (VM r45 45994: Bahnschrift at weight 700 under a 0.2
+    // shear, grid fit disabled).
+    // ponytail: the program's GETINFO mode follows the scan grid.
+    let unscaled = {
+        let mode = match (sx, sy) { (6, _) => super::hinting::Mode::ClearType, (1, 1) => super::hinting::Mode::Aliased, _ => super::hinting::Mode::Grayscale };
+        let axes_swapped = (dt[0] * em * 65536.0).round() == 0.0;
+        let scales = side_post.map(|(_, s)| s).unwrap_or([upem, upem]);
+        super::hinting::Instance::new_instanced(font, scales[0], super::hinting::Config { mode, symmetric: sy > 1, cleartype: sx == 6, axes_swapped, em_y: Some(scales[1]), ..Default::default() }, run.coords)
+    };
     let mut contours: Vec<Vec<Seg>> = Vec::new();
     let mut pen_x = run.baseline_origin[0] as f64;
     let origin_y = run.baseline_origin[1] as f64;
@@ -1034,15 +1524,33 @@ fn glyph_run_arcs_at(dt: &[f64; 6], run: &GlyphRun, font: &FontRef, sx: i32, sy:
         // form landed 2 os-26.6 units (~0.005 px) off at phases 1/6·2/6·4/6·5/6, shifting the CT filter and
         // leaving a per-glyph residual that grew with run length (`textmodes-04`). Grayscale/aliased (`sx`
         // divides 64) were already exact.
-        let pen_os = [(qx * sx as f64).round() as i32 * 64, (qy * sy as f64).round() as i32 * 64];
+        // The cached bitmap origin is formed with float matrix products and an oversample multiply.
+        // The outline's fractional shift above is computed separately.
+        let bx = dt[0] as f32 * pen[0] as f32 + dt[2] as f32 * pen[1] as f32 + dt[4] as f32;
+        let by = dt[1] as f32 * pen[0] as f32 + dt[3] as f32 * pen[1] as f32 + dt[5] as f32;
+        let float_grid = [bx * sx as f32, by * sy as f32];
+        let outline_grid = [(qx * sx as f64).round() as i32, (qy * sy as f64).round() as i32];
+        let pen_os = [0, 1].map(|axis| {
+            let v = float_grid[axis];
+            let n = if v.fract().abs() == 0.5 { v.round() as i32 } else { outline_grid[axis] };
+            n * 64
+        });
         let dev = |fx: f64, fy: f64| -> [f64; 2] {
-            if let Some(e) = ob {
-                return oblique_map(&e, fx, fy);
+            if let Some((c, s)) = side_post {
+                let x = (fx * s[0] * 64.0 / upem + 0.5).floor();
+                let y = (fy * s[1] * 64.0 / upem + 0.5).floor();
+                return [((x * c[0] / 65536.0 + 0.5).floor() + (y * c[1] / 65536.0 + 0.5).floor()) / 64.0,
+                    ((x * c[2] / 65536.0 + 0.5).floor() + (y * c[3] / 65536.0 + 0.5).floor()) / 64.0];
             }
             // The unscaled scaler maps font units through the transform scaled to 16.16 per font unit
             // and rounds each product to 1/64 device before adding the two axes, on the axes as well as
             // off them (r25 30913: aliased Georgia at 42 ppem lost a pixel to the exact float scale).
             let q = |m: f64, f: f64| ((m * scale * 65536.0).round() * f / 1024.0).round() / 64.0;
+            if !(side && design_side) {
+                if let Some(e) = ob {
+                    return oblique_map(&e, fx, fy);
+                }
+            }
             [q(dt[0], fx) + q(dt[2], -fy), q(dt[1], fx) + q(dt[3], -fy)]
         };
         // Font-unit contours for this glyph: a simple glyf's points (gvar-interpolated for a variable
@@ -1065,7 +1573,18 @@ fn glyph_run_arcs_at(dt: &[f64; 6], run: &GlyphRun, font: &FontRef, sx: i32, sy:
                 Some((pts, on, ends))
             }
             Glyph::Composite(_) if run.coords.is_empty() => composite_contours_fu(gf, lc, gid, 0),
+            // A variable instance's composite: the unscaled pass assembles it from its instanced components (VM r45 45994:
+            // Bahnschrift's U+0421 at weight 700 under a shear, grid fit disabled).
+            Glyph::Composite(_) => unscaled.as_ref().and_then(|u| u.hint(g.id)).map(|h| {
+                (h.points.iter().map(|p| [p.x as f64 / 64.0, p.y as f64 / 64.0]).collect(), h.on_curve, h.contour_ends.iter().map(|&e| e as usize).collect())
+            }),
             _ => None,
+        }).map(|(pts, on, ends)| {
+            let hinted = unscaled.as_ref().and_then(|u| u.hint(g.id)).filter(|h| h.points.len() == pts.len());
+            (hinted.map_or(pts, |h| h.points.iter().map(|p| {
+                if let Some((_, s)) = side_post { [p.x as f64 * upem / (64.0 * s[0]), p.y as f64 * upem / (64.0 * s[1])] }
+                else { [p.x as f64 / 64.0, p.y as f64 / 64.0] }
+            }).collect()), on, ends)
         });
         match fu_contours {
             Some((pts_fu, on, ends)) => {
@@ -1303,9 +1822,17 @@ fn device_bounds(os: [i32; 4], sx: i32, sy: i32, cleartype: bool) -> [i32; 4] {
     // (Huge on-screen glyphs don't reach this path: ppem ≥ 100/350 routes to `fill_outline`, the
     // geometry-fill outline realisation, whose triangles `fill_triangle` clips to the target.)
     const MAX_AREA: i64 = 1 << 24; // 16.7M device px (≈4096²); any real glyph is orders of magnitude smaller
-    let (dw, dh) = (out[2] as i64 - out[0] as i64, out[3] as i64 - out[1] as i64);
+    // A run drawn as one texture can pass the cap with every glyph well under it, its glyphs far apart: it is cut to the
+    // device rect it composites in ([`Cull`]; this frame is y up), every glyph still scanned within it (r49 49392: Palatino
+    // bold at em 569 under a y-shear and a radial brush, its 12 glyphs' box 37M pixels, the run drawn nowhere where
+    // native draws its corner on the target).
+    let area = |o: [i32; 4]| (o[2] as i64 - o[0] as i64, o[3] as i64 - o[1] as i64);
+    let (dw, dh) = area(out);
     if dw > 0 && dh > 0 && dw * dh > MAX_AREA {
-        return [0, 0, 0, 0];
+        let Some((w, _)) = CULL.with(|c| c.get()) else { return [0, 0, 0, 0] };
+        let cut = [out[0].max(w[0].floor() as i32), out[1].max((-w[3]).floor() as i32), out[2].min(w[2].ceil() as i32), out[3].min((-w[1]).ceil() as i32)];
+        let (cw, ch) = area(cut);
+        return if cw > 0 && ch > 0 && cw * ch <= MAX_AREA { cut } else { [0, 0, 0, 0] };
     }
     out
 }
@@ -1595,7 +2122,7 @@ pub fn biscan_marks(xs: &[i32], ys: &[i32], on: &[bool], ends: &[usize], bounds:
         contours.push(segs);
         s = e + 1;
     }
-    let (h, v) = collect_crossings_bi(&contours, r0, nr as usize, c0, nc as usize, true);
+    let (h, v) = collect_crossings_bi(&contours, r0, nr as usize, c0, nc as usize);
     let hm = h.rows.iter().enumerate().flat_map(|(i, row)| row.iter().map(move |c| (c.0, r0 + i as i32))).collect();
     let vm = v.rows.iter().enumerate().flat_map(|(i, row)| row.iter().map(move |c| (c0 + i as i32, c.0))).collect();
     (hm, vm)
@@ -2135,9 +2662,11 @@ fn compdiv_n(d: i64, n: i64) -> i32 {
 /// `v` (vertical dropout) via [`calc_line_bi`] / [`calc_spline_bi`], instead of `collect_crossings`'s
 /// horizontal-only pass + a separate `transpose`d pass. The transpose does NOT reproduce native's `v`
 /// list (it marks vert on the TRANSPOSED `err<=0`, native on the ORIGINAL `err>0`); this does, verified
-/// against the fsc oracle. `h` is indexed by row (`rmin`, `nrows`), `v` by column (`cmin`, `ncols`). The
-/// horizontal-edge boundary fill and `check_horiz_topology` match `collect_crossings`.
-fn collect_crossings_bi(contours: &[Vec<Seg>], rmin: i32, nrows: usize, cmin: i32, ncols: usize, boundary: bool) -> (Scan, Scan) {
+/// against the fsc oracle. `h` is indexed by row (`rmin`, `nrows`), `v` by column (`cmin`, `ncols`). A vertex
+/// on a row centre gets its crossing from `check_horiz_topology`; a horizontal edge there marks none of its own. Likewise
+/// a vertical edge on a column centre marks no `v` crossing: its vertices' [`check_vert_topology`] are all it adds, so the
+/// vertical dropout's stub test sees no crossing beside them.
+fn collect_crossings_bi(contours: &[Vec<Seg>], rmin: i32, nrows: usize, cmin: i32, ncols: usize) -> (Scan, Scan) {
     let mut h = Scan::new(rmin, nrows);
     let mut v = Scan::new(cmin, ncols);
     let mut pieces: Vec<Piece> = Vec::new();
@@ -2149,55 +2678,69 @@ fn collect_crossings_bi(contours: &[Vec<Seg>], rmin: i32, nrows: usize, cmin: i3
                 Seg::Quad(p0, c, p1) => split_quad(&mut pieces, p0[0], p0[1], c[0], c[1], p1[0], p1[1]),
             }
         }
-        for p in &pieces {
-            match *p {
-                Piece::Line(p0, p1) => calc_line_bi(&mut h, &mut v, p0, p1),
-                Piece::Arc(p0, c, p1) => calc_spline_bi(&mut h, &mut v, p0, c, p1),
-            }
-            if let Piece::Line(a, b) = *p {
-                if boundary && a[1] == b[1] && a[1] & 0x3F == 0x20 {
-                    let (lo, hi) = (a[0].min(b[0]), a[0].max(b[0]));
-                    h.mark((lo + 31) >> 6, a[1] >> 6, 1, lo);
-                    h.mark((hi + 32) >> 6, a[1] >> 6, -1, hi);
-                }
-                // Vertical analogue: a vertical edge on a column centre fills its per-column span.
-                if boundary && a[0] == b[0] && a[0] & 0x3F == 0x20 {
-                    let (lo, hi) = (a[1].min(b[1]), a[1].max(b[1]));
-                    v.mark((lo + 31) >> 6, a[0] >> 6, 1, lo);
-                    v.mark((hi + 32) >> 6, a[0] >> 6, -1, hi);
-                }
-            }
-        }
+        // A zero-length piece (a repeated point, or a quad that collapses to one) is no piece: the scan's vertex window
+        // must see the pieces either side of it, as native's scan input without it does (VM: Segoe UI Emoji's woman at
+        // em 40, a doubled on-curve point on a sample row, and the man bold and oblique at em 78, a collapsed curve
+        // there: each left that row's crossing out and inverted the row across the glyph).
+        pieces.retain(|p| !matches!(*p, Piece::Line(a, b) if a == b) && !matches!(*p, Piece::Arc(a, c, b) if a == c && c == b));
+        // Native walks the contour checking each vertex's topology just before the piece that leaves it, the start
+        // vertex's after the last piece; the order sets where equal-row crossings sit in a column's list, which pairs the
+        // spans the exact dropout recovers (VM r43 43481: Yu Gothic UI's oblique U+672C at 5 px, a vertex on a column
+        // centre whose crossing enters that column second, not last).
         let n = pieces.len();
-        for i in 0..n {
+        let topology = |h: &mut Scan, v: &mut Scan, i: usize| {
             let s = pieces[i].start();
             let pp = pieces[(i + n - 1) % n].start();
             let e = pieces[i].end();
             if s != e {
                 if s[1] & 0x3F == 0x20 {
-                    check_horiz_topology(&mut h, pp, s, e);
+                    check_horiz_topology(h, pp, s, e);
                 }
                 if s[0] & 0x3F == 0x20 {
-                    check_vert_topology(&mut v, pp, s, e);
+                    check_vert_topology(v, pp, s, e);
                 }
             }
+        };
+        for (i, p) in pieces.iter().enumerate() {
+            if i > 0 {
+                topology(&mut h, &mut v, i);
+            }
+            match *p {
+                Piece::Line(p0, p1) => calc_line_bi(&mut h, &mut v, p0, p1),
+                Piece::Arc(p0, c, p1) => calc_spline_bi(&mut h, &mut v, p0, c, p1),
+            }
+        }
+        if n > 0 {
+            topology(&mut h, &mut v, 0);
         }
     }
     (h, v)
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `bold_os` > 0 emboldens each glyph's own bitmap, `bold_os` sub-samples a pixel, with the small-size bitmap bold
+/// ([`bold_glyph`]) before the merge. `pad` scans each glyph in its box grown by the 1-bit bold's dilation ([`scan_padded`]).
+#[allow(clippy::too_many_arguments)]
 fn scan_glyph_bitmaps(contours: &[Vec<Seg>], cmin: i32, cmax: i32, rmin: i32, rmax: i32,
-    mode: u16, glyphs: Option<&[(std::ops::Range<usize>, u16)]>, boundary: bool) -> Vec<bool> {
-    let Some(glyphs) = glyphs else { return scan_bitmap_inner(contours, cmin, cmax, rmin, rmax, mode, boundary) };
+    mode: u16, glyphs: Option<&[(std::ops::Range<usize>, u16)]>, bold_os: usize, pad: (i32, i32)) -> Vec<bool> {
+    let Some(glyphs) = glyphs else {
+        let mut bits = scan_padded(contours, cmin, cmax, rmin, rmax, mode, pad);
+        if bold_os > 0 && !bits.is_empty() {
+            bold_glyph(&mut bits, (cmax - cmin) as usize, (rmax - rmin) as usize, bold_os);
+        }
+        return bits;
+    };
     let mut bits = vec![false; ((cmax - cmin) * (rmax - rmin)) as usize];
     for (range, mode) in glyphs {
         let outline = &contours[range.clone()];
         let Some([l, t, r, b]) = extrema_box(outline) else { continue };
-        let (l, t, r, b) = (l.max(cmin), t.max(rmin), r.min(cmax), b.min(rmax));
+        let (l, t, r, b) = (l.max(cmin), t.max(rmin), (r + bold_os as i32).min(cmax), b.min(rmax));
         if r <= l || b <= t { continue; }
         // Native rasterizes each glyph within its own extrema bounds before OR-merging it.
-        let glyph = scan_bitmap_inner(outline, l, r, t, b, *mode, boundary);
+        let mut glyph = scan_padded(outline, l, r, t, b, *mode, pad);
+        if bold_os > 0 && !glyph.is_empty() {
+            bold_glyph(&mut glyph, (r - l) as usize, (b - t) as usize, bold_os);
+        }
         for y in t..b {
             for x in l..r {
                 bits[((y - rmin) * (cmax - cmin) + x - cmin) as usize] |=
@@ -2208,13 +2751,25 @@ fn scan_glyph_bitmaps(contours: &[Vec<Seg>], cmin: i32, cmax: i32, rmin: i32, rm
     bits
 }
 
+/// [`scan_bitmap`] over the box grown by `pad` (columns right and rows up; negative, left and down), cropped back to the
+/// box. A 1-bit synthetic bold's glyph bitmap is wider by its dilation, so a dropout sample just outside the glyph's
+/// box lands in that margin, which the bold clears before it dilates, where the box alone clamps the sample inside it
+/// (VM: Palatino bold and oblique at ppem 14.4, aliased, its 'q' bowl top recovered one column right of the regular
+/// glyph's box, which the regular glyph clamps to its last column).
+fn scan_padded(contours: &[Vec<Seg>], cmin: i32, cmax: i32, rmin: i32, rmax: i32, mode: u16, pad: (i32, i32)) -> Vec<bool> {
+    let (l, r, t, b) = (cmin + pad.0.min(0), cmax + pad.0.max(0), rmin + pad.1.min(0), rmax + pad.1.max(0));
+    let bits = scan_bitmap(contours, l, r, t, b, mode);
+    if pad == (0, 0) || cmax <= cmin || rmax <= rmin {
+        return if pad == (0, 0) { bits } else { Vec::new() };
+    }
+    let w = (r - l) as usize;
+    let (x0, x1) = ((cmin - l) as usize, (cmax - l) as usize);
+    (rmin..rmax).flat_map(|y| bits[(y - t) as usize * w..][x0..x1].iter().copied()).collect()
+}
+
 /// Build the oversampled 1-bit bitmap over os columns `[cmin,cmax)` × rows `[rmin,rmax)`: scan every
 /// segment, per row nonzero-winding-fill `[on, off−1]`, then run TrueType dropout control.
 fn scan_bitmap(contours: &[Vec<Seg>], cmin: i32, cmax: i32, rmin: i32, rmax: i32, mode: u16) -> Vec<bool> {
-    scan_bitmap_inner(contours, cmin, cmax, rmin, rmax, mode, true)
-}
-
-fn scan_bitmap_inner(contours: &[Vec<Seg>], cmin: i32, cmax: i32, rmin: i32, rmax: i32, mode: u16, boundary: bool) -> Vec<bool> {
     // An empty or inverted device range (a degenerate zero-width/height glyph outline, or a collapsed
     // box) has no cells. Guard it: `(cmax - cmin) as usize` would wrap to a huge allocation when
     // cmax < cmin, and the dropout pass's `col.clamp(cmin, cmax - 1)` would panic (min > max) when
@@ -2234,7 +2789,7 @@ fn scan_bitmap_inner(contours: &[Vec<Seg>], cmin: i32, cmax: i32, rmin: i32, rma
     // lists in ONE native both-axis pass (the native scan converter works from one consistent set): the
     // horizontal-only scan + a separate transpose vscan did NOT reproduce native's vertical list. `v` is
     // only consumed when dropout is enabled (`mode & 2 == 0`), so skip it otherwise.
-    let (h, v) = collect_crossings_bi(contours, rmin, (rmax - rmin) as usize, cmin, w, boundary);
+    let (h, v) = collect_crossings_bi(contours, rmin, (rmax - rmin) as usize, cmin, w);
     let (mut scan, bi_v) = (h, (mode & 2 == 0).then_some(v));
     if std::env::var_os("D2D_CROSS_GO").is_some() {
         let mut v: Vec<(i32, i32, i32)> = Vec::new();
@@ -2443,7 +2998,6 @@ fn resolve_grayscale(contours: Vec<Vec<Seg>>, mode: u16) -> AlphaTexture {
         return AlphaTexture::empty();
     }
     let mut bits = scan_bitmap(&contours, 4 * l, 4 * r, 4 * t, 4 * b, mode);
-    x_on_center(&mut bits, &contours, 4 * l, 4 * r, 4 * t, 4 * b);
     // Recover a straight sloped edge sitting on a sample centre (both no-ops here in practice: this path
     // serves the unhinted `raster::grayscale` entry, whose points land on `≡0 mod 4`, never a centre).
     // The hinted 4×4 grayscale goes through the y-negated `coverage_outline`→`coverage_box` path instead.
@@ -2466,51 +3020,12 @@ fn resolve_grayscale(contours: Vec<Vec<Seg>>, mode: u16) -> AlphaTexture {
     drop_empty_tangent(l, t, r, b, data, os, 4, 4, false, 1)
 }
 
-/// X-on-centre topology (native's vertical vertex-topology rule, the x↔y transpose of
-/// [`check_horiz_topology`]): a straight vertical edge lying exactly on a sample-centre column
-/// (`x ≡ 32 mod 64`) covers that column over the rows it spans — its centre is on the boundary ⇒
-/// inside, which the per-row horizontal sweep drops with its asymmetric exit rounding (`calc_line`
-/// marks `(x+32)>>6`, one column past the centre). Fill the centre column `x>>6` over the edge's
-/// rows `[(ymin+32)>>6, (ymax-33)>>6]` (the same row rounding `calc_line` uses for a vertical edge).
-/// `[cmin,cmax)×[rmin,rmax)` are the bitmap's sample columns/rows (device at ×1, oversampled at ×4/×6).
-///
-/// Native runs this in every mode, not only bi-level: a hinted outline's grid-fitted points land on
-/// the oversampled half-column (`x ≡ 32 mod 64`), unlike an unhinted point (`≡ 0 mod 4`), so the
-/// oversampled grayscale/ClearType fill needs it too (the Arial hinted residual). A hinted
-/// stem edge is often a `Quad` with its control on the line (p0.x==c.x==p1.x), so match that as well
-/// as a straight `Line` or the stem is missed. A genuinely curved vertical tangent (control off the
-/// line) is the vertical-dropout case, not a column fill.
-fn x_on_center(bits: &mut [bool], contours: &[Vec<Seg>], cmin: i32, cmax: i32, rmin: i32, rmax: i32) {
-    let bw = (cmax - cmin) as usize;
-    for s in contours.iter().flatten() {
-        // A vertical edge: a straight `Line`, or a `Quad` whose control lies on it (p0.x==c.x==p1.x) —
-        // a hinted stem's edge is often encoded that way, so match both or the stem is missed.
-        let vert = match *s {
-            Seg::Line(p0, p1) if p0[0] == p1[0] => Some((p0[0], p0[1], p1[1])),
-            Seg::Quad(p0, c, p1) if p0[0] == c[0] && c[0] == p1[0] => Some((p0[0], p0[1], p1[1])),
-            _ => None,
-        };
-        if let Some((x, y0, y1)) = vert {
-            if x & 0x3F == 0x20 {
-                let col = x >> 6;
-                if col < cmin || col >= cmax {
-                    continue;
-                }
-                let (ymin, ymax) = (y0.min(y1), y0.max(y1));
-                for row in ((ymin + 32) >> 6).max(rmin)..=((ymax - 33) >> 6).min(rmax - 1) {
-                    bits[(row - rmin) as usize * bw + (col - cmin) as usize] = true;
-                }
-            }
-        }
-    }
-}
-
-/// The sloped analogue of [`x_on_center`]: a non-vertical *straight* edge whose crossing at a scanline's
+/// A non-vertical *straight* edge whose crossing at a scanline's
 /// sample centre (`y ≡ 32 mod 64`) lands exactly on a sample-centre column (`x ≡ 32 mod 64`) puts that
 /// sample on the fill boundary. Native rounds the on/off column `(x+31)>>6`
 /// / `(x+32)>>6` — identical except at an exact centre, where both leave column `x>>6` filled; our
 /// single-column `calc_line` mark drops the *off* side there. Set it, matching native. Only an *exact*
-/// integer grid hit counts, so this is a rare recovery; a vertical edge is handled by [`x_on_center`].
+/// integer grid hit counts, so this is a rare recovery; a vertical edge needs none.
 ///
 /// Curves (`Quad`) are NOT recovered here — their on-centre crossings are generated by the
 /// `calc_spline` DDA and resolved by [`check_horiz_topology`] at piece vertices, byte-matching native's
@@ -2532,7 +3047,7 @@ fn sloped_on_center(bits: &mut [bool], contours: &[Vec<Seg>], cmin: i32, cmax: i
             Seg::Line(p0, p1) => {
                 let (dy, dx) = ((p1[1] - p0[1]) as i128, (p1[0] - p0[0]) as i128);
                 if dy == 0 || dx == 0 {
-                    continue; // horizontal (no crossing) or vertical (handled by x_on_center)
+                    continue; // horizontal (no crossing) or vertical (its marks are exact)
                 }
                 for row in rmin..rmax {
                     let sy = (row * 64 + 32) as i128; // scanline sample centre (oversampled 26.6)
@@ -2555,17 +3070,17 @@ fn sloped_on_center(bits: &mut [bool], contours: &[Vec<Seg>], cmin: i32, cmax: i
 /// Aliased: device-resolution 1-bit bitmap → 0/255 per pixel (one sample at the pixel centre, the
 /// same scan converter + dropout control as grayscale, only without oversampling).
 fn resolve_aliased(contours: Vec<Vec<Seg>>, mode: u16) -> AlphaTexture {
-    resolve_aliased_glyphs(contours, mode, None)
+    resolve_aliased_glyphs(contours, mode, None, (0, 0))
 }
 
-fn resolve_aliased_glyphs(contours: Vec<Vec<Seg>>, mode: u16, glyphs: Option<&[(std::ops::Range<usize>, u16)]>) -> AlphaTexture {
+/// `pad`: the 1-bit bold's dilation the caller applies afterwards, right and up, which widens each glyph's scan ([`scan_padded`]).
+fn resolve_aliased_glyphs(contours: Vec<Vec<Seg>>, mode: u16, glyphs: Option<&[(std::ops::Range<usize>, u16)]>, pad: (i32, i32)) -> AlphaTexture {
     let Some(os) = extrema_box(&contours) else { return AlphaTexture::empty() };
     let [l, t, r, b] = device_bounds(os, 1, 1, false);
     if r <= l || b <= t {
         return AlphaTexture::empty();
     }
-    let mut bits = scan_glyph_bitmaps(&contours, l, r, t, b, mode, glyphs, true);
-    x_on_center(&mut bits, &contours, l, r, t, b);
+    let mut bits = scan_glyph_bitmaps(&contours, l, r, t, b, mode, glyphs, 0, pad);
     let data = bits.iter().map(|&bit| if bit { 255 } else { 0 }).collect();
     drop_empty_tangent(l, t, r, b, data, os, 1, 1, false, 1)
 }
@@ -2582,6 +3097,9 @@ thread_local! {
 /// analysis API (no draw) keeps level 1.
 pub(crate) struct CtLevel(f32);
 
+thread_local! {
+}
+
 impl CtLevel {
     pub(crate) fn set(level: f32) -> Self {
         CtLevel(CT_LEVEL.with(|c| c.replace(level.abs())))
@@ -2591,6 +3109,28 @@ impl CtLevel {
 impl Drop for CtLevel {
     fn drop(&mut self) {
         CT_LEVEL.with(|c| c.set(self.0));
+    }
+}
+
+thread_local! {
+    /// The samples the red and blue ClearType windows move toward the green one ([`CtShift`]); 0 outside a draw.
+    static CT_SHIFT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive, ClearType coverage resolves with the red and blue windows `shift` samples (0 to 2) nearer the green
+/// one: the GDI bitmap render target's ClearType level, which moves the subpixels rather than mixing their counts (VM:
+/// Arial 'Hamburg 0' at 16 and 20 px, levels 0.25, 0.5 and 0.75 alike one sample, level 0 two, every subpixel exact).
+pub(crate) struct CtShift(usize);
+
+impl CtShift {
+    pub(crate) fn set(shift: usize) -> Self {
+        CtShift(CT_SHIFT.with(|c| c.replace(shift.min(2))))
+    }
+}
+
+impl Drop for CtShift {
+    fn drop(&mut self) {
+        CT_SHIFT.with(|c| c.set(self.0));
     }
 }
 
@@ -2611,8 +3151,11 @@ fn resolve_cleartype_glyphs(contours: Vec<Vec<Seg>>, mode: u16, vweights: &[u32]
         return AlphaTexture::empty();
     }
     let (cmin, rmin) = (6 * l - 2, sy * t); // window at output column `l` starts at 6·l−2
-    let mut bits = scan_glyph_bitmaps(&contours, cmin, 6 * r + 2, rmin, sy * b, mode, glyphs, true);
-    x_on_center(&mut bits, &contours, cmin, 6 * r + 2, rmin, sy * b);
+    let runs = sy == 1 && run_darkening(bold);
+    if runs {
+        r += 1;
+    }
+    let mut bits = scan_glyph_bitmaps(&contours, cmin, 6 * r + 2, rmin, sy * b, mode, glyphs, if runs { 6 } else { 0 }, (0, 0));
     let mut bw = (6 * (r - l) + 4) as usize; // sub-columns spanning every pixel's 10-wide window
     // Synthetic-bold embolden (the sub-pixel embolden): OR-dilate the 6× sub-pixel grid right by
     // `boldX·6` sub-columns and up by `boldY·sy`, as the grayscale path dilates its 8× grid — the stroke
@@ -2620,7 +3163,7 @@ fn resolve_cleartype_glyphs(contours: Vec<Vec<Seg>>, mode: u16, vweights: &[u32]
     // `top -= boldY`); the window padding (±2) is carried by the dilated grid.
     // A negative amount ([`bold_dir`]) grows left / down: the mirrored grid grows right / up.
     let (bx, by) = bold;
-    if bx != 0 || by != 0 {
+    if (bx != 0 || by != 0) && !runs {
         let rows = (sy * (b - t)) as usize;
         let (fx, fy) = (bx < 0, by < 0);
         let (gx, gy) = (bx.unsigned_abs() as usize * 6, by.unsigned_abs() as usize * sy as usize);
@@ -2652,6 +3195,7 @@ fn resolve_cleartype_glyphs(contours: Vec<Vec<Seg>>, mode: u16, vweights: &[u32]
     let (w, h) = ((r - l) as usize, (b - t) as usize);
     let mut data = vec![0u8; w * h * 3];
     let level = CT_LEVEL.with(|c| c.get());
+    let shift = CT_SHIFT.with(|c| c.get());
     for py in 0..h {
         for px in 0..w {
             if level != 1.0 {
@@ -2681,9 +3225,9 @@ fn resolve_cleartype_glyphs(contours: Vec<Vec<Seg>>, mode: u16, vweights: &[u32]
             for (j, &wt) in vweights.iter().enumerate() {
                 let rowbase = (sy as usize * py + j) * bw + 6 * px;
                 let on = |k: usize| bits[rowbase + k] as u32;
-                let b0 = (0..6).map(&on).sum::<u32>();
+                let b0 = (shift..6 + shift).map(&on).sum::<u32>();
                 let b1 = (2..8).map(&on).sum::<u32>();
-                let b2 = (4..10).map(&on).sum::<u32>();
+                let b2 = (4 - shift..10 - shift).map(&on).sum::<u32>();
                 acc[0] += wt * b0;
                 acc[1] += wt * b1;
                 acc[2] += wt * b2;
@@ -2702,6 +3246,35 @@ mod tests {
 
     fn scan(row0: i32, rows: Vec<Vec<(i32, i32, i32)>>) -> Scan {
         Scan { rows, row0 }
+    }
+
+    #[test]
+    fn cull_skips_only_groups_wholly_off_the_window() {
+        // Boxes y up on a 4×4 grid: [0,0]-[8,8] device, and one 10000 px to the right.
+        let boxes = [Some([0, -32, 32, 0]), Some([40000, -32, 40032, 0]), None];
+        assert!(!culled(&boxes, &[0, 1], [4.0, 4.0]), "no window, nothing culled");
+        let _w = Cull::set([-4.0, -4.0, 68.0, 36.0], true);
+        assert!(!culled(&boxes, &[0], [4.0, 4.0]));
+        assert!(!culled(&boxes, &[0, 1], [4.0, 4.0]), "a group with one glyph on the target is kept");
+        assert!(culled(&boxes, &[1, 2], [4.0, 4.0]));
+    }
+
+    /// The small-size bitmap bold grows a stem by its edges' averaged gap amount: a stem one pixel from its
+    /// neighbour in half its rows grows 6 of the 8 sub-samples in every row, the free neighbour all 8.
+    #[test]
+    fn bold_runs_average_the_gap_down_the_stem() {
+        let (w, rows) = (40, 4);
+        let mut bits = vec![false; w * rows];
+        for r in 0..rows {
+            bits[r * w + 4..r * w + 8].fill(true);
+        }
+        for r in 0..2 {
+            bits[r * w + 16..r * w + 20].fill(true);
+        }
+        bold_runs(&mut bits, w, rows, 8);
+        let row = |r: usize| (0..w).filter(|&x| bits[r * w + x]).collect::<Vec<_>>();
+        assert_eq!(row(3), (4..14).collect::<Vec<_>>());
+        assert_eq!(row(0), (4..14).chain(16..28).collect::<Vec<_>>());
     }
 
     #[test]
@@ -2739,7 +3312,7 @@ mod tests {
         let h = scan(0, vec![vec![], vec![]]); // 2 empty rows (smart off, so unused by the vert pass)
         let mut bits = vec![false; 3 * 2];
         Dropout { bits: &mut bits, w: 3, cmin: 0, cmax: 3, rmin: 0, rmax: 2, h: &h, v: Some(&v), smart: false, exact: false }.run();
-        assert!(bits[0 * 3 + 1], "vertical dropout fills row rr-1 = 0 in column 1");
+        assert!(bits[1], "vertical dropout fills row rr-1 = 0 in column 1");
 
         // Exact position (`SCANTYPE & 4`): recovered column is `(on_subpix + off_subpix − 1) >> 7`,
         // not `c − 1`. A thin stem whose both edges intercept subcol·64 = 2·64 and 3·64 recovers at
@@ -2785,9 +3358,9 @@ mod tests {
     fn empty_device_range_scans_nothing() {
         let stem = vec![vec![Seg::Line([64, 0], [64, 256]), Seg::Line([128, 256], [128, 0])]];
         let m = 1u16; // smart dropout on (mode & 2 == 0 ⇒ the dropout pass, and thus the clamp, runs)
-        assert!(scan_bitmap_inner(&stem, 0, 0, 0, 4, m, true).is_empty(), "cmax == cmin");
-        assert!(scan_bitmap_inner(&stem, 5, 0, 0, 4, m, true).is_empty(), "cmax < cmin (no exabyte vec)");
-        assert!(scan_bitmap_inner(&stem, 0, 4, 2, 2, m, true).is_empty(), "rmax == rmin");
+        assert!(scan_bitmap(&stem, 0, 0, 0, 4, m).is_empty(), "cmax == cmin");
+        assert!(scan_bitmap(&stem, 5, 0, 0, 4, m).is_empty(), "cmax < cmin (no exabyte vec)");
+        assert!(scan_bitmap(&stem, 0, 4, 2, 2, m).is_empty(), "rmax == rmin");
     }
 }
 

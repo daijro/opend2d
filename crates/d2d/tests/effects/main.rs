@@ -278,7 +278,7 @@ fn lookup_table_3d_and_resources() {
             }
         }
     }
-    let lut = dc.create_lookup_table3d([2, 2, 2], data).unwrap();
+    let lut = dc.create_lookup_table3d([2, 2, 2], data, 5).unwrap();
     let src = Bitmap::from_straight_rgba(4, 4, &[200u8, 10, 40, 255].repeat(16)); // opaque R=200,G=10,B=40
     let eff = dc.create_effect(d2d::abi::CLSID_D2D1LookupTable3D).expect("LookupTable3D");
     eff.set_input(0, Input::Bitmap(Rc::new(src)));
@@ -290,8 +290,8 @@ fn lookup_table_3d_and_resources() {
     // = 0.78125 -> 199 after the UNORM8 store; B=40 -> 40. Stored BGRA = [199,10,40,255].
     assert_eq!(&out[0..4], &[199, 10, 40, 255], "LUT3D should swap R and B");
 
-    assert!(Lut3d::new([1, 2, 2], vec![[0.0; 4]; 4]).is_err()); // axis < 2
-    assert!(dc.create_lookup_table3d([2, 2, 2], vec![[0.0; 4]; 3]).is_err()); // wrong data length
+    assert!(Lut3d::new([1, 2, 2], vec![[0.0; 4]; 4], 5).is_err()); // axis < 2
+    assert!(dc.create_lookup_table3d([2, 2, 2], vec![[0.0; 4]; 3], 5).is_err()); // wrong data length
 }
 
 /// `CreateResourceTexture` validation runs inside `Initialize`; a bad texture fails `Initialize`,

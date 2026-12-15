@@ -6,8 +6,10 @@ use super::factory::read_stream;
 use super::{Source, e, ecode, guid_from_str, impl_source, wicerr};
 use d2d::wic::{
     DecodedImage, Decoded, DdsFrame, decode_bmp, decode_dds, decode_gif, decode_ico, decode_jpeg,
-    decode_jpeg_scaled, decode_png, decode_tiff, decode_jxr, jpeg_closest_scale,
+    decode_jpeg_scaled, decode_png, decode_tiff, jpeg_closest_scale,
 };
+#[cfg(feature = "jxr")]
+use d2d::wic::decode_jxr;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
@@ -17,6 +19,12 @@ use windows_core::{GUID, Interface, Ref, Result as WResult, implement};
 
 /// Container-format GUIDs (what `GetContainerFormat` reports), by sniffed signature.
 fn container_guid(b: &[u8]) -> GUID {
+    // JPEG-XR (WMP) sniffing is gated on the `jxr` feature; without it a JPEG-XR stream is an
+    // unrecognised container, so the decoder factory reports codec-not-installed.
+    #[cfg(feature = "jxr")]
+    if b.starts_with(b"II\xbc\x00") || b.starts_with(b"II\xbc\x01") {
+        return GUID::from_u128(0x57a37caa_367a_4540_916b_f183c5093a4b);
+    }
     let u = if b.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
         0x1b7cfaf4_713f_473c_bbcd_6137425faeaf
     } else if b.starts_with(&[0xff, 0xd8]) {
@@ -31,8 +39,6 @@ fn container_guid(b: &[u8]) -> GUID {
         0x163bcc30_e2e9_4f0b_961d_a3e9fdb788a3
     } else if b.starts_with(b"DDS ") {
         0x9967cb95_2e85_4ac8_8ca2_83d7ccd425c9
-    } else if b.starts_with(b"II\xbc\x00") || b.starts_with(b"II\xbc\x01") {
-        0x57a37caa_367a_4540_916b_f183c5093a4b
     } else {
         0
     };
@@ -87,11 +93,15 @@ fn decode_selected(container: GUID, b: &[u8]) -> WResult<Vec<FrameState>> {
         Ok(plain(decode_tiff(b).map_err(wicerr)?.into_iter().map(Source::from).collect()))
     } else if container == GUID_ContainerFormatDds {
         Ok(plain(decode_dds(b).map_err(wicerr)?.into_iter().map(Source::from).collect()))
-    } else if container == GUID_ContainerFormatWmp {
-        let image = decode_jxr(b).map_err(wicerr)?;
-        let format = guid_from_str(&image.guid());
-        Ok(one(Source { format, width: image.width, height: image.height, stride: image.stride, pixels: image.pixels, palette: Vec::new(), dpi: (0.0, 0.0) }, None))
     } else {
+        // JPEG-XR (WMP) decode is gated on the `jxr` feature; without it the container is
+        // unrecognised and reports codec-not-installed.
+        #[cfg(feature = "jxr")]
+        if container == GUID_ContainerFormatWmp {
+            let image = decode_jxr(b).map_err(wicerr)?;
+            let format = guid_from_str(&image.guid());
+            return Ok(one(Source { format, width: image.width, height: image.height, stride: image.stride, pixels: image.pixels, palette: Vec::new(), dpi: (0.0, 0.0) }, None));
+        }
         Err(e(WINCODEC_ERR_COMPONENTNOTFOUND))
     }
 }

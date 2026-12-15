@@ -83,6 +83,11 @@ pub struct Definition {
     pub neutral: bool,
 }
 
+/// Recognised font-tool functions ([`super::state::Retained::known_functions`]).
+pub(crate) const KNOWN_GUARD22: u8 = 1;
+pub(crate) const KNOWN_GUARD24: u8 = 2;
+pub(crate) const KNOWN_FLAG8: u8 = 4;
+
 /// Whether an fpgm function body is one of the MPPEM-gated SHPIX pixel-snap idioms DirectWrite adds to
 /// its sub-pixel suppression list (an FDEF, matched by exact bytecode). Pattern A is
 /// `MPPEM EQ IF SHPIX ELSE POP POP EIF`; pattern B is `MPPEM GTEQ SWAP MPPEM LTEQ AND IF SHPIX …` (the
@@ -104,6 +109,8 @@ struct CallRecord {
     def_start: u32,
     neutral: bool,
     saved_cutin: Option<i32>,
+    /// A storage slot this call reads as 0, and the value it gets back on return.
+    saved_storage: Option<(usize, i32)>,
 }
 
 pub struct Engine<'a> {
@@ -118,6 +125,8 @@ pub struct Engine<'a> {
     pub can_define: bool,
     bytecode: [&'a [u8]; 3],
     current: u8,
+    /// The program [`Self::run_program`] runs, whichever program's function is executing.
+    running: u8,
     decoder: Decoder<'a>,
     call_stack: Vec<CallRecord>,
     instr_count: u64,
@@ -126,7 +135,8 @@ pub struct Engine<'a> {
     neutral_depth: u32,
     /// Which axes' `IUP[]` have run this program — native's IUP-ran flags (bit 0 = x, bit 1 = y), set at
     /// the end of the IUP handler. Under sub-pixel positioning a post-IUP `DELTAP`
-    /// on that axis is suppressed (see `deltap_allowed` / the delta engine).
+    /// on that axis is suppressed (see `deltap_allowed` / the delta engine). Bit 3 is set when `RS` reads the
+    /// storage-8 flag as 0 ([`Self::op_rs`]); with all three, `MD` reports a one-pixel distance as 65 ([`Self::op_md`]).
     iup_axes: u8,
 }
 
@@ -152,6 +162,7 @@ impl<'a> Engine<'a> {
             can_define: true,
             bytecode: [fpgm, prep, &[]],
             current: 0,
+            running: 0,
             decoder: Decoder::new(fpgm, 0),
             call_stack: Vec::new(),
             instr_count: 0,
@@ -165,6 +176,7 @@ impl<'a> Engine<'a> {
     pub fn run_program(&mut self, program: u8, glyph_code: &'a [u8]) -> R {
         self.bytecode[2] = glyph_code;
         self.current = program;
+        self.running = program;
         self.decoder = Decoder::new(self.bytecode[program as usize], 0);
         self.call_stack.clear();
         self.stack.clear();
@@ -248,6 +260,7 @@ impl<'a> Engine<'a> {
             def_start: def.start,
             neutral: def.neutral,
             saved_cutin: None,
+            saved_storage: None,
         });
         if def.neutral {
             self.neutral_depth += 1;
@@ -266,6 +279,11 @@ impl<'a> Engine<'a> {
         } else {
             if let Some(cutin) = rec.saved_cutin {
                 self.gs.ret.control_value_cutin = cutin;
+            }
+            if let Some((i, v)) = rec.saved_storage {
+                if let Some(s) = self.storage.get_mut(i) {
+                    *s = v;
+                }
             }
             if rec.neutral {
                 self.neutral_depth = self.neutral_depth.saturating_sub(1);
@@ -310,11 +328,24 @@ impl<'a> Engine<'a> {
                 .get(self.current as usize)
                 .and_then(|c| c.get(start..))
                 .is_some_and(is_snap_function);
-        // Native's FDEF/CALL handling (compatibility bit 0x800).
-        if !instruction && key == 58
-            && self.bytecode[self.current as usize][start..].starts_with(&[0x20, 0x20, 0xb0, 0x01, 0x60, 0x46, 0xb0, 0x40, 0x23, 0x42])
-        {
-            self.gs.ret.slope_function = true;
+        // DirectWrite also recognises four common font-tool functions by their opening bytes and, under sub-pixel
+        // positioning, overrides what they read (see `op_call` and `op_rs`): function 58's slope cut-in, a
+        // storage-22 guard in functions 64-66, a storage-24 guard in functions 0-2, 4, 7 and 8 (after an x-axis
+        // SVTCA, with or without RTG), and the storage-8 flag function 0 sets.
+        if !instruction {
+            let code = &self.bytecode[self.current as usize][start..];
+            let ret = &mut self.gs.ret;
+            match key {
+                58 if code.starts_with(&[0x20, 0x20, 0xb0, 0x01, 0x60, 0x46, 0xb0, 0x40, 0x23, 0x42]) => ret.slope_function = true,
+                64..=66 if code.starts_with(&[0xb0, 0x16, 0x43, 0x58]) => ret.known_functions |= KNOWN_GUARD22,
+                0..=2 | 4 | 7 | 8 if code.starts_with(&[0x01, 0xb0, 0x18, 0x43, 0x58]) || code.starts_with(&[0x01, 0x18, 0xb0, 0x18, 0x43, 0x58]) => {
+                    ret.known_functions |= KNOWN_GUARD24
+                }
+                _ => {}
+            }
+            if key == 0 && code.starts_with(&[0x45, 0x23, 0x46, 0x60, 0x20, 0xb0, 0x26]) {
+                ret.known_functions |= KNOWN_FLAG8;
+            }
         }
         let def = Definition { program: self.current, start: start as u32, key, active: true, neutral };
         let defs = if instruction { &mut self.instructions } else { &mut self.functions };
@@ -441,7 +472,7 @@ impl<'a> Engine<'a> {
             0x60 => self.binary(|a, b| a.wrapping_add(b)),
             0x61 => self.binary(|a, b| a.wrapping_sub(b)),
             0x62 => self.op_div(),
-            0x63 => self.binary(|a, b| math::mul_div(a, b, 64)),
+            0x63 => self.binary(math::tt_mul),
             0x64 => self.unary(|a| a.wrapping_abs()),
             0x65 => self.unary(|a| a.wrapping_neg()),
             0x66 => self.unary(math::floor),
@@ -607,11 +638,17 @@ impl<'a> Engine<'a> {
         if value != 0 && value != flag {
             return Ok(());
         }
-        // Only the control-value program may set the persistent flags; the classic
-        // rasterizer has no glyph-level backward-compatibility toggle.
-        if self.current == 1 {
+        // Only the control-value program may set the persistent flags, a function it calls included; the classic
+        // rasterizer has no glyph-level backward-compatibility toggle (VM: Mongolian Baiti's prep calls a function that
+        // inhibits the glyph programs below 20 ppem, and its outline at 12 ppem is the scaled one).
+        if self.running == 1 {
             self.gs.ret.instruct_control &= !(flag as u8);
             self.gs.ret.instruct_control |= value as u8;
+            // Selector 3 switches the prep's rounding on the subpixel axis to the 1/16-px bank from here on, under the
+            // vectors already set (VM scaler capture of Malgun Gothic Semilight's prep, a quarter-turned GDI-natural
+            // pass: its function 84 asks GETINFO for compatible widths, the prep then sets selector 3 after its last
+            // SVTCA, and every y CVT it rounds afterwards lands on the 1/16-px bank, 'g' native-exact; r43 43064).
+            self.gs.update_projection();
         }
         Ok(())
     }
@@ -750,19 +787,11 @@ impl<'a> Engine<'a> {
 
     fn op_rs(&mut self) -> R {
         let i = self.pop_usize()?;
-        // DirectWrite neutralises the font's "curve grid-fit" storage flag under subpixel hinting, so the
-        // glyph program's full-x-grid-fit of curve points (the fpgm `ALIGNRP` block gated on that flag) is
-        // skipped and the curve stays on the sub-pixel grid. The RS instruction does this for
-        // **storage[8]** (Arial's flag index; gate `g448&1 && !(g136&4) && g450&0x400`, disasm `cmp eax,8`;
-        // proven via native's glyph-step dump on Arial 'u'). The Comic Sans / Courier New / Times / Georgia family
-        // carries the same flag at **storage[22]**: prep writes storage[22]=1 (fpgm ip1437, in both native
-        // and us), but native's acute-accent fpgm function (fn65) reads it as 0 under subpixel and skips its
-        // ALIGNRP block, so the 'e'-acute accent stays on anchor (ours entered it → accent 1px off). The
-        // index-22 zeroing is NOT in the RS handler (which is index-8 only) — it is behaviour-matched:
-        // the storage-reset oracle (zero storage[22] ⇒ all six é scenes 155/187/251/283/299/539 pass) plus a
-        // full-suite 0-regression pin storage[22] as this family's curve flag. Same subpixel gate as 8.
+        // Under sub-pixel positioning, a font whose function 0 is the recognised flag function reads its storage-8
+        // flag as 0, so the glyph program's whole-pixel grid-fit of curve points is skipped (VM: Arial 'u').
         let g = &self.gs.ret.getinfo;
-        let v = if (i == 8 || i == 22) && g.subpixel_hinting && self.gs.ret.instruct_control & 4 == 0 {
+        let v = if i == 8 && self.gs.ret.known_functions & KNOWN_FLAG8 != 0 && g.subpixel_hinting && self.gs.ret.instruct_control & 4 == 0 {
+            self.iup_axes |= 8;
             0
         } else {
             self.storage.get(i).copied().unwrap_or(0)
@@ -879,13 +908,17 @@ impl<'a> Engine<'a> {
             return self.push(0);
         }
         let d = if op & 1 != 0 {
-            self.gs.project(self.gs.zone(self.gs.zp0).point(p2), self.gs.zone(self.gs.zp1).point(p1))
-        } else if self.gs.zp0.is_twilight() || self.gs.zp1.is_twilight() {
+            // After both IUPs, once RS has read the storage-8 flag as 0, a distance of exactly one pixel in the fitted
+            // outline measures 65, so a font's post-IUP "one pixel apart" test fails (itrp_MD; VM: Times New Roman 'P' at
+            // 9 ppem GDI-natural, whose MD/EQ test skips two ALIGNRPs onto the stem, r47 47926).
+            let d = self.gs.project(self.gs.zone(self.gs.zp0).point(p2), self.gs.zone(self.gs.zp1).point(p1));
+            if self.iup_axes & 0xb == 0xb && d == 64 { 65 } else { d }
+        } else if self.gs.zp0.is_twilight() || self.gs.zp1.is_twilight() || self.gs.child_scaled {
             self.gs.dual_project(self.gs.zone(self.gs.zp0).original(p2), self.gs.zone(self.gs.zp1).original(p1))
         } else {
             let (a, b) = (self.gs.zone(self.gs.zp0).unscaled(p2), self.gs.zone(self.gs.zp1).unscaled(p1));
             if self.gs.ret.square() || self.gs.is_composite {
-                math::fixmul(self.gs.dual_project(a, b), self.gs.unscaled_to_pixels())
+                math::scale(self.gs.dual_project(a, b), self.gs.unscaled_to_pixels())
             } else {
                 self.fu_distance(a, b)
             }
@@ -965,6 +998,21 @@ impl<'a> Engine<'a> {
     fn op_call(&mut self) -> R {
         let f = self.pop()?;
         self.do_call(f, 1, false)?;
+        // A recognised guard function reads its storage flag as 0 for the call, so its pixel-snap body is skipped
+        // (VM: Impact, whose function 66 is not one of them, keeps its flag; its GDI-natural 'A', 'V' and 'W'
+        // advance 13, 14 and 21 px at ppem 26).
+        let subpixel = self.gs.ret.getinfo.subpixel_hinting && self.gs.ret.instruct_control & 4 == 0;
+        let guard = match f {
+            64..=66 if self.gs.ret.known_functions & KNOWN_GUARD22 != 0 => Some(22),
+            0..=2 | 4 | 7 | 8 if self.gs.ret.known_functions & KNOWN_GUARD24 != 0 => Some(24),
+            _ => None,
+        };
+        if let Some(i) = guard.filter(|_| subpixel) {
+            if let Some(v) = self.storage.get(i).copied() {
+                self.call_stack.last_mut().unwrap().saved_storage = Some((i, v));
+                self.storage[i] = 0;
+            }
+        }
         if f == 58 && self.gs.ret.slope_function && self.gs.ret.getinfo.subpixel_hinting
             && self.gs.ret.instruct_control & 4 == 0
         {
@@ -1030,7 +1078,18 @@ impl<'a> Engine<'a> {
         if c >= self.gs.zone(self.gs.zp2).contours.len() {
             return Ok(());
         }
-        let (zone, pi, dx, dy) = self.gs.point_displacement(op);
+        let (zone, pi, mut dx, dy) = self.gs.point_displacement(op);
+        // GDI-classic render pass: native's SHC runs the phase-control pass first when it has not run yet and
+        // the reference is a glyph-zone point, and then shifts by the reference's phase shift on top of its
+        // pre-phase displacement (VM phase dump, Times New Roman 'э' at ppem 23: the composite program MIRPs
+        // point 22 off the advance phantom, then SHCs its contour by 22's motion: the phase runs there, so
+        // point 22 takes +8 and every other point 2 + 8).
+        let g = &self.gs.ret.getinfo;
+        if !zone.is_twilight() && self.gs.gdi_overscale && self.gs.is_glyph && g.subpixel_hinting && g.compatible_width
+            && !g.vertical_lcd && !self.gs.phase_done
+        {
+            dx = dx.wrapping_add(self.phase_control().get(pi).copied().unwrap_or(0));
+        }
         let z = self.gs.zone(self.gs.zp2);
         let start = if c != 0 { z.contour(c - 1) as usize + 1 } else { 0 };
         let end = if self.gs.zp2.is_twilight() { z.len() } else { z.contour(c) as usize + 1 };
@@ -1079,23 +1138,29 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
-    /// In a neutralised snap function, whether a SHPIX may move `p`: only a pure non-subpixel-axis
-    /// shift of a point already touched on that axis (vertical LCD → x on an x-touched point, else y
-    /// on a y-touched point), matching the common SHP handler's gate. Outside subpixel hinting (or
-    /// with INSTCTRL bit 2 set) the shift is never gated. Native's CALL handler applies
-    /// the same suppression in compatible-width rendering.
+    /// In a neutralised snap function, whether a SHPIX may move `p`: only under a projection vector on the
+    /// non-subpixel axis, for a point already touched on that axis (vertical LCD → x on an x-touched point,
+    /// else y on a y-touched point), matching the common SHP handler's gate, which reads the projection vector,
+    /// not the freedom vector (Georgia Italic's '4' quarter-turned at ppem 18: its snap function shifts point 12
+    /// along x under a diagonal projection, and native leaves it; r43 43333). Outside subpixel hinting (or with
+    /// INSTCTRL bit 2 set) the shift is never gated. Native's CALL handler applies the same suppression in
+    /// compatible-width rendering.
     fn shpix_axis_allowed(&self, p: usize) -> bool {
         const ONE: i32 = 0x4000;
         let g = &self.gs.ret.getinfo;
         if !g.subpixel_hinting || (self.gs.ret.instruct_control & 4) != 0 {
             return true;
         }
-        let (fx, fy) = (self.gs.free.x, self.gs.free.y);
+        let (fx, fy) = (self.gs.proj.x, self.gs.proj.y);
         let z = self.gs.zone(self.gs.zp2);
+        // A composite's own program shifts along the non-subpixel axis whether or not the point is touched, as its
+        // deltas do (VM: Courier New Bold's 'ﺒ' at ppem 11, its program's size-range snap shifting the dot's point 26
+        // up a pixel on the freshly merged, untouched points; r45 45007).
+        let composite = self.gs.is_composite;
         if g.vertical_lcd {
-            fx == ONE && fy == 0 && self.iup_axes & 1 == 0 && z.is_touched(p, CoordAxis::X)
+            fx == ONE && fy == 0 && (composite || (self.iup_axes & 1 == 0 && z.is_touched(p, CoordAxis::X)))
         } else {
-            fy == ONE && fx == 0 && self.iup_axes & 2 == 0 && z.is_touched(p, CoordAxis::Y)
+            fy == ONE && fx == 0 && (composite || (self.iup_axes & 2 == 0 && z.is_touched(p, CoordAxis::Y)))
         }
     }
     fn op_msirp(&mut self, op: u8) -> R {
@@ -1105,9 +1170,15 @@ impl<'a> Engine<'a> {
             return Ok(());
         }
         if self.gs.zp1.is_twilight() {
+            // Native/FreeType Ins_MSIRP twilight branch seeds the point's ORIGINAL (not cur) from rp0's
+            // original (`zp1.org[p] = zp0.org[rp0]`), moves the original along the freedom vector, then copies
+            // original->cur. Seeding cur instead left the point's stale original in place, so a twilight point
+            // reused across stems kept an earlier reference's off-axis coordinate — in Arial italic's non-square
+            // (stretched) stem dance point 2 stuck at the cap-height anchor (y=733) instead of rp0's mid anchor
+            // (y=501), flattening the stem and under-stretching every stem glyph's x on a non-uniform transform.
             let base = self.gs.zone(self.gs.zp0).original(self.gs.rp0);
-            if let Some(cur) = self.gs.zone_mut(self.gs.zp1).cur.get_mut(p) {
-                *cur = base;
+            if let Some(orig) = self.gs.zone_mut(self.gs.zp1).original.get_mut(p) {
+                *orig = base;
             }
             self.gs.move_original(self.gs.zp1, p, distance);
             let orig = self.gs.zone(self.gs.zp1).original(p);
@@ -1192,7 +1263,7 @@ impl<'a> Engine<'a> {
             }
             return Ok(());
         }
-        let mut orig = if self.gs.zp0.is_twilight() || self.gs.zp1.is_twilight() {
+        let mut orig = if self.gs.zp0.is_twilight() || self.gs.zp1.is_twilight() || self.gs.child_scaled {
             self.gs.dual_project(self.gs.zone(self.gs.zp1).original(p), self.gs.zone(self.gs.zp0).original(self.gs.rp0))
         } else {
             let v1 = self.gs.zone(self.gs.zp1).unscaled(p);
@@ -1323,7 +1394,7 @@ impl<'a> Engine<'a> {
         if !self.gs.in_bounds(&[(self.gs.zp0, self.gs.rp1), (self.gs.zp1, self.gs.rp2)]) {
             return Ok(());
         }
-        let twilight = self.gs.zp0.is_twilight() || self.gs.zp1.is_twilight() || self.gs.zp2.is_twilight();
+        let twilight = self.gs.zp0.is_twilight() || self.gs.zp1.is_twilight() || self.gs.zp2.is_twilight() || self.gs.child_scaled;
         let orus_base = if twilight {
             self.gs.zone(self.gs.zp0).original(self.gs.rp1)
         } else {
@@ -1341,10 +1412,12 @@ impl<'a> Engine<'a> {
             if !self.gs.in_bounds(&[(self.gs.zp2, p)]) {
                 continue;
             }
+            // The reference span uses the dual vector, but each point's original offset uses
+            // the current projection vector. They differ after a diagonal stem moves.
             let orig = if twilight {
-                self.gs.dual_project(self.gs.zone(self.gs.zp2).original(p), orus_base)
+                self.gs.project(self.gs.zone(self.gs.zp2).original(p), orus_base)
             } else {
-                self.gs.dual_project(self.gs.zone(self.gs.zp2).unscaled(p), orus_base)
+                self.gs.project(self.gs.zone(self.gs.zp2).unscaled(p), orus_base)
             };
             let cur = self.gs.project(self.gs.zone(self.gs.zp2).point(p), cur_base);
             let new = if orig != 0 {
@@ -1378,7 +1451,8 @@ impl<'a> Engine<'a> {
         {
             self.phase_control();
         }
-        self.gs.zone_mut(ZonePointer::Glyph).iup(axis);
+        let scaled_refs = self.gs.child_scaled;
+        self.gs.zone_mut(ZonePointer::Glyph).iup(axis, scaled_refs);
         // Native's IUP handler tail sets the touch flags `((op&1)==0)+1` — bit 0 after IUP[x], bit 1
         // after IUP[y]. Marks completed axes for SHPIX/DELTAP suppression.
         self.iup_axes |= if axis == CoordAxis::X { 1 } else { 2 };
@@ -1386,34 +1460,37 @@ impl<'a> Engine<'a> {
     }
 
     /// Native's phase-control pass on the glyph zone, once per glyph program: the GDI-classic x-overscale
-    /// squeeze. Native runs it at the top of the subpixel `IUP[x]`, or — when the program never reaches one
-    /// — at the end of the glyph program (GDI-classic render pass only), see [`Self::finish_glyph`].
-    fn phase_control(&mut self) {
+    /// squeeze. Native runs it at the top of the subpixel `IUP[x]`, at an SHC off a glyph-zone reference, or —
+    /// when the program reaches neither — at the end of the glyph program (GDI-classic render pass only), see
+    /// [`Self::finish_glyph`]. Returns each point's phase shift.
+    fn phase_control(&mut self) -> Vec<i32> {
         self.gs.phase_done = true;
         let z = &self.gs.zones[1];
         let last = *z.contours.last().unwrap_or(&0) as i32;
         let mut x: Vec<i32> = z.cur.iter().map(|p| p.x).collect();
         let org_x: Vec<i32> = z.original.iter().map(|p| p.x).collect();
-        overscale::execute_phase_control(&mut x, &org_x, &mut self.gs.links, self.gs.overscale, last);
+        let shift = overscale::execute_phase_control(&mut x, &org_x, &mut self.gs.links, self.gs.overscale, last);
         for (p, &nx) in self.gs.zones[1].cur.iter_mut().zip(&x) {
             p.x = nx;
         }
+        shift
     }
 
     /// End of the glyph program (native's interpreter tail): a GDI-classic render pass whose program had
-    /// no subpixel `IUP[x]` (e.g. Segoe UI Bold 'A') still gets the phase-control squeeze here.
-    // ponytail: native SHC also runs it early (reference point in the glyph zone) and adds the
-    // reference's phase shift to the SHC amount; port that when a seed needs it.
+    /// no subpixel `IUP[x]` (e.g. Segoe UI Bold 'A') still gets the phase-control squeeze here. A vertical-LCD pass has
+    /// no x squeeze, as at its `IUP[x]` (VM scaler capture, Arial GDI classic turned a quarter at 12 and 20.5 px: 'A' 7 and
+    /// 13 px across, the squeezed outline's 6 and 12).
     pub(super) fn finish_glyph(&mut self) {
         let g = &self.gs.ret.getinfo;
-        if self.gs.gdi_overscale && g.subpixel_hinting && g.compatible_width && !self.gs.phase_done {
+        if self.gs.gdi_overscale && g.subpixel_hinting && g.compatible_width && !g.vertical_lcd && !self.gs.phase_done {
             self.phase_control();
         }
     }
 
     /// GDI-classic x-overscale link building (native's GDI-classic link-build gate): active only
     /// in the glyph program, GDI-classic mode, with a projection other than the exact positive
-    /// non-subpixel axis and the moved point in the glyph zone.
+    /// non-subpixel axis and the moved point in the glyph zone. A composite's own program builds them too
+    /// (VM phase dump, Times New Roman 'э': MIRP links point 22 to the advance phantom).
     fn gdi_link_active(&self, zp: ZonePointer) -> bool {
         // Native's SPVTL handler, the diagonal-projection slot: diagonal projections also build
         // links; only the exact positive non-subpixel axis disables the gate.

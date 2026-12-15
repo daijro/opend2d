@@ -137,24 +137,30 @@ fn embold_point(pts: &mut [Pt], i: usize, iend: usize, prev: (i32, i32), next: (
     for p in pts.iter_mut().take(iend + 1).skip(i) { p.x = newx; p.y = newy; }
 }
 
-/// The grayscale-embolden driver over one contour (points in 26.6).
-fn embold_contour(pts: &mut Vec<Pt>, bold_xp: i32, bold_xn: i32, bold_yp: i32, bold_yn: i32, flip: bool) {
+/// Native's embolden walk over one contour: a run of coincident consecutive points moves as one point,
+/// between the point before the run and the point after it. The first run's prev is the contour's last
+/// point and the last run's next its first, taken as they are: the walk never skips a coincident point
+/// across the wrap (VM: Malgun Gothic 'р' at 1.5 px, whose hinted closing point lands on its first, moves
+/// the first point the whole bold pixel and leaves the closing one). Yields `(first, last, prev, next)`.
+pub(super) fn point_runs(pts: &[(i32, i32)]) -> Vec<(usize, usize, (i32, i32), (i32, i32))> {
     let n = pts.len();
-    if n < 3 { return; }
-    let orig: Vec<Pt> = pts.clone();
+    let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
-        let cur = orig[i];
-        let prev = (1..n).map(|k| orig[(i + n - k) % n]).find(|p| p.x != cur.x || p.y != cur.y);
-        let mut iend = i;
-        let next = (1..n).find_map(|k| {
-            let p = orig[(i + k) % n];
-            if p.x != cur.x || p.y != cur.y { iend = i + k - 1; Some(p) } else { None }
-        });
-        let (Some(prev), Some(next)) = (prev, next) else { i = iend + 1; continue };
-        let iend = iend.min(n - 1);
-        embold_point(pts, i, iend, (prev.x, prev.y), (next.x, next.y), bold_xp, bold_xn, bold_yp, bold_yn, flip);
-        i = iend + 1;
+        let mut end = i;
+        while end + 1 < n && pts[end + 1] == pts[i] { end += 1; }
+        runs.push((i, end, pts[if i == 0 { n - 1 } else { i - 1 }], pts[if end + 1 == n { 0 } else { end + 1 }]));
+        i = end + 1;
+    }
+    runs
+}
+
+/// The grayscale-embolden driver over one contour (points in 26.6).
+fn embold_contour(pts: &mut [Pt], bold_xp: i32, bold_xn: i32, bold_yp: i32, bold_yn: i32, flip: bool) {
+    if pts.len() < 3 { return; }
+    let orig: Vec<(i32, i32)> = pts.iter().map(|p| (p.x, p.y)).collect();
+    for (i, iend, prev, next) in point_runs(&orig) {
+        embold_point(pts, i, iend, prev, next, bold_xp, bold_xn, bold_yp, bold_yn, flip);
     }
 }
 
@@ -267,13 +273,24 @@ impl skrifa::outline::OutlinePen for Collect {
     fn close(&mut self) {}
 }
 
+/// A TrueType glyph's raw points in design units: positions, on-curve flags and contour end indices.
+pub type RawGlyph = (Vec<[f64; 2]>, Vec<bool>, Vec<usize>);
+
 /// Draw `glyph`'s design-unit outline into `pen`, emboldened for a bold simulation as GetGlyphRunOutline
-/// returns it (the strength at ppem = upem, so constant in design units).
-pub fn draw_bold(glyph: &skrifa::outline::OutlineGlyph, upem: i32, pen: &mut impl skrifa::outline::OutlinePen) -> Result<(), skrifa::outline::DrawError> {
+/// returns it (the strength at ppem = upem, so constant in design units). `raw` is the glyph's TrueType point
+/// list, which native embolds as it stands, in its own y-up 26.6 frame exactly as the hinted device path does
+/// ([`apply_26dot6`]), placing the implied on-curve midpoints only afterwards, between the emboldened controls
+/// (VM: the scaler's embolden of cold Tahoma bold 'BOg', input and output points, 146 of 146 exact).
+/// `None` (CFF, a variable instance) embolds skrifa's expanded outline.
+pub fn draw_bold(glyph: &skrifa::outline::OutlineGlyph, upem: i32, raw: Option<&RawGlyph>, pen: &mut impl skrifa::outline::OutlinePen) -> Result<(), skrifa::outline::DrawError> {
     use skrifa::instance::{LocationRef, Size};
+    let (bx, by) = strength(upem);
+    if let Some(raw) = raw {
+        draw_points(raw, Some((bx, by)), false, pen);
+        return Ok(());
+    }
     let mut col = Collect::default();
     glyph.draw(skrifa::outline::DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut col)?;
-    let (bx, by) = strength(upem);
     apply(&mut col.contours, bx, by);
     let du = |v: i32| v as f32 / 64.0;
     for c in &col.contours {
@@ -295,6 +312,94 @@ pub fn draw_bold(glyph: &skrifa::outline::OutlineGlyph, upem: i32, pen: &mut imp
         pen.close();
     }
     Ok(())
+}
+
+/// A raw glyph's contours as 26.6 design-unit points.
+fn raw_contours((pts, on, ends): &RawGlyph) -> Vec<Vec<Pt>> {
+    let mut contours = Vec::new();
+    let mut s0 = 0usize;
+    for &e in ends {
+        if e >= s0 && e < pts.len() {
+            contours.push((s0..=e).map(|i| Pt { x: (pts[i][0] * 64.0).round() as i32, y: (pts[i][1] * 64.0).round() as i32, on: on[i] }).collect());
+        }
+        s0 = e + 1;
+    }
+    contours
+}
+
+/// Draw a TrueType point list into `pen` as the scaler outlines it in 26.6 design units: emboldened by `bold`
+/// (`(bold_x, bold_y)`, [`apply_26dot6`]), then slanted for the oblique simulation with its 16.16 shear rounded per
+/// point (`x += (y·22272 + 0x8000) >> 16`, VM sb40: Leelawadee UI bold and oblique, every point of GetGlyphRunOutline;
+/// the float slant drifts up to 1/128 unit), the implied midpoints placed between the controls last.
+pub fn draw_points(raw: &RawGlyph, bold: Option<(i32, i32)>, oblique: bool, pen: &mut impl skrifa::outline::OutlinePen) {
+    let mut contours = raw_contours(raw);
+    if let Some((bx, by)) = bold {
+        apply_26dot6(&mut contours, bx, by);
+    }
+    if oblique {
+        for p in contours.iter_mut().flatten() {
+            // The 16.16 shear product rounds half away from zero (VM: GetGlyphRunOutline of Segoe UI 't' oblique at em
+            // 1200, r25 30289: -478.5 units to -479, 217.5 to 218).
+            let v = p.y as i64 * 22272;
+            p.x += (v.signum() * ((v.abs() + 0x8000) >> 16)) as i32;
+        }
+    }
+    for c in &contours {
+        emit_quadratic(c, pen);
+    }
+}
+
+/// [`draw_points`] for an upright glyph of a vertical run under the oblique simulation, sideways to DirectWrite: the
+/// scaler slants its y by its x, the 16.16 entry −22272 (m10 −= k·m11), each product rounded half away from zero in 26.6
+/// (dwrite reading: the outline the scaler streams for a sideways oblique glyph; r43 43754).
+pub fn draw_points_sideways(raw: &RawGlyph, bold: Option<(i32, i32)>, pen: &mut impl skrifa::outline::OutlinePen) {
+    let mut contours = raw_contours(raw);
+    if let Some((bx, by)) = bold {
+        apply_26dot6(&mut contours, bx, by);
+    }
+    for p in contours.iter_mut().flatten() {
+        let v = p.x as i64 * 22272;
+        p.y -= (v.signum() * ((v.abs() + 0x8000) >> 16)) as i32;
+    }
+    for c in &contours {
+        emit_quadratic(c, pen);
+    }
+}
+
+/// One contour of TrueType points in 26.6 design units into `pen`: lines between on-curve points, a quadratic per
+/// off-curve control, ending at the next on-curve point or at the implied midpoint of two consecutive controls.
+fn emit_quadratic(c: &[Pt], pen: &mut impl skrifa::outline::OutlinePen) {
+    let n = c.len();
+    // A one-point contour is not in DirectWrite's outline (see `OutlineBuilder::flush`).
+    if n < 2 {
+        return;
+    }
+    let f = |v: i32| v as f32 / 64.0;
+    let mid = |a: Pt, b: Pt| ((a.x + b.x) as f32 / 128.0, (a.y + b.y) as f32 / 128.0);
+    let first_on = (0..n).find(|&i| c[i].on);
+    let (start, begin, count) = match first_on {
+        Some(i) => ((f(c[i].x), f(c[i].y)), i + 1, n - 1),
+        None => (mid(c[n - 1], c[0]), 0, n),
+    };
+    pen.move_to(start.0, start.1);
+    let mut k = 0;
+    while k < count {
+        let p = c[(begin + k) % n];
+        if p.on {
+            pen.line_to(f(p.x), f(p.y));
+            k += 1;
+            continue;
+        }
+        let (end, step) = if k + 1 < count {
+            let q = c[(begin + k + 1) % n];
+            if q.on { ((f(q.x), f(q.y)), 2) } else { (mid(p, q), 1) }
+        } else {
+            (start, 1)
+        };
+        pen.quad_to(f(p.x), f(p.y), end.0, end.1);
+        k += step;
+    }
+    pen.close();
 }
 
 /// A pen that shears design-unit points by `k` (x += k·y, font y up) before passing them on: the
@@ -321,12 +426,78 @@ impl<P: skrifa::outline::OutlinePen> skrifa::outline::OutlinePen for Shear<'_, P
     }
 }
 
+/// [`Shear`]'s sideways counterpart: y slanted by x, `y − k·x`.
+pub struct ShearY<'a, P: skrifa::outline::OutlinePen> {
+    pub inner: &'a mut P,
+    pub k: f32,
+}
+impl<P: skrifa::outline::OutlinePen> skrifa::outline::OutlinePen for ShearY<'_, P> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.inner.move_to(x, y - self.k * x);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.inner.line_to(x, y - self.k * x);
+    }
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.inner.quad_to(cx, cy - self.k * cx, x, y - self.k * x);
+    }
+    fn curve_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+        self.inner.curve_to(ax, ay - self.k * ax, bx, by - self.k * bx, x, y - self.k * x);
+    }
+    fn close(&mut self) {
+        self.inner.close();
+    }
+}
+
 #[cfg(test)]
 mod embold_tests {
     use super::*;
     use skrifa::instance::{LocationRef, Size};
     use skrifa::outline::DrawSettings;
     use skrifa::{FontRef, MetadataProvider};
+
+    /// The oblique slant rounds each 26.6 point's 16.16 shear half away from zero (VM sb40, sb50).
+    #[test]
+    fn oblique_slant_rounds_each_point_half_away_from_zero() {
+        #[derive(Default)]
+        struct Rec(Vec<[f32; 2]>);
+        impl skrifa::outline::OutlinePen for Rec {
+            fn move_to(&mut self, x: f32, y: f32) { self.0.push([x, y]); }
+            fn line_to(&mut self, x: f32, y: f32) { self.0.push([x, y]); }
+            fn quad_to(&mut self, _: f32, _: f32, x: f32, y: f32) { self.0.push([x, y]); }
+            fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+            fn close(&mut self) {}
+        }
+        let raw: RawGlyph = (vec![[864.0, 47.0], [746.0, -24.0], [584.0, -22.0]], vec![true, true, true], vec![2]);
+        let mut r = Rec::default();
+        draw_points(&raw, None, true, &mut r);
+        // 47·64·22272 / 2^16 = 1021.97 -> 1022; -24·64 gives -522 exactly; -22·64 gives the tie -478.5 -> -479.
+        assert_eq!(r.0, vec![[(864.0 * 64.0 + 1022.0) / 64.0, 47.0], [(746.0 * 64.0 - 522.0) / 64.0, -24.0], [(584.0 * 64.0 - 479.0) / 64.0, -22.0]]);
+    }
+
+    /// Two off-curve controls in a row end their quadratic at the implied midpoint of the two, half units kept, and a
+    /// contour with no on-curve point starts from the midpoint of its last and first controls.
+    #[test]
+    fn implied_midpoints_come_from_the_controls() {
+        #[derive(Default)]
+        struct Rec(Vec<(char, [f32; 4])>);
+        impl skrifa::outline::OutlinePen for Rec {
+            fn move_to(&mut self, x: f32, y: f32) { self.0.push(('M', [x, y, 0.0, 0.0])); }
+            fn line_to(&mut self, x: f32, y: f32) { self.0.push(('L', [x, y, 0.0, 0.0])); }
+            fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) { self.0.push(('Q', [cx, cy, x, y])); }
+            fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {}
+            fn close(&mut self) { self.0.push(('Z', [0.0; 4])); }
+        }
+        let pt = |x: i32, y: i32, on: bool| Pt { x: x * 64, y: y * 64, on };
+        let mut r = Rec::default();
+        emit_quadratic(&[pt(0, 0, true), pt(10, 0, false), pt(21, 10, false), pt(20, 20, true)], &mut r);
+        assert_eq!(r.0, vec![('M', [0.0, 0.0, 0.0, 0.0]), ('Q', [10.0, 0.0, 15.5, 5.0]), ('Q', [21.0, 10.0, 20.0, 20.0]), ('L', [0.0, 0.0, 0.0, 0.0]), ('Z', [0.0; 4])].into_iter().filter(|s| s.0 != 'L').collect::<Vec<_>>());
+        let mut r = Rec::default();
+        emit_quadratic(&[pt(0, 0, false), pt(10, 0, false), pt(10, 10, false), pt(0, 10, false)], &mut r);
+        assert_eq!(r.0[0], ('M', [0.0, 5.0, 0.0, 0.0]));
+        assert_eq!(r.0.len(), 6, "four quadratics between the controls' midpoints");
+        assert_eq!(r.0[4], ('Q', [0.0, 10.0, 0.0, 5.0]));
+    }
 
     /// VM (Leelawadee UI's .notdef box, bold and oblique simulated, aliased under a shear at 96 ppem): the box grows
     /// two pixels up and right off its baseline. Its 990-unit horizontal edges are past the 32-bit small-path

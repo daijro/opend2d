@@ -116,6 +116,7 @@ fn run_layout(scene: &str, op: usize, font: &Font) -> layout::Layout {
         para: o["para"].as_u64().unwrap_or(0) as u8,
         flow: o["flow"].as_u64().unwrap_or(0) as u8,
         line_spacing: (0, 0.0, 0.0),
+        tab: 0.0,
     };
     let trimming = o["trimming"].as_object().map(|t| layout::Trimming {
         granularity: t["granularity"].as_u64().unwrap() as u8,
@@ -173,7 +174,7 @@ fn run_layout(scene: &str, op: usize, font: &Font) -> layout::Layout {
     let spans = fallback::map_characters(text, locale, |ch| covers(font, ch), |fam, ch| cache.get(fam).is_some_and(|f| covers(f, ch)));
     let font_spans: Vec<FontSpan> = spans
         .iter()
-        .filter_map(|s| s.family.and_then(|f| cache.get(f)).map(|f| FontSpan { start: s.start, end: s.end, font: f, em: None, bold: false }))
+        .filter_map(|s| s.family.and_then(|f| cache.get(f)).map(|f| FontSpan { start: s.start, end: s.end, font: f, em: None, bold: false, oblique: false, fallback: true, typographic_alias: false }))
         .collect();
 
     layout::layout_ex(
@@ -590,7 +591,7 @@ fn gdi_natural_rounds_positioned_advances_to_device_pixels() {
         ("AV ffi Åé", 21.0, vec![12.0, 14.0, 6.0, 6.0, 6.0, 5.0, 6.0, 14.0, 12.0]),
         ("Hamburgefons 1234", 13.0, vec![9.0, 7.0, 11.0, 8.0, 7.0, 4.0, 8.0, 7.0, 5.0, 8.0, 7.0, 7.0, 4.0, 7.0, 7.0, 7.0, 7.0]),
     ] {
-        let format = TextFormat { em, base_rtl: false, align: 0, wrap: 0, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0) };
+        let format = TextFormat { em, base_rtl: false, align: 0, wrap: 0, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0), tab: 0.0 };
         let opts = layout::LayoutOpts { measuring: 2, pixels_per_dip: 1.0, ..Default::default() };
         let output = layout::layout_ex(&font, &format, text, 1000.0, 1000.0, &opts);
         let advances: Vec<f32> = output.runs.iter().filter_map(|r| r.glyph()).flat_map(|r| r.advances.iter().copied()).collect();
@@ -607,7 +608,7 @@ fn gdi_natural_rounds_positioned_advances_to_device_pixels() {
 #[test]
 fn layout_empty_and_trailing_newline() {
     let Some(font) = load_family("Segoe UI") else { return };
-    let fmt = TextFormat { em: 7.767032, base_rtl: false, align: 2, wrap: 0, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0) };
+    let fmt = TextFormat { em: 7.767032, base_rtl: false, align: 2, wrap: 0, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0), tab: 0.0 };
     let opts = layout::LayoutOpts { measuring: 2, pixels_per_dip: 1.0, ..Default::default() };
     let lay = |text: &str| layout::layout_ex(&font, &fmt, text, 74.37126, 24.0, &opts);
 
@@ -638,4 +639,19 @@ fn layout_empty_and_trailing_newline() {
     assert_eq!(o.metrics.line_count, 2);
     assert!(o.lines.iter().all(|l| l.height == 11.0));
     assert_eq!(o.metrics.left, 32.0);
+}
+
+// SetDrawingEffect: a run splits where its drawing effect changes and carries the effect it draws with; an underline
+// spanning two effects draws one line per effect.
+#[test]
+fn drawing_effects_split_runs_and_underlines() {
+    let Some(font) = load_family("Arial") else { return };
+    let fmt = TextFormat { em: 20.0, base_rtl: false, align: 0, wrap: 0, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0), tab: 0.0 };
+    let under = [(0usize, 8usize)];
+    let opts = layout::LayoutOpts { underline: &under, effects: &[(2, 5, 1), (4, 6, 2)], pixels_per_dip: 1.0, ..Default::default() };
+    let lay = layout::layout_ex(&font, &fmt, "abcdefgh", 1000.0, 1000.0, &opts);
+    let runs: Vec<(String, u32)> = lay.runs.iter().filter_map(|r| r.glyph()).map(|g| (g.text.clone(), g.effect)).collect();
+    assert_eq!(runs, [("ab".into(), 0), ("cd".into(), 1), ("ef".into(), 2), ("gh".into(), 0)]);
+    let lines: Vec<u32> = lay.decorations.iter().map(|d| d.effect).collect();
+    assert_eq!(lines, [0, 1, 2, 0]);
 }

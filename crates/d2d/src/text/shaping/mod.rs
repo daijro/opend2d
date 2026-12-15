@@ -9,6 +9,7 @@
 //! does for natural measuring (ideal, fractional advances).
 
 use rustybuzz::ttf_parser;
+pub use rustybuzz::Language;
 
 /// A loaded TrueType/OpenType face. Owns the bytes so a borrowed `rustybuzz::Face` or
 /// `ttf_parser::Face` can be built per use (both borrow the data).
@@ -21,6 +22,8 @@ pub struct Font {
     /// set, the shaper applies the instance's advances/offsets (HVAR, else `gvar` phantoms) so a
     /// variable-font instance lays out with native's instanced metrics, not the default master's.
     vars: Vec<ttf_parser::Variation>,
+    /// The face's simple glyphs for the layout's fast path ([`crate::text::layout::fastpath`]), read once.
+    simple: std::sync::OnceLock<Vec<u32>>,
 }
 
 /// Validate a TrueType Collection header against the data length before handing it to ttf_parser,
@@ -102,7 +105,7 @@ impl Font {
         let vars = vars.iter().map(|&(t, v)| ttf_parser::Variation { axis: ttf_parser::Tag(u32::from_le_bytes(t.to_be_bytes())), value: v }).collect();
         let mut data = data;
         hide_legacy_kern(&mut data, index);
-        Some(Font { data, index, upm, vars })
+        Some(Font { data, index, upm, vars, simple: std::sync::OnceLock::new() })
     }
 
     pub fn hb(&self) -> rustybuzz::Face<'_> {
@@ -126,10 +129,10 @@ impl Font {
         Some(tt.typographic_ascender()? as i32 - tt.typographic_descender()? as i32)
     }
 
-    /// The x of the base's and the mark's anchors (design units) when the face's GPOS attaches `mark` to `base` by a
+    /// The base's and the mark's anchors (design units, x and y) when the face's GPOS attaches `mark` to `base` by a
     /// mark-to-base lookup; `None` when no such lookup covers the pair. Each lookup that takes the mark (its mark
     /// filtering set permitting) replaces the attachment, so the last one decides.
-    pub fn mark_anchors(&self, base: u16, mark: u16) -> Option<(i32, i32)> {
+    pub fn mark_anchors(&self, base: u16, mark: u16) -> Option<([i32; 2], [i32; 2])> {
         use ttf_parser::gpos::PositioningSubtable;
         let tt = self.tt();
         let (gpos, gdef) = (tt.tables().gpos?, tt.tables().gdef);
@@ -141,7 +144,8 @@ impl Font {
                 l.subtables.into_iter::<PositioningSubtable>().find_map(|s| match s {
                     PositioningSubtable::MarkToBase(t) => {
                         let (class, m) = t.marks.get(t.mark_coverage.get(mark)?)?;
-                        Some((t.anchors.get(t.base_coverage.get(base)?, class)?.x as i32, m.x as i32))
+                        let b = t.anchors.get(t.base_coverage.get(base)?, class)?;
+                        Some(([b.x as i32, b.y as i32], [m.x as i32, m.y as i32]))
                     }
                     _ => None,
                 })
@@ -158,6 +162,18 @@ impl Font {
     /// The face index within the font file (non-zero only for a collection).
     pub fn index(&self) -> u32 {
         self.index
+    }
+
+    /// The face's simple glyphs, a bit per glyph ([`crate::text::layout::fastpath::simple_glyphs`]).
+    pub(crate) fn simple_glyphs(&self) -> &[u32] {
+        self.simple.get_or_init(|| crate::text::layout::fastpath::simple_glyphs(&self.tt()))
+    }
+
+    /// Whether the face carries a legacy `kern` table it kerns from: one without GPOS.
+    pub(crate) fn legacy_kern(&self) -> bool {
+        let raw = self.tt();
+        let raw = raw.raw_face();
+        raw.table(ttf_parser::Tag::from_bytes(b"kern")).is_some() && raw.table(ttf_parser::Tag::from_bytes(b"GPOS")).is_none()
     }
 
     pub fn tt(&self) -> ttf_parser::Face<'_> {
@@ -187,6 +203,35 @@ impl Font {
 
     /// Whether `glyph_id` has an outline (a non-empty glyph). Bold simulation emboldens — and so bumps
     /// the advance of — only inked glyphs; an empty glyph (the space) keeps its advance.
+    /// Whether `other` is the same face: the same object, or one loaded on its own from the same file and index at the
+    /// same instance. The file's table directory, which carries every table's checksum, stands for its bytes.
+    pub fn same_face(&self, other: &Font) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        let dir = |d: &[u8]| {
+            let n = d.get(4..6).map_or(0, |b| u16::from_be_bytes([b[0], b[1]]) as usize);
+            d.get(..(12 + 16 * n).min(d.len())).unwrap_or(d).to_vec()
+        };
+        self.index == other.index && self.data.len() == other.data.len() && self.vars == other.vars && dir(&self.data) == dir(&other.data)
+    }
+
+    /// Whether two selected faces belong to one requested family, regardless of style or weight.
+    pub fn same_family(&self, other: &Font) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        let family = |font: &Font| {
+            font.tt().names().into_iter()
+                .find(|name| name.name_id == ttf_parser::name_id::FAMILY && name.is_unicode())
+                .and_then(|name| name.to_string())
+        };
+        match (family(self), family(other)) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+            _ => self.same_face(other),
+        }
+    }
+
     pub fn has_outline(&self, glyph_id: u16) -> bool {
         self.tt().glyph_bounding_box(ttf_parser::GlyphId(glyph_id)).is_some()
     }
@@ -203,6 +248,24 @@ pub struct Glyph {
     pub dy: i32,
 }
 
+/// The shaping language of a locale name (`None` for an empty one), for the font's language-specific forms.
+pub fn language(locale: &str) -> Option<rustybuzz::Language> {
+    locale.parse().ok()
+}
+
+/// The script a run shapes in once a number substitution has put `digit`, a non-European digit, in it: the digit's own
+/// when the run's first character with a script is Latin or there is none, else the run's own (`None`, the shaper's
+/// guess) (VM `GetGlyphs`: Vai digits after 'x ' shape the space by Vai's forms, after Arabic letters by Arabic's; ur-PK
+/// digits after 'x' take the Urdu forms).
+pub fn substituted_script(text: &str, digit: char) -> Option<rustybuzz::Script> {
+    use unicode_script::{Script, UnicodeScript};
+    let run = text.chars().map(|c| c.script()).find(|s| !matches!(s, Script::Common | Script::Inherited | Script::Unknown));
+    if !matches!(run, None | Some(Script::Latin)) {
+        return None;
+    }
+    rustybuzz::Script::from_iso15924_tag(rustybuzz::ttf_parser::Tag::from_bytes_lossy(digit.script().short_name().as_bytes()))
+}
+
 /// Shape one run. `rtl` sets the base direction; `script`/`lang` come from itemization
 /// (None lets HarfBuzz guess, used only for isolated tests). Features are left to the
 /// shaper's defaults, which enable the same ccmp/liga/clig/calt/kern/mark set DirectWrite
@@ -214,6 +277,10 @@ pub fn shape(
     script: Option<rustybuzz::Script>,
     lang: Option<rustybuzz::Language>,
 ) -> Vec<Glyph> {
+    shape_with(font, text, rtl, script, lang, &[])
+}
+
+fn shape_with(font: &Font, text: &str, rtl: bool, script: Option<rustybuzz::Script>, lang: Option<rustybuzz::Language>, features: &[rustybuzz::Feature]) -> Vec<Glyph> {
     let mut buf = rustybuzz::UnicodeBuffer::new();
     buf.push_str(text);
     buf.set_direction(if rtl { rustybuzz::Direction::RightToLeft } else { rustybuzz::Direction::LeftToRight });
@@ -223,7 +290,7 @@ pub fn shape(
     if let Some(l) = lang {
         buf.set_language(l);
     }
-    let out = rustybuzz::shape(&font.hb(), &[], buf);
+    let out = rustybuzz::shape(&font.hb(), features, buf);
     let infos = out.glyph_infos();
     let pos = out.glyph_positions();
     let mut glyphs: Vec<Glyph> = infos
@@ -243,6 +310,120 @@ pub fn shape(
         glyphs.reverse();
     }
     glyphs
+}
+
+/// A mark's attachment in a run's shaped placement: the glyph it hangs from, whether that is a mark (whose own offset
+/// the attachment then carries), the base's and its own anchors in font units (`[base x, base y, mark x, mark y]`), and
+/// whether the advances from that glyph up to the mark enter its offset.
+#[derive(Clone, Copy, Debug)]
+pub struct MarkAttachment {
+    pub base: usize,
+    pub onto_mark: bool,
+    pub anchors: [i32; 4],
+    pub advances: bool,
+}
+
+/// Each glyph of `glyphs` (a run's shaped placement, logical order) whose offset a mark-to-mark or mark-to-base
+/// attachment gives exactly, onto the mark before it (carrying that mark's offset) or the last glyph before it that is
+/// not a mark, with the anchors it took, so a whole-pixel placement can round each anchor apart (VM
+/// `GetGdiCompatibleGlyphPlacements`).
+pub fn mark_anchors(font: &Font, glyphs: &[Glyph]) -> Vec<Option<MarkAttachment>> {
+    use ttf_parser::gdef::GlyphClass;
+    use ttf_parser::gpos::PositioningSubtable as P;
+    use ttf_parser::GlyphId as G;
+    let face = font.hb();
+    let (Some(gpos), gdef) = (face.tables().gpos, face.tables().gdef) else { return vec![None; glyphs.len()] };
+    let is_mark = |g: u16| gdef.is_some_and(|d| d.glyph_class(G(g)) == Some(GlyphClass::Mark));
+    // The anchors of every attachment of `mark` onto `base` the table holds, mark to mark or mark to base.
+    let anchors = |base: u16, mark: u16, onto_mark: bool| {
+        let mut out = Vec::new();
+        for lookup in gpos.lookups {
+            for k in 0..lookup.subtables.len() {
+                let pair = match lookup.subtables.get::<P>(k) {
+                    Some(P::MarkToBase(t)) if !onto_mark => t.mark_coverage.get(G(mark)).zip(t.base_coverage.get(G(base))).and_then(|(m, b)| {
+                        let (class, ma) = t.marks.get(m)?;
+                        let ba = t.anchors.get(b, class)?;
+                        Some([ba.x as i32, ba.y as i32, ma.x as i32, ma.y as i32])
+                    }),
+                    Some(P::MarkToMark(t)) if onto_mark => t.mark1_coverage.get(G(mark)).zip(t.mark2_coverage.get(G(base))).and_then(|(m, b)| {
+                        let (class, ma) = t.marks.get(m)?;
+                        let ba = t.mark2_matrix.get(b, class)?;
+                        Some([ba.x as i32, ba.y as i32, ma.x as i32, ma.y as i32])
+                    }),
+                    _ => None,
+                };
+                out.extend(pair);
+            }
+        }
+        out
+    };
+    glyphs
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            if i == 0 || (g.dx == 0 && g.dy == 0) || !is_mark(g.id) {
+                return None;
+            }
+            let base = (0..i).rev().find(|&j| !is_mark(glyphs[j].id));
+            let candidates = [is_mark(glyphs[i - 1].id).then_some((i - 1, true)), base.map(|j| (j, false))];
+            for (j, onto_mark) in candidates.into_iter().flatten() {
+                let between: i32 = glyphs[j..i].iter().map(|g| g.advance).sum();
+                let (cx, cy) = if onto_mark { (glyphs[j].dx, glyphs[j].dy) } else { (0, 0) };
+                for a in anchors(glyphs[j].id, g.id, onto_mark) {
+                    for advances in [false, true] {
+                        if cx + a[0] - a[2] - if advances { between } else { 0 } == g.dx && cy + a[1] - a[3] == g.dy {
+                            return Some(MarkAttachment { base: j, onto_mark, anchors: a, advances });
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .collect()
+}
+
+/// The placement of `ids`, the glyphs a caller hands for `text`, each with its own advance and the positioning lookups
+/// run over them, not over the glyphs `text` shapes to (VM `GetGlyphPlacements`: Segoe UI 'AVA' handed A T A kerns A
+/// against T, 573 and 456 thousandths of an em, and V A V each pair; Arabic-Indic digits for European ones take their
+/// own advances). `text`'s own glyphs keep their shaped placement; other glyphs are placed by shaping characters the
+/// font maps to them with every substitution feature off, and failing that each keeps the placement `text` gives the
+/// same glyph at its index, or its design advance.
+pub fn position(font: &Font, text: &str, ids: &[u16], rtl: bool, lang: Option<rustybuzz::Language>) -> Vec<Glyph> {
+    let shaped = shape(font, text, rtl, None, lang.clone());
+    if shaped.iter().map(|g| g.id).eq(ids.iter().copied()) {
+        return shaped;
+    }
+    let face = font.hb();
+    let mut chars = std::collections::HashMap::new();
+    if let Some(cmap) = face.tables().cmap {
+        for t in cmap.subtables.into_iter().filter(|t| t.is_unicode()) {
+            t.codepoints(|cp| {
+                if let (Some(g), Some(c)) = (t.glyph_index(cp), char::from_u32(cp)) {
+                    chars.entry(g.0).or_insert(c);
+                }
+            });
+        }
+    }
+    if let Some(s) = ids.iter().map(|g| chars.get(g).copied()).collect::<Option<String>>() {
+        const SUBST: [&[u8; 4]; 37] = [
+            b"abvf", b"abvs", b"akhn", b"blwf", b"blws", b"calt", b"ccmp", b"cfar", b"cjct", b"clig", b"fin2", b"fin3",
+            b"fina", b"half", b"haln", b"init", b"isol", b"liga", b"ljmo", b"locl", b"med2", b"medi", b"nukt", b"pref",
+            b"pres", b"pstf", b"psts", b"rclt", b"rkrf", b"rlig", b"rphf", b"rvrn", b"stch", b"tjmo", b"vatu", b"vjmo",
+            b"vert",
+        ];
+        let off: Vec<rustybuzz::Feature> = SUBST.iter().map(|t| rustybuzz::Feature::new(ttf_parser::Tag::from_bytes(t), 0, ..)).collect();
+        let g = shape_with(font, &s, rtl, None, lang, &off);
+        if g.iter().map(|g| g.id).eq(ids.iter().copied()) {
+            return g;
+        }
+    }
+    ids.iter()
+        .enumerate()
+        .map(|(i, &id)| match shaped.get(i) {
+            Some(g) if g.id == id => *g,
+            _ => Glyph { id, cluster: 0, advance: face.glyph_hor_advance(ttf_parser::GlyphId(id)).unwrap_or(0) as i32, dx: 0, dy: 0 },
+        })
+        .collect()
 }
 
 /// DirectWrite's Thai/Lao shaping classes: 0 other, 1 a leading or following vowel, 2 a consonant (or a

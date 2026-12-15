@@ -7,18 +7,8 @@ use super::factory::FactoryObj;
 use windows::Win32::Graphics::Imaging::*;
 use windows_core::{GUID, Interface};
 
-// Linux test-link stubs: wic-ffi's metadata path imports these Windows OLE symbols, absent off
-// Windows. The bitmap round-trip under test never calls them — stubs only satisfy the test linker.
-#[cfg(not(windows))]
-#[unsafe(no_mangle)]
-extern "system" fn CoTaskMemAlloc(_cb: usize) -> *mut core::ffi::c_void {
-    core::ptr::null_mut()
-}
-#[cfg(not(windows))]
-#[unsafe(no_mangle)]
-extern "system" fn PropVariantClear(_p: *mut core::ffi::c_void) -> i32 {
-    0
-}
+// (The off-Windows CoTaskMemAlloc/CoTaskMemFree/PropVariantClear symbols are now defined for real in
+// `meta.rs` as library code, so this test binary links against those, not local stubs.)
 
 fn guid(s: &str) -> GUID {
     super::guid_from_str(s)

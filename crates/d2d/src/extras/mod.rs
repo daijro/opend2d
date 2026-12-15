@@ -15,6 +15,7 @@ pub mod lut3d;
 pub mod ink;
 pub mod metafile;
 pub mod print;
+pub mod xps;
 pub mod mesh;
 
 use crate::bitmap::Bitmap;
@@ -64,6 +65,7 @@ impl DeviceContext {
     /// interpolated texcoord `source·(1/size)` (point or linear sampler) times the sprite colour. So a
     /// sprite edge is WARP's pixel-centre top-left coverage, not `DrawBitmap`'s antialiased edge.
     pub fn draw_sprite_batch(&mut self, batch: &SpriteBatch, bitmap: &Bitmap, interpolation: u32, options: u32) {
+        let _a = self.api(48, 0, None);
         // A command list keeps the batch and draws it at playback, as Direct2D's does: under the playback transform,
         // onto the playback target.
         if self.recording.is_some() {
@@ -100,7 +102,8 @@ impl DeviceContext {
         let colored = batch.sprites.iter().any(|s| s.color.is_some());
         // Triangles of sprites with a non-finite corner, for WARP's rasterizer-fault bands after the loop.
         let mut faulting: Vec<[[f32; 3]; 3]> = Vec::new();
-        let Some(buf) = &mut self.target else { return };
+        let list_viewport = self.list_viewport;
+        let Some(buf) = ({ self.flush_deferred(); &mut self.target }) else { return };
         for s in &batch.sprites {
             // AddSprites clamps the integer source rect to the bitmap.
             let src = s.source.unwrap_or([0.0, 0.0, bw, bh]);
@@ -155,17 +158,27 @@ impl DeviceContext {
             let tint = [c[2] * c[3], c[1] * c[3], c[0] * c[3], c[3]]; // premultiplied, BGRA order
             // Quad split on the 0–3 diagonal (top-left to bottom-right): measured best against
             // native's sprite tessellation on the linear-sampled captures.
-            // WARP frustum-clips the quad at the viewport (the target) before setting up the planes when
-            // any corner lies outside it, and rasterizes the clipped fan (SetupTriangleInternal2 trace
-            // of a 120-dpi transformed sprite: sub-triangles with vertices on x = 64).
-            let viewport = [0.0, 0.0, buf.desc.width as f32, buf.desc.height as f32];
+            // WARP frustum-clips a triangle with a corner outside the viewport (the target) before setting up its planes,
+            // through the clipper a mesh's triangles take ([`crate::warp::clip_triangle`]): only the planes a corner lies
+            // outside, each cut from the vertex inside it, the later planes' distances interpolated along with the position
+            // rather than recomputed from it (VM sweep of 396 singular-world sprites around r24 29845, far edges to 3e9 px,
+            // every sign and corner order: all exact, where recomputing the distances collapsed the far corners elsewhere).
+            let viewport = list_viewport.unwrap_or([0.0, 0.0, buf.desc.width as f32, buf.desc.height as f32]);
             let outside = pos.iter().any(|p| p[0] < viewport[0] || p[0] > viewport[2] || p[1] < viewport[1] || p[1] > viewport[3]);
             // The index buffer draws (TL, TR, BR) and (BL, TL, BR); a clipped fan keeps that vertex order,
             // while an unclipped triangle's setup starts at TL.
             let mut tris = Vec::new();
             for (tri, unclipped) in [([0usize, 1, 3], [0usize, 1, 3]), ([2, 0, 3], [0, 3, 2])] {
                 let corner = |ids: [usize; 3]| ids.map(|i| [pos[i][0], pos[i][1], uv[i][0], uv[i][1]]);
-                if outside { tris.extend(crate::warp::viewport_clip(corner(tri), viewport)); } else { tris.push(corner(unclipped)); }
+                if !outside {
+                    tris.push(corner(unclipped));
+                    continue;
+                }
+                match crate::warp::clip_triangle(corner(tri), viewport) {
+                    crate::warp::Clipped::Rejected => {}
+                    crate::warp::Clipped::Inside => tris.push(corner(unclipped)),
+                    crate::warp::Clipped::Fan(f) => tris.extend(f),
+                }
             }
             for t in tris {
                 let tpos = t.map(|v| [v[0], v[1]]);
@@ -187,13 +200,15 @@ impl DeviceContext {
                         let t = tex.sample(crate::sampling::Filter::Nearest, ex, u * bw, v * bh);
                         return core::array::from_fn(|k| t[k] * tint[k] * 255.0);
                     }
-                    // The Q8 texel/weight (jit-dumps of 8×6, 9×9, 5×8 and 2×1 sprites): x of a
-                    // power-of-two-wide texture takes `floor((u·W − 0.5)·256)` and clamps texels
-                    // after; every other axis clamps to [0, 1] first, then `rne(t·(256·n)) − 128`.
+                    // The Q8 texel/weight (jit-dumps of the sprite kernel on 15 texture sizes): x of a
+                    // power-of-two-wide texture, and y of one that is a power of two on both axes, take
+                    // `floor((t·n − 0.5)·256)` and clamp texels after; every other axis clamps to [0, 1]
+                    // first, then `rne(t·(256·n)) − 128` (a 5×8 or 3×4 texture's y included).
                     // Then the `value·128` bilinear; a colourless batch's PS stores it truncated
                     // (`>> 7`), a coloured one multiplies the float sample and rounds.
+                    let pow2 = [bitmap.width.is_power_of_two(), bitmap.width.is_power_of_two() && bitmap.height.is_power_of_two()];
                     let q8 = |t: f32, n: u32, x_axis: bool| {
-                        let q = if x_axis && n.is_power_of_two() {
+                        let q = if pow2[usize::from(!x_axis)] {
                             ((t * n as f32 + -0.5) * 256.0).floor() as i32
                         } else {
                             (t.clamp(0.0, 1.0) * (256.0 * n as f32)).round_ties_even() as i32 - 128

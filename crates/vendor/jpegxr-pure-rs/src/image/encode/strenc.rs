@@ -19,12 +19,12 @@ use crate::image::sys::str_pred_quant::{allocate_pred_info, QPFRACBITS, SHIFTZER
 use crate::image::sys::strcodec::PACKETLENGTH;
 use crate::image::sys::strcodec::{
     advance_mr_ptr, advance_one_mb_row, allocate_bit_io_info, allocate_quantizer,
-    allocate_tile_info, attach_is_write, check_image_buffer, create_ws_file_owned,
+    allocate_tile_info, attach_is_write, check_image_buffer,
     create_ws_list_owned, detach_is_write, dquant_bits, fill_to_byte, format_quantizer,
     get_size_write, get_tile_pos, idx_cc, idx_cc_420, init_mr_ptr, output_perf_timer_report,
     put_bit16, put_bit32, set_bit_io_pointers, set_uniform_quantizer, swap_mr_ptr, tagBitIOInfo,
     tagCWMIQuantizer, use_dc_quantizer, use_lp_quantizer, write_is, CCodingContext, CWMITile,
-    CWMImageStrCodec, ImageDataProc, WsFileMode, MAX_CHANNELS,
+    CWMImageStrCodec, ImageDataProc, MAX_CHANNELS,
 };
 use crate::image::sys::windowsmediaphoto::{
     tagCWMIStrCodecParam, tagCWMImageBufferInfo, tagCWMImageInfo, AlphaMode, BitDepthLayout,
@@ -612,93 +612,28 @@ pub unsafe fn str_io_enc_init(sc: &mut CWMImageStrCodec) -> Result<(), WmpError>
         sc.cWStreamMemory = sc.cNumBitIO;
         sc.ppWStreamMemory = Some(streams);
 
-        let use_temp_files = sc
-            .cmbHeight
-            .wrapping_mul(sc.cmbWidth)
-            .wrapping_mul(sc.WMISCP.cChannel)
-            >= MAX_MEMORY_SIZE_IN_WORDS;
-        if use_temp_files {
-            sc.cTempFileMemory = sc.cNumBitIO;
-            let mut temp_file_names = Vec::new();
-            if temp_file_names.try_reserve_exact(sc.cNumBitIO).is_err() {
-                return Err(WmpError::Fail);
-            }
-            sc.ppTempFileNameMemory = Some(temp_file_names);
-            let mut file_streams = Vec::new();
-            if file_streams.try_reserve_exact(sc.cNumBitIO).is_err() {
-                return Err(WmpError::Fail);
-            }
-            file_streams.resize_with(sc.cNumBitIO, || None);
-            sc.ppWStreamFileMemory = Some(file_streams);
-        } else {
-            let mut list_streams = Vec::new();
-            if list_streams.try_reserve_exact(sc.cNumBitIO).is_err() {
-                return Err(WmpError::Fail);
-            }
-            list_streams.resize_with(sc.cNumBitIO, || None);
-            sc.ppWStreamListMemory = Some(list_streams);
+        // opend2d: the per-band streams always stay in memory. jxrlib spills them to temporary files
+        // past MAX_MEMORY_SIZE_IN_WORDS macroblock words; the bytes are the same either way.
+        let mut list_streams = Vec::new();
+        if list_streams.try_reserve_exact(sc.cNumBitIO).is_err() {
+            return Err(WmpError::Fail);
         }
+        list_streams.resize_with(sc.cNumBitIO, || None);
+        sc.ppWStreamListMemory = Some(list_streams);
 
         for i in 0..sc.cNumBitIO {
             let Some(pp_wstream) = sc.ppWStream.map(NonNull::as_ptr) else {
                 return Err(WmpError::Fail);
             };
-            if use_temp_files {
-                let temp_dir = std::env::temp_dir();
-                let mut filename = None;
-                for attempt in 0..1024 {
-                    let path = temp_dir.join(format!(
-                        "jpegxr-pure-rs-{}-{i}-{attempt}",
-                        std::process::id()
-                    ));
-                    match std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&path)
-                    {
-                        Ok(file) => {
-                            drop(file);
-                            filename = Some(path);
-                            break;
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        Err(_) => return Err(WmpError::Fail),
-                    }
-                }
-                let Some(filename) = filename else {
-                    return Err(WmpError::Fail);
-                };
-                let Some(temp_file_names) = sc.ppTempFileNameMemory.as_mut() else {
-                    return Err(WmpError::Fail);
-                };
-                temp_file_names.push(filename);
-                let filename_path = temp_file_names.last().map(|filename| filename.as_path());
-
-                let Some(filename_path) = filename_path else {
-                    return Err(WmpError::Fail);
-                };
-                let Ok(mut stream) =
-                    create_ws_file_owned(filename_path, WsFileMode::ReadWriteTruncate)
-                else {
-                    return Err(WmpError::Fail);
-                };
-                let stream_ptr = NonNull::from(stream.as_mut());
-                *pp_wstream.add(i) = Some(stream_ptr);
-                let Some(file_streams) = sc.ppWStreamFileMemory.as_mut() else {
-                    return Err(WmpError::Fail);
-                };
-                file_streams[i] = Some(stream);
-            } else {
-                let Ok(mut stream) = create_ws_list_owned() else {
-                    return Err(WmpError::Fail);
-                };
-                let stream_ptr = NonNull::from(&mut stream.stream);
-                *pp_wstream.add(i) = Some(stream_ptr);
-                let Some(list_streams) = sc.ppWStreamListMemory.as_mut() else {
-                    return Err(WmpError::Fail);
-                };
-                list_streams[i] = Some(stream);
-            }
+            let Ok(mut stream) = create_ws_list_owned() else {
+                return Err(WmpError::Fail);
+            };
+            let stream_ptr = NonNull::from(&mut stream.stream);
+            *pp_wstream.add(i) = Some(stream_ptr);
+            let Some(list_streams) = sc.ppWStreamListMemory.as_mut() else {
+                return Err(WmpError::Fail);
+            };
+            list_streams[i] = Some(stream);
             let Some(bit_io_base) = sc.m_ppBitIO else {
                 return Err(WmpError::Fail);
             };
@@ -1081,38 +1016,7 @@ pub unsafe fn str_io_enc_term(sc: &mut CWMImageStrCodec) -> Result<(), WmpError>
             }
         }
 
-        if (*pSC)
-            .cmbHeight
-            .wrapping_mul((*pSC).cmbWidth)
-            .wrapping_mul((*pSC).WMISCP.cChannel)
-            >= MAX_MEMORY_SIZE_IN_WORDS
-        {
-            let mut cleanup_result: Result<(), WmpError> = Ok(());
-            if let (Some(file_streams), Some(temp_file_names)) = (
-                (*pSC).ppWStreamFileMemory.as_mut(),
-                (*pSC).ppTempFileNameMemory.as_ref(),
-            ) {
-                for i in 0..(*pSC).cNumBitIO {
-                    if let Some(stream) = file_streams[i].take() {
-                        drop(stream);
-                        if std::fs::remove_file(&temp_file_names[i]).is_err() {
-                            cleanup_result = Err(WmpError::Fail);
-                        }
-                    }
-                }
-            } else {
-                cleanup_result = Err(WmpError::Fail);
-            }
-
-            (*pSC).ppTempFileNameMemory = None;
-            (*pSC).cTempFileMemory = 0;
-
-            if cleanup_result.is_err() {
-                return cleanup_result;
-            }
-        } else {
-            (*pSC).ppWStreamListMemory = None;
-        }
+        (*pSC).ppWStreamListMemory = None;
 
         if (*pSC).ppWStreamMemory.take().is_some() {
             (*pSC).ppWStream = None;

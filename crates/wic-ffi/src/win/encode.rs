@@ -5,7 +5,9 @@
 
 use super::{bpp_of, e, guid_to_str, read_source, wicerr};
 use d2d::wic::convert::{Format, convert};
-use d2d::wic::{Decoded, JxrEncodeOptions, Subsampling, WicFormat, encode_bmp, encode_gif_meta, encode_jpeg, encode_jxr, encode_png_meta, encode_tiff_meta, xmp_packet};
+use d2d::wic::{Decoded, JxrEncodeOptions, Subsampling, WicFormat, encode_bmp, encode_gif_meta, encode_jpeg, encode_png_meta, encode_tiff_meta, xmp_packet};
+#[cfg(feature = "jxr")]
+use d2d::wic::encode_jxr;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
@@ -27,14 +29,22 @@ const DDS_CONTAINER: &str = "9967cb95-2e85-4ac8-8ca2-83d7ccd425c9";
 /// options). Others fall through to `WINCODEC_ERR_COMPONENTNOTFOUND`, as native's `CreateEncoder`
 /// does for a codec without an encoder (ICO is decode-only).
 fn supported(container: &GUID) -> bool {
+    let s = guid_to_str(container);
+    // JPEG-XR (WMP) is wired only with the `jxr` feature; without it `CreateEncoder` reports the
+    // codec-not-installed error for that container.
+    #[cfg(feature = "jxr")]
+    if s == WMP_CONTAINER {
+        return true;
+    }
     matches!(
-        guid_to_str(container).as_str(),
-        JPEG_CONTAINER | PNG_CONTAINER | TIFF_CONTAINER | GIF_CONTAINER | BMP_CONTAINER | WMP_CONTAINER | DDS_CONTAINER
+        s.as_str(),
+        JPEG_CONTAINER | PNG_CONTAINER | TIFF_CONTAINER | GIF_CONTAINER | BMP_CONTAINER | DDS_CONTAINER
     )
 }
 
 /// The 16 raw little-endian GUID bytes (data1/2/3 little-endian, data4 as-is) — the pixel-format key
 /// `d2d::wic::encode_jxr` expects.
+#[cfg(feature = "jxr")]
 fn guid_le_bytes(g: &GUID) -> [u8; 16] {
     let mut b = [0u8; 16];
     b[0..4].copy_from_slice(&g.data1.to_le_bytes());
@@ -240,6 +250,8 @@ pub(crate) struct FrameEncodeObj {
     /// serialised into the output on `Commit` (JPEG only so far).
     meta: IWICMetadataQueryWriter,
     /// JPEG-XR encoder options, shared with the property bag from `CreateNewFrame` (`None` otherwise).
+    /// Read only on the JPEG-XR commit path, which the `jxr` feature gates.
+    #[cfg_attr(not(feature = "jxr"), allow(dead_code))]
     jxr_opts: Option<Rc<RefCell<JxrEncodeOptions>>>,
 }
 
@@ -306,12 +318,19 @@ impl IWICBitmapFrameEncode_Impl for FrameEncodeObj_Impl {
     fn Commit(&self) -> WResult<()> {
         let (w, h) = self.size.get();
         let fmtguid = self.format.get();
-        let bytes = if guid_to_str(&self.container) == WMP_CONTAINER {
+        // JPEG-XR commits through the gated codec (feature `jxr`). Without it the WMP container never
+        // reaches here (CreateEncoder reports codec-not-installed), so this arm links out.
+        #[cfg(feature = "jxr")]
+        if guid_to_str(&self.container) == WMP_CONTAINER {
             let opts = self.jxr_opts.as_ref().ok_or(e(WINCODEC_ERR_NOTINITIALIZED))?.borrow();
             let stride = ((w * bpp_of(&fmtguid) + 7) / 8) as usize;
             let (dx, dy) = self.dpi.get();
-            encode_jxr(&guid_le_bytes(&fmtguid), w, h, &self.pixels.borrow(), stride, &opts, (dx as f32, dy as f32)).map_err(wicerr)?
-        } else if guid_to_str(&self.container) == JPEG_CONTAINER {
+            let bytes = encode_jxr(&guid_le_bytes(&fmtguid), w, h, &self.pixels.borrow(), stride, &opts, (dx as f32, dy as f32)).map_err(wicerr)?;
+            let mut written = 0u32;
+            unsafe { self.stream.Write(bytes.as_ptr() as *const _, bytes.len() as u32, Some(&mut written)) }.ok()?;
+            return Ok(());
+        }
+        let bytes = if guid_to_str(&self.container) == JPEG_CONTAINER {
             // Native's JPEG `WriteSource` converts the source to the encoder's input format via an
             // IWICFormatConverter — 8bppGray for a gray source, else 24bppBGR — then entropy-codes
             // (byte-exact). Replicate: pick the target, convert (a no-op for a source already in it),

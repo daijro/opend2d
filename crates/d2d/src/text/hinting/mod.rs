@@ -100,6 +100,12 @@ pub struct Config {
     /// ClearType's sub-pixel direction is the glyph's y (VM, Arial 'H' GDI_CLASSIC under [0,1,-1,0]: pass flags 0x85).
     /// Its other matrix rule, m12 ≠ 0 drops compatible widths, is the caller's GDI-classic → GDI-natural mode.
     pub axes_swapped: bool,
+    /// How the glyph→device matrix rotates (`0` axis-aligned, `1` a pure quarter turn, `2` a general
+    /// rotation or skew — an off-diagonal AND a diagonal both live). It selects a composite's
+    /// component-offset rounding: kind 1 swaps the two axes' subpixel-bank tests, kind 2 rounds both on
+    /// the subpixel bank, kind 3 (a synthetic oblique, otherwise axis-aligned) rounds both on the subpixel bank for
+    /// a component with its own 2×2 only (see [`Instance::hint_composite`]).
+    pub rotation_kind: u8,
     /// The device em along the glyph's y axis when it differs from the x axis (`device_em_px`): native's
     /// scaler scales x and y by their own axis scales, with MPPEM the larger.
     pub em_y: Option<f64>,
@@ -135,11 +141,16 @@ pub struct Config {
     /// array `ReadRenderingModeRanges` builds from the 0x04 bit — and always for NAT_SYM_DOWNSAMPLED;
     /// GDI/aliased modes force it on. Default `true` (every existing caller grid-fits as before).
     pub grid_fit: bool,
+    /// Synthetic bold on the GDI-classic render pass: the design strength (font units) the bold simulation adds to
+    /// the advance, 0 for none. The x-overscale becomes the compatible advance plus the bold pixel over the scaled
+    /// emboldened advance, at every size; the outline is emboldened after hinting (by the caller) only above a
+    /// one-pixel boldX (VM contour captures, Trebuchet, Tahoma, Georgia, Leelawadee UI and Comic Sans, ppem 13 to 58).
+    pub bold_fu: i32,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { rasterizer: Rasterizer::DirectWrite, mode: Mode::Grayscale, symmetric: true, bgr: false, is_rotated: false, is_stretched: false, axes_swapped: false, em_y: None, version: 42, gdi_render: false, cleartype: false, subpixel_advance: false, grid_fit: true }
+        Self { rasterizer: Rasterizer::DirectWrite, mode: Mode::Grayscale, symmetric: true, bgr: false, is_rotated: false, is_stretched: false, axes_swapped: false, rotation_kind: 0, em_y: None, version: 42, gdi_render: false, cleartype: false, subpixel_advance: false, grid_fit: true, bold_fu: 0 }
     }
 }
 
@@ -223,7 +234,7 @@ impl Config {
     }
 }
 
-/// A hinted glyph outline in device F26Dot6 coordinates (y-down), with the hinted advance.
+/// A hinted glyph outline in device F26Dot6 coordinates (y-up), with the hinted advance.
 #[derive(Clone, Debug, Default)]
 pub struct HintedOutline {
     /// Grid-fitted points, phantom points removed, shifted so the pen origin is x=0.
@@ -233,6 +244,8 @@ pub struct HintedOutline {
     pub contour_ends: Vec<u16>,
     /// Hinted advance width in F26Dot6 device pixels.
     pub advance: i32,
+    /// The advance phantom's span before a compatible-width mode rounds it to whole pixels (F26Dot6).
+    pub advance_raw: i32,
     /// Final glyph-program dropout state, including SCANCTRL / SCANTYPE overrides.
     pub scan_control: (bool, i32),
     /// The outline in font units (composites assembled in font units), kept only when grid-fit is
@@ -244,6 +257,26 @@ pub struct HintedOutline {
     /// post-pass squeezes x by `(overscale − 0x10000)·2·x`. `0x10000` (identity) outside GDI-classic
     /// or when the glyph has no advance/outline.
     pub overscale: i32,
+}
+
+thread_local! {
+    /// The outermost composite's GDI-classic overscale while its components are hinted ([`RootOverscale`]).
+    static ROOT_OVERSCALE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Holds the outermost composite's overscale for its components; a nested composite leaves it as set.
+struct RootOverscale(Option<i32>);
+
+impl RootOverscale {
+    fn set(v: i32) -> Self {
+        RootOverscale(ROOT_OVERSCALE.with(|c| c.replace(Some(c.get().unwrap_or(v)))))
+    }
+}
+
+impl Drop for RootOverscale {
+    fn drop(&mut self) {
+        ROOT_OVERSCALE.with(|c| c.set(self.0));
+    }
 }
 
 impl HintedOutline {
@@ -362,10 +395,23 @@ pub struct Instance<'a> {
     grid_fit: bool,
     /// Native skips prep and every glyph program at an integer ppem <= 1 (non-ClearType), see `new_instanced`.
     skip_programs: bool,
+    /// [`Config::bold_fu`] on the GDI-classic render pass, else 0.
+    bold_fu: i32,
     /// DWRITE_FONT_SIMULATIONS_OBLIQUE's shear for an unhinted glyph, as a 16.16 per-font-unit entry
     /// (0 = none). See [`Instance::set_oblique`].
     oblique: i32,
     device_em: f64,
+    /// Grid-fit disabled: the instance at ppem = upem, native's unscaled pass, which runs prep and the glyph
+    /// program in font units before the outline is scaled to the device.
+    unscaled: Option<Box<Instance<'a>>>,
+    /// The unscaled pass's per-font-unit 16.16 transform entries (x, y): FixDiv(em, upem << 16).
+    unit_entry: [i32; 2],
+    /// The scaler's 16.16 em transform entries (x, y): a transformed component's own scale is taken from them.
+    em16: [i32; 2],
+    /// Full 16.16 em transform seen by a transformed composite component before its own hint pass.
+    component_em: [i32; 4],
+    /// Fold a simulated slant into transformed children's hint scales even when the world matrix is off-axis.
+    component_oblique: bool,
 }
 
 impl<'a> Instance<'a> {
@@ -390,6 +436,10 @@ impl<'a> Instance<'a> {
         self.oblique = math::fixdiv(math::fixmul(t00, 22272), self.upem << 16);
     }
 
+    pub fn set_component_oblique(&mut self) {
+        self.component_oblique = true;
+    }
+
     #[doc(hidden)]
     pub fn dbg_storage(&self) -> Vec<i32> {
         self.storage.clone()
@@ -400,7 +450,13 @@ impl<'a> Instance<'a> {
     /// scaler hands the rasterizer the scan
     /// type when dropout is enabled, else the "no dropout" mode — see [`raster::dropout_mode`].
     pub fn scan_control(&self) -> (bool, i32) {
-        (self.retained.dropout_on(), self.retained.scan_type)
+        let y_ppem = ((self.em16[1] as f64 / 65536.0).round() as i32).max(0);
+        (self.retained.dropout_on_at(y_ppem, self.retained.is_rotated, self.retained.is_stretched), self.retained.scan_type)
+    }
+
+    /// [`Self::scan_control`] with the dropout gate at the scaler's `ppem` and its rotated and stretched bits.
+    pub fn scan_control_at(&self, ppem: i32, rotated: bool, stretched: bool) -> (bool, i32) {
+        (self.retained.dropout_on_at(ppem, rotated, stretched), self.retained.scan_type)
     }
 
     /// Build an instance for `device_em_px` (the em size in device pixels) and `config`,
@@ -428,11 +484,20 @@ impl<'a> Instance<'a> {
         let fpgm = font.table_data(skrifa::raw::types::Tag::new(b"fpgm")).map(|d| d.as_bytes()).unwrap_or(&[]);
         let prep = font.table_data(skrifa::raw::types::Tag::new(b"prep")).map(|d| d.as_bytes()).unwrap_or(&[]);
 
-        // Scale (font units -> F26Dot6, 16.16): fixdiv(em_px * 64, upem).
-        // ponytail: f64 em pixels rounded to F26Dot6; if the oracle shows dwrite's
-        // integer matrix reduction differs by 1 ulp, reproduce native's scaling setup.
+        // Scale (font units -> F26Dot6, 16.16). The rasterizer hands the scaler the em as a 16.16 transform entry,
+        // rounded half up from the float, and the scaler makes the factor with one rounded divide of that entry:
+        // round(em16 * 64 / upem). Rounding em_px*64 to an integer F26Dot6 first (the old fixdiv(round(em*64), upem))
+        // quantized the em to 1/64 px and left right-edge points one unit low at fractional ppem (30673 Leelawadee
+        // 'e', 30790); rounding once straight from the float em loses the half the 16.16 entry keeps (VM r25 30568:
+        // Segoe UI Emoji at em 11.769768, whose em·65536 is 771343.5, scales by 24105, not 24104, ten points of the
+        // smiley 1/64 px further right). On the 1/64 grid all three forms agree. The 16.16 entry saturates to an i32, as
+        // FloatToFixedInt32 clamps it (fuzz ems in the millions).
         let em_y = config.em_y.unwrap_or(device_em_px);
-        let (x_scale, y_scale) = (math::fixdiv((device_em_px * 64.0).round() as i32, upem), math::fixdiv((em_y * 64.0).round() as i32, upem));
+        let scale_of = |em: f64| {
+            let em16 = (em * 65536.0).round().clamp(i32::MIN as f64, i32::MAX as f64) as i64;
+            ((em16 * 128 + upem as i64) / (2 * upem as i64)).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+        };
+        let (x_scale, y_scale) = (scale_of(device_em_px), scale_of(em_y));
         let scale = x_scale.max(y_scale);
         let ppem = (device_em_px.max(em_y).round() as i32).max(0);
 
@@ -461,6 +526,7 @@ impl<'a> Instance<'a> {
         retained.ppem = ppem;
         retained.is_rotated = config.is_rotated;
         retained.is_stretched = config.is_stretched;
+        retained.rotation_kind = config.rotation_kind;
         retained.getinfo = config.getinfo();
         retained.gdi_render = config.gdi_render && config.mode == Mode::GdiClassic;
         // GDI-natural antialiased: subpixel-round the advance phantom's current x (native keeps it sub-pixel;
@@ -490,6 +556,7 @@ impl<'a> Instance<'a> {
         // scans with dropout mode 0 (VM: Times/Arial/Consolas/Segoe UI at em 0.5-1.49, grid-fit on,
         // NATURAL/NAT_SYM → only fpgm executes, fsc a4 = 0). The disabled path never meets the gate.
         let tiny = config.grid_fit && ppem <= 1;
+        let mut unscaled = None;
         if !config.grid_fit {
             // Grid-fit disabled: native runs prep in its scaler's unscaled path (x = y = upem;
             // VM: MPPEM = 2048 for Segoe UI at em 0.5) and only its SCANCTRL word and SCANTYPE reach the
@@ -497,6 +564,7 @@ impl<'a> Instance<'a> {
             if let Some(up) = Self::new_instanced(font, upem as f64, Config { grid_fit: true, em_y: None, ..config }, coords) {
                 engine.gs.ret.scan_word = up.retained.scan_word;
                 engine.gs.ret.scan_type = up.retained.scan_type;
+                unscaled = Some(Box::new(up));
             }
         } else if !prep.is_empty() && !tiny {
             let _ = engine.run_program(1, &[]);
@@ -530,9 +598,39 @@ impl<'a> Instance<'a> {
             y_scale,
             grid_fit: config.grid_fit,
             skip_programs: tiny,
+            bold_fu: if config.gdi_render && config.mode == Mode::GdiClassic { config.bold_fu } else { 0 },
             oblique: 0,
             device_em: device_em_px,
+            unscaled,
+            unit_entry: [math::fixdiv(ex, upem << 16), math::fixdiv(ey, upem << 16)],
+            em16: [ex, ey],
+            component_em: [ex, 0, 0, ey],
+            component_oblique: false,
         })
+    }
+
+    pub fn set_component_matrix(&mut self, matrix: [f64; 4], axis_scales: [f64; 2], exact_em: [f64; 2]) {
+        if matrix[1] != 0.0 || matrix[2] == 0.0 || matrix[0] <= 0.0 || matrix[3] <= 0.0 {
+            return;
+        }
+        let entry = |exact: f64, value: f64, axis: f64| -> i32 {
+            if axis == 0.0 { 0 } else {
+                (exact * 65536.0 * value / axis).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32
+            }
+        };
+        self.component_em = [
+            entry(exact_em[0], matrix[0], axis_scales[0]),
+            entry(exact_em[0], -matrix[1], axis_scales[0]),
+            entry(exact_em[1], -matrix[2], axis_scales[1]),
+            entry(exact_em[1], matrix[3], axis_scales[1]),
+        ];
+        if let Some(metric) = self.metric.as_mut() { metric.set_component_matrix(matrix, axis_scales, exact_em); }
+        if let Some(unscaled) = self.unscaled.as_mut() { unscaled.set_component_matrix(matrix, axis_scales, [self.upem as f64; 2]); }
+    }
+
+    /// The font's prep left its glyph programs inhibited at this size (INSTCTRL bit 0).
+    pub fn programs_inhibited(&self) -> bool {
+        self.retained.instruct_control & 1 != 0
     }
 
     /// Grid-fit `glyph_id` and return its hinted outline. On any interpreter error the
@@ -541,7 +639,8 @@ impl<'a> Instance<'a> {
         let h = self.hint_rec(GlyphId::new(glyph_id as u32), 0)?;
         // Advance and lsb come from the phantom points; shift so the pen origin is x=0.
         let lsb = h.phantom[0].x;
-        let mut advance = h.phantom[1].x.wrapping_sub(lsb);
+        let advance_raw = h.phantom[1].x.wrapping_sub(lsb);
+        let mut advance = advance_raw;
         // GDI (compatible-width) modes carry whole-pixel advances (module docs); a no-op for
         // GDI-classic, which already grid-fits the advance phantom. GDI-natural's sub-pixel metric advance
         // is rounded by its consumer (`gdi`), where the transform decides it (native rounds it only for an axis-aligned transform).
@@ -566,15 +665,20 @@ impl<'a> Instance<'a> {
         // ponytail: native rounds the shift in every grid-fit mode (whole px when not x-subpixel); the other
         // modes pre-round the phantom to that grid and rarely move it, so only the render pass does it here.
         let shift = if self.retained.gdi_render && self.grid_fit { (2i32.wrapping_sub(lsb)) & !3 } else { lsb.wrapping_neg() };
-        // Unhinted, the scaler maps the font-unit outline (composites assembled in font units) through the
-        // transform, each product rounded on its own (half away from zero).
+        // Unhinted, native's unscaled pass first runs the glyph program at ppem = upem (in font units), then the
+        // scaler maps that outline (composites assembled in font units) through the transform's per-font-unit
+        // 16.16 entries, each product rounded on its own half away from zero, not half toward +inf like the
+        // hinter's own scale (VM r25 30181, Impact em 34 disabled: fu y -24 scales to -25.5 and lands at -26, and
+        // the program's 1/4-unit nudge of 'a' point 13 lifts it from 125 to 126).
         let points = if !self.grid_fit && h.fu.len() == h.points.len() {
-            let mul = |a: i32, f: i32| { let v = a as i64 * 64 * f as i64; ((v + (v >> 63) + 0x8000) >> 16) as i32 };
-            h.fu.iter().map(|p| Point::new(math::scale(p.x, self.x_scale).wrapping_add(mul(p.y, self.oblique)).wrapping_add(shift), math::scale(p.y, self.y_scale))).collect()
+            let up = self.unscaled.as_ref().and_then(|u| u.hint_rec(GlyphId::new(glyph_id as u32), 0)).map(|u| u.points).filter(|p| p.len() == h.fu.len());
+            let src = up.unwrap_or_else(|| h.fu.iter().map(|p| Point::new(p.x.wrapping_mul(64), p.y.wrapping_mul(64))).collect());
+            let [ex, ey] = self.unit_entry;
+            src.iter().map(|p| Point::new(math::fixmul(p.x, ex).wrapping_add(math::fixmul(p.y, self.oblique)).wrapping_add(shift), math::fixmul(p.y, ey))).collect()
         } else {
             h.points.iter().map(|p| Point::new(p.x.wrapping_add(shift), p.y)).collect()
         };
-        Some(HintedOutline { points, on_curve: h.on_curve, contour_ends: h.contours, advance, overscale, scan_control: h.scan_control, fu: h.fu })
+        Some(HintedOutline { points, on_curve: h.on_curve, contour_ends: h.contours, advance, advance_raw, overscale, scan_control: h.scan_control, fu: h.fu })
     }
 
     /// Hint one glyph (recursively hinting components of a composite), returning its
@@ -584,7 +688,11 @@ impl<'a> Instance<'a> {
             return None;
         }
         let phantom = self.phantom_funits(gid);
-        let compatible_advance = self.metric.as_ref().and_then(|m| engine::without_trace(|| m.hint(gid.to_u32() as u16))).map(|h| h.advance);
+        // The compatible advance is the metric pass's advance phantom as the program leaves it, on the axes as off them
+        // (VM probes of sheared Times New Roman, whose 'y' program leaves the phantom off the pixel grid: the render
+        // squeezes x by that advance over the design one, 21 of 21 exact from 9; VM phase dump of r49 50909: upright Arial
+        // Italic U+0442, overscale 699/640 from its metric phantom at 699, not the 704 the GDI-compatible metric reports).
+        let compatible_advance = self.metric.as_ref().and_then(|m| engine::without_trace(|| m.hint(gid.to_u32() as u16))).map(|h| h.advance_raw);
         match self.loca.get_glyf(gid, &self.glyf).ok()? {
             None => Some(Hinted {
                 points: Vec::new(),
@@ -599,12 +707,18 @@ impl<'a> Instance<'a> {
                 scan_control: self.scan_control(),
                 fu: Vec::new(),
             }),
-            Some(Glyph::Simple(s)) => Some(self.hint_simple(gid, &s, phantom, compatible_advance)),
+            Some(Glyph::Simple(s)) => Some(self.hint_simple(gid, &s, phantom, compatible_advance, None)),
             Some(Glyph::Composite(c)) => self.hint_composite(gid, &c, phantom, depth, compatible_advance),
         }
     }
 
-    fn hint_simple(&self, gid: GlyphId, s: &SimpleGlyph<'a>, phantom_fu: [Point; 4], compatible_advance: Option<i32>) -> Hinted {
+    /// `child`: a transformed component's own per-axis scaling, which its points (and phantoms) are scaled with in
+    /// place of the glyph's; the program still runs on the glyph's CVT and ppem.
+    fn hint_simple(&self, gid: GlyphId, s: &SimpleGlyph<'a>, phantom_fu: [Point; 4], compatible_advance: Option<i32>, child: Option<&[math::Scaling; 2]>) -> Hinted {
+        let sc = |x: i32, y: i32| match child {
+            Some([kx, ky]) => Point::new(kx.scale(x), ky.scale(y)),
+            None => Point::new(math::scale(x, self.x_scale), math::scale(y, self.y_scale)),
+        };
         let n = s.num_points();
         // Variable-font instancing: `gvar`-interpolate the contour + phantom points in font units
         // before scaling/hinting (native applies the variation deltas to the master outline, then the
@@ -619,13 +733,13 @@ impl<'a> Instance<'a> {
         for (i, p) in s.points().enumerate() {
             let (x, y) = inst.as_ref().map_or((p.x as i32, p.y as i32), |v| (v[i][0], v[i][1]));
             unscaled.push(Point::new(x, y));
-            scaled.push(Point::new(math::scale(x, self.x_scale), math::scale(y, self.y_scale)));
+            scaled.push(sc(x, y));
             on_curve.push(p.on_curve);
         }
         for (j, p) in phantom_fu.iter().enumerate() {
             let pt = inst.as_ref().map_or(*p, |v| Point::new(v[n + j][0], v[n + j][1]));
             unscaled.push(pt);
-            scaled.push(Point::new(math::scale(pt.x, self.x_scale), math::scale(pt.y, self.y_scale)));
+            scaled.push(sc(pt.x, pt.y));
             on_curve.push(true);
         }
         let contours: Vec<u16> = s.end_pts_of_contours().iter().map(|e| e.get()).collect();
@@ -633,7 +747,8 @@ impl<'a> Instance<'a> {
         // and rasterizes the scaled outline directly, so return the scaled points unhinted.
         let fu = if self.grid_fit { Vec::new() } else { unscaled[..n].to_vec() };
         let (hinted, scan_control) = if self.grid_fit {
-            self.execute(scaled, unscaled, &on_curve, contours.clone(), s.instructions(), false, compatible_advance)
+            let (h, sc, _) = self.execute(scaled, unscaled, &mut on_curve, contours.clone(), s.instructions(), false, child.is_some(), compatible_advance, false);
+            (h, sc)
         } else {
             (scaled, self.scan_control())
         };
@@ -664,6 +779,18 @@ impl<'a> Instance<'a> {
                 Point::new(phantom_fu[3].x + cd[ncomp + 3][0], phantom_fu[3].y + cd[ncomp + 3][1]),
             ];
         }
+        // The GDI-classic render pass squeezes every component by the overscale of the glyph drawn, the outermost
+        // composite, not by each component's own advance (VM r25 30250: Segoe UI U+0628's dot component, advance 513,
+        // keeps its 1/16-px x where its own 384/385 squeeze left it 1/64 px left).
+        // The design advance is scaled once, not as the difference of two scaled phantoms: a composite whose lsb is not
+        // its base glyph's (Times New Roman Bold U+00C5, lsb 17 over A's 16) takes the base's factor.
+        let _root = self.retained.gdi_render.then(|| {
+            let adv = phantom_fu[1].x.wrapping_sub(phantom_fu[0].x);
+            let sadv = math::scale(adv, self.x_scale);
+            let compat = compatible_advance.unwrap_or_else(|| math::round(sadv));
+            let (compat, sadv) = if self.bold_fu != 0 { (compat + 64, math::scale(adv + self.bold_fu, self.x_scale)) } else { (compat, sadv) };
+            RootOverscale::set(if sadv != 0 { math::fixdiv(compat, sadv).abs() } else { 0x10000 })
+        });
         let mut points: Vec<Point> = Vec::new();
         let mut fu: Vec<Point> = Vec::new();
         let mut on_curve: Vec<bool> = Vec::new();
@@ -681,8 +808,21 @@ impl<'a> Instance<'a> {
         // too (Consolas 'έ' tonos 41fu@12 → 15 → 16) and only its metric pass (0) is whole-pixel.
         // Vertical-LCD ClearType is the same with the axes swapped: y on the 1/16-px bank, x whole-pixel.
         let gi = &self.retained.getinfo;
-        let x_subpixel = gi.subpixel_hinting && !gi.vertical_lcd && (!gi.compatible_width || self.retained.gdi_render);
-        let y_subpixel = gi.subpixel_hinting && gi.vertical_lcd && !gi.compatible_width;
+        // Which glyph axis grid-fits a component offset on the 1/16-px subpixel bank, which on the whole
+        // grid. The base (axis-aligned) rule keys x on the subpixel bank when the pass is not vertical-LCD
+        // and y the reverse, with the compatible-width / gdi_render terms the untransformed path matches
+        // native with. Native keys the choice on how the glyph→device matrix rotates: under a pure quarter
+        // turn it SWAPS the two axes' tests (the vertical-LCD bit is already toggled by the transform setup,
+        // and native's own swap applies on top — so the net is the untoggled test, read here from the
+        // already-toggled bit as its negation); under a general rotation or skew it rounds BOTH axes on the
+        // subpixel bank. Without the turn swap a turned composite accent lands up to 1/4 px off on one axis
+        // (Lucida Console 'é'); without the general-rotation both-axes a sheared or turned-and-obliqued one
+        // does (r25 30514 30900 and the Arabic/CJK composite marks).
+        let sub = gi.subpixel_hinting;
+        let (xv, yv) = if self.retained.rotation_kind == 1 { (gi.vertical_lcd, !gi.vertical_lcd) } else { (!gi.vertical_lcd, gi.vertical_lcd) };
+        let p2 = self.retained.rotation_kind == 2 && sub;
+        let x_subpixel = (sub && xv && (!gi.compatible_width || self.retained.gdi_render)) || p2;
+        let y_subpixel = (sub && yv && !gi.compatible_width) || p2;
         for (ci, comp) in c.components().enumerate() {
             let child = self.hint_rec(GlyphId::from(comp.glyph), depth + 1)?;
             // Native's composite-glyph merge combines
@@ -695,14 +835,23 @@ impl<'a> Instance<'a> {
             let base = points.len();
             // gvar component-offset delta (font units), added before scaling — native order.
             let (odx, ody) = cdelta.as_ref().map_or((0, 0), |cd| (cd[ci][0], cd[ci][1]));
-            let (fdx, fdy) = match comp.anchor {
+            let (mut fdx, mut fdy) = match comp.anchor {
                 Anchor::Offset { x, y } => ((x as i32).wrapping_add(odx), (y as i32).wrapping_add(ody)),
                 Anchor::Point { .. } => (0, 0),
             };
-            let (dx, dy) = match comp.anchor {
+            let (mut dx, mut dy) = match comp.anchor {
                 Anchor::Offset { x, y } => {
-                    let mut dx = math::fixmul((x as i32).wrapping_add(odx), self.x_scale);
-                    let mut dy = math::fixmul((y as i32).wrapping_add(ody), self.y_scale);
+                    // The offset scales as the points do, a tie half toward +∞ (VM: Segoe UI Bold Italic 'İ' at ppem 22 in GDI
+                    // classic ClearType, its dot's x offset −56 fu on −38.5, −38 and so −36 on the 1/16-px bank, not −40; r45
+                    // 45671).
+                    let mut dx = math::scale((x as i32).wrapping_add(odx), self.x_scale);
+                    let mut dy = math::scale((y as i32).wrapping_add(ody), self.y_scale);
+                    // Under a synthetic oblique (`rotation_kind` 3) every component sits in a skewed frame, so its offset rounds
+                    // on the subpixel bank on both axes as under a general matrix (VM: Segoe UI Emoji U+1F642's turned eye
+                    // components, oblique at em 14.6, 12/64 px higher than whole-pixel y; Tahoma and Verdana U+00C9 and U+00D1
+                    // oblique in GDI classic, the accent's y offset 175 at ppem 15 on 176, not 192).
+                    let skewed = self.retained.rotation_kind == 3 && sub;
+                    let (x_subpixel, y_subpixel) = (x_subpixel || skewed, y_subpixel || skewed);
                     if comp.flags.contains(CompositeGlyphFlags::ROUND_XY_TO_GRID) {
                         // Native's component-offset calc rounds each
                         // component offset with a DIRECT half-toward-+∞ bit mask (NOT the interpreter's
@@ -715,33 +864,94 @@ impl<'a> Instance<'a> {
                     }
                     (dx, dy)
                 }
-                // ponytail: point-anchored components are rare in Latin fonts; treated
-                // as no offset. Add matched-point placement if an oracle glyph needs it.
+                // A point-anchored component is placed below, once its points are transformed.
                 Anchor::Point { .. } => (0, 0),
+            };
+            // Point matching: the component moves so that its point `component` (transformed, and hinted when the glyph
+            // is) lands on the glyph's point `base` among those assembled so far, in device units as in font units (VM:
+            // a test font's marks matched to a hinted apex and shoulder, scaled and nested, at em 9.6 to 50.1).
+            let matched = match comp.anchor {
+                Anchor::Point { base: b, component: c } => Some((b as usize, c as usize)),
+                Anchor::Offset { .. } => None,
             };
             let t = &comp.transform;
             let (xx, yx, xy, yy) =
                 (t.xx.to_bits() as i32, t.yx.to_bits() as i32, t.xy.to_bits() as i32, t.yy.to_bits() as i32);
             let identity = xx == 0x4000 && yy == 0x4000 && yx == 0 && xy == 0;
-            for p in &child.points {
-                let np = if identity {
-                    Point::new(p.x.wrapping_add(dx), p.y.wrapping_add(dy))
+            // A transformed simple component is scaled at its own scale, each axis the larger entry of that row of its
+            // 2×2 times the em transform, rounded to F26Dot6 there, its program (if any) run there on the glyph's CVT and
+            // ppem, and scaled back to 26.6 font units; the merge then maps those through the 2×2 (16.16 products rounded
+            // half away from zero) and scales them by the glyph's own scale (VM: Segoe UI Emoji U+1F642's turned eye
+            // components at em 11.8 to 14.6, and U+1F600's swapped and half-turned eyes at ppem 10, r43 43808; Bahnschrift
+            // U+0384's acute turned 20 degrees, hinted at 0.94 of the ppem, r44 44289).
+            // A component whose 2×2 is a uniform ±1 diagonal (a mirror) keeps the glyph's own scale, hinted as a plain
+            // child and mapped after (r45 45269: Times New Roman's 'э', U+0454 mirrored).
+            let unit = yx == 0 && xy == 0 && xx.abs() == 0x4000 && yy.abs() == 0x4000;
+            let raw = (!unit)
+                .then(|| match self.loca.get_glyf(GlyphId::from(comp.glyph), &self.glyf).ok().flatten() {
+                    Some(Glyph::Simple(cs)) if cs.num_points() == child.points.len() => Some(cs),
+                    _ => None,
+                })
+                .flatten();
+            if let Some(cs) = &raw {
+                let (m0, m1, m3, m4) = (xx << 2, yx << 2, xy << 2, yy << 2);
+                let [sx, sy] = self.em16;
+                let den = self.upem << 16;
+                // The glyph's matrix (row vectors) is [[sx, 0], [shear, sy]]: a synthetic oblique folds its shear into the
+                // y row as FixMul(sx, 22272) (see `set_oblique`). The child's is the component's 2×2 times it.
+                let [ma, mb, mut mc, mut md] = self.component_em;
+                if self.retained.rotation_kind == 3 || self.component_oblique {
+                    mc = mc.wrapping_add(math::fixmul(ma, 22272));
+                    md = md.wrapping_add(math::fixmul(mb, 22272));
+                }
+                let row = |a: i32, b: i32| (math::fixmul(a, ma).wrapping_add(math::fixmul(b, mc)), math::fixmul(a, mb).wrapping_add(math::fixmul(b, md)));
+                let ((r00, r01), (r10, r11)) = (row(m0, m1), row(m3, m4));
+                let k = [math::Scaling::new(r00.abs().max(r01.abs()), den), math::Scaling::new(r10.abs().max(r11.abs()), den)];
+                let (rx, ry) = (math::Scaling::new(sx, den), math::Scaling::new(sy, den));
+                // Unhinted (grid fit off, or the glyph programs inhibited), the points go to 26.6 font units directly.
+                let fu26: Vec<(i32, i32)> = if self.grid_fit && !self.programs_inhibited() {
+                    let h = self.hint_simple(GlyphId::from(comp.glyph), cs, self.phantom_funits(GlyphId::from(comp.glyph)), None, Some(&k));
+                    h.points.iter().map(|p| (k[0].scale_back(p.x), k[1].scale_back(p.y))).collect()
+                } else if child.fu.len() == cs.num_points() {
+                    child.fu.iter().map(|p| (p.x << 6, p.y << 6)).collect()
                 } else {
-                    let x = math::mul14(p.x, xx).wrapping_add(math::mul14(p.y, xy));
-                    let y = math::mul14(p.x, yx).wrapping_add(math::mul14(p.y, yy));
-                    Point::new(x.wrapping_add(dx), y.wrapping_add(dy))
+                    // Grid fit on but the programs inhibited: the child's (instanced) font units.
+                    let ph = self.phantom_funits(GlyphId::from(comp.glyph)).map(|p| [p.x, p.y]);
+                    match self.gvar.as_ref().and_then(|_| super::variations::instanced_points_fu(&self.font, GlyphId::from(comp.glyph), &self.coords, cs, ph)) {
+                        Some(v) => v[..cs.num_points()].iter().map(|p| (p[0] << 6, p[1] << 6)).collect(),
+                        None => cs.points().map(|q| ((q.x as i32) << 6, (q.y as i32) << 6)).collect(),
+                    }
                 };
-                points.push(np);
+                let tp: Vec<Point> = fu26.iter().map(|&(x, y)| {
+                    let (tx, ty) = (math::fixmul(x, m0).wrapping_add(math::fixmul(y, m3)), math::fixmul(x, m1).wrapping_add(math::fixmul(y, m4)));
+                    Point::new(rx.scale_fixed(tx), ry.scale_fixed(ty))
+                }).collect();
+                if let Some((b, c)) = matched {
+                    if let (Some(pb), Some(pc)) = (points.get(b), tp.get(c)) { (dx, dy) = (pb.x.wrapping_sub(pc.x), pb.y.wrapping_sub(pc.y)); }
+                }
+                points.extend(tp.iter().map(|p| Point::new(p.x.wrapping_add(dx), p.y.wrapping_add(dy))));
             }
-            // Unhinted: the same assembly in font units (a font-unit offset is already on any rounding grid).
-            for p in &child.fu {
-                let np = if identity {
-                    Point::new(p.x, p.y)
+            if raw.is_none() {
+                let tp: Vec<Point> = child.points.iter().map(|p| if identity {
+                    *p
                 } else {
                     Point::new(math::mul14(p.x, xx).wrapping_add(math::mul14(p.y, xy)), math::mul14(p.x, yx).wrapping_add(math::mul14(p.y, yy)))
-                };
-                fu.push(Point::new(np.x.wrapping_add(fdx), np.y.wrapping_add(fdy)));
+                }).collect();
+                if let Some((b, c)) = matched {
+                    if let (Some(pb), Some(pc)) = (points.get(b), tp.get(c)) { (dx, dy) = (pb.x.wrapping_sub(pc.x), pb.y.wrapping_sub(pc.y)); }
+                }
+                points.extend(tp.iter().map(|p| Point::new(p.x.wrapping_add(dx), p.y.wrapping_add(dy))));
             }
+            // Unhinted: the same assembly in font units (a font-unit offset is already on any rounding grid).
+            let tfu: Vec<Point> = child.fu.iter().map(|p| if identity {
+                *p
+            } else {
+                Point::new(math::mul14(p.x, xx).wrapping_add(math::mul14(p.y, xy)), math::mul14(p.x, yx).wrapping_add(math::mul14(p.y, yy)))
+            }).collect();
+            if let Some((b, c)) = matched {
+                if let (Some(pb), Some(pc)) = (fu.get(b), tfu.get(c)) { (fdx, fdy) = (pb.x.wrapping_sub(pc.x), pb.y.wrapping_sub(pc.y)); }
+            }
+            fu.extend(tfu.iter().map(|p| Point::new(p.x.wrapping_add(fdx), p.y.wrapping_add(fdy))));
             on_curve.extend_from_slice(&child.on_curve);
             for e in &child.contours {
                 contours.push(e + base as u16);
@@ -764,15 +974,17 @@ impl<'a> Instance<'a> {
         let unscaled = scaled.clone();
         // Grid-fit disabled: components were already scaled unhinted (hint_simple skipped the program);
         // skip the composite's own assembly program too and keep the assembled scaled outline.
-        let (hinted, scan_control) = if self.grid_fit {
-            self.execute(scaled, unscaled, &on_curve_all, contours.clone(), c.instructions().unwrap_or(&[]), true, compatible_advance)
+        let (hinted, scan_control, changed) = if self.grid_fit {
+            self.execute(scaled, unscaled, &mut on_curve_all, contours.clone(), c.instructions().unwrap_or(&[]), true, false, compatible_advance, my_metrics.is_some())
         } else {
-            (scaled, self.scan_control())
+            (scaled, self.scan_control(), false)
         };
-        let scan_control = if c.instructions().unwrap_or(&[]).is_empty() {
-            merged_scan_type.map_or(scan_control, |mode| (mode != 2, mode))
-        } else {
-            scan_control
+        // The composite keeps its components' merged dropout mode unless its own program changed SCANCTRL; only then does
+        // the composite's state decide (VM: Palatino Linotype U+00BD oblique at 35.5 px, its superscript-two component's
+        // SCANTYPE 4 merged into the composite, whose program leaves SCANCTRL alone; r43 43406).
+        let scan_control = match merged_scan_type {
+            Some(mode) if !changed => (mode != 2, mode),
+            _ => scan_control,
         };
         Some(Hinted {
             phantom: [hinted[n], hinted[n + 1], hinted[n + 2], hinted[n + 3]],
@@ -786,8 +998,11 @@ impl<'a> Instance<'a> {
 
     /// Build the glyph zone from `scaled` (contour points followed by the four phantom
     /// points), run the glyph program and return the hinted current points. The phantom
-    /// points' current positions are rounded to the grid first; their originals are not.
-    fn execute(&self, scaled: Vec<Point>, unscaled: Vec<Point>, on_curve: &[bool], contours: Vec<u16>, instructions: &'a [u8], is_composite: bool, compatible_advance: Option<i32>) -> (Vec<Point>, (bool, i32)) {
+    /// points' current positions are rounded to the grid first; their originals are not. The program's
+    /// FLIPPT / FLIPRGON / FLIPRGOFF land in `on_curve`.
+    /// `hinted_phantoms`: the phantoms are a USE_MY_METRICS component's hinted ones, kept as its program left them.
+    #[allow(clippy::too_many_arguments)]
+    fn execute(&self, scaled: Vec<Point>, unscaled: Vec<Point>, on_curve: &mut [bool], contours: Vec<u16>, instructions: &'a [u8], is_composite: bool, child_scaled: bool, compatible_advance: Option<i32>, hinted_phantoms: bool) -> (Vec<Point>, (bool, i32), bool) {
         let n = scaled.len().saturating_sub(4);
         let mut flags = vec![0u8; scaled.len()];
         for (i, &oc) in on_curve.iter().enumerate() {
@@ -808,8 +1023,10 @@ impl<'a> Instance<'a> {
         // (hint-13) likewise snaps the phantom x to the 1/16-px grid (pt23 off phantom 26).
         let gi = &self.retained.getinfo;
         // GDI-natural's metric pass (`compatible_advance`) keeps the sub-pixel phantom only while the glyph
-        // program runs; with hinting inhibited (INSTCTRL bit 0, e.g. small sizes) its phantom snaps whole.
+        // program runs; with hinting inhibited (INSTCTRL bit 0, e.g. small sizes) its phantom x stays as scaled
+        // (VM r25 30008: Segoe UI at ppem 4 under a shear advances by its 26.6 design widths, 'l' 62/64 px).
         let inhibited = (self.retained.instruct_control & 1) != 0;
+        let keep_x = inhibited && self.retained.compatible_advance && !self.retained.gdi_render;
         let round_x = !gi.subpixel_positioned && !self.retained.gdi_render && (!self.retained.compatible_advance || inhibited);
         let x_subpixel = gi.subpixel_hinting && !gi.vertical_lcd && (!gi.compatible_width || self.retained.gdi_render);
         // A simple glyph's whole outline, original points included, shifts so its lsb phantom lands on the
@@ -828,14 +1045,27 @@ impl<'a> Instance<'a> {
         let mut cur = scaled.clone();
         // Native rounds the side-bearing phantom x on the 1/16-px grid only for an
         // x-subpixel pass (pass flags `& 5 == 1`); otherwise, vertical LCD included, on whole pixels.
+        // A composite's USE_MY_METRICS phantoms are its component's hinted ones, which native keeps as that component's
+        // program left them (VM phase dump of r49 50909: Arial Italic U+0442, a composite of 'm', its GDI-classic overscale
+        // 699/640 from 'm''s metric-pass advance phantom at 699, where rounding it to 704 squeezed the glyph 4/64 px wide).
         for (k, p) in cur[n..].iter_mut().enumerate() {
-            if !shift_lsb || k < 2 {
+            if hinted_phantoms {
+                continue;
+            }
+            if (!shift_lsb || k < 2) && !keep_x {
                 p.x = if !round_x && x_subpixel { math::RoundState::default().round_sp(p.x) } else { math::round(p.x) };
             }
             p.y = math::round(p.y);
         }
+        // With its program inhibited a simple glyph is not shifted onto its lsb, yet its advance phantom still sits at the
+        // rounded lsb phantom plus the rounded advance, not at its own rounded place (VM: Times New Roman Italic U+2122 at
+        // ppem 6 in GDI classic, lsb phantom -30 and advance 376 in 26.6, a 6 px advance where rounding each gave 5; r49 49006).
+        if !is_composite && inhibited && !keep_x && !hinted_phantoms && n + 1 < cur.len() {
+            let rx = |x: i32| if !round_x && x_subpixel { math::RoundState::default().round_sp(x) } else { math::round(x) };
+            cur[n + 1].x = rx(scaled[n].x).wrapping_add(rx(scaled[n + 1].x.wrapping_sub(scaled[n].x)));
+        }
         if (self.retained.instruct_control & 1) != 0 || instructions.is_empty() || self.skip_programs {
-            return (cur, self.scan_control());
+            return (cur, self.scan_control(), false);
         }
         // Pure smooth modes (grayscale / ClearType / natural) grid-fit y to the whole-pixel grid and
         // keep x hinted on the 1/16-px subpixel grid: the interpreter runs x-direction MDRP/MIRP with
@@ -847,15 +1077,28 @@ impl<'a> Instance<'a> {
         // metric hinting pass, not rounding the design advance (Arial f@13: 192, not 256).
         // Native's cold MSIRP/IUP traces retain this metric-pass factor.
         // Only the render pass applies it; other modes leave it identity.
-        let overscale = if self.retained.gdi_render && n + 1 < scaled.len() {
-            let sadv = scaled[n + 1].x.wrapping_sub(scaled[n].x);
-            if sadv != 0 { math::fixdiv(compatible_advance.unwrap_or_else(|| math::round(sadv)), sadv).abs() } else { 0x10000 }
+        let overscale = if let Some(root) = ROOT_OVERSCALE.with(|c| c.get()).filter(|_| self.retained.gdi_render && n + 1 < scaled.len()) {
+            root
+        } else if self.retained.gdi_render && n + 1 < scaled.len() {
+            // Scale the advance distance once. Subtracting two rounded phantom positions can be one
+            // subpixel short when the left bearing is fractional (Times italic 'c' at ppem 36).
+            let sadv = math::scale(unscaled[n + 1].x.wrapping_sub(unscaled[n].x), self.x_scale);
+            let compat = compatible_advance.unwrap_or_else(|| math::round(sadv));
+            // Synthetic bold: the bold pixel on the compatible advance, over the advance scaled with the bold
+            // strength added in font units.
+            let (compat, sadv) = if self.bold_fu != 0 {
+                (compat + 64, math::scale(unscaled[n + 1].x + self.bold_fu, self.x_scale).wrapping_sub(scaled[n].x))
+            } else {
+                (compat, sadv)
+            };
+            if sadv != 0 { math::fixdiv(compat, sadv).abs() } else { 0x10000 }
         } else {
             0x10000
         };
         let glyph_zone = Zone { unscaled, original: scaled, cur: cur.clone(), flags, contours };
         let mut gs = GraphicsState::new(self.retained, make_twilight(self.max_twilight), glyph_zone);
         gs.is_composite = is_composite;
+        gs.child_scaled = child_scaled;
         gs.is_glyph = true; // the 1/16-px subpixel round bank is the glyph program's, not prep/fpgm's
         gs.overscale = overscale;
         // GDI-classic builds the x-overscale link memory during the glyph program (inert in every
@@ -878,6 +1121,11 @@ impl<'a> Instance<'a> {
             Ok(()) => {
                 engine.finish_glyph();
                 let mut out = engine.gs.zones[1].cur.clone();
+                // The scan converter reads the on-curve flags the program leaves (Courier New Bold below ppem 84
+                // turns its serif corners' controls on-curve with FLIPRGON, so native scans them as lines; r43 43706).
+                for (oc, f) in on_curve.iter_mut().zip(&engine.gs.zones[1].flags) {
+                    *oc = f & state::ON_CURVE != 0;
+                }
                 // GDI-classic: snapshot the link memory the glyph program built (for the phase-control
                 // post-pass / its verification). Inert otherwise.
                 if engine.gs.gdi_overscale {
@@ -885,9 +1133,10 @@ impl<'a> Instance<'a> {
                 }
                 // Native's simple / composite inner gridfit expose final glyph state;
                 // both begin with prep state, also used when the glyph has no instructions.
-                (out, (engine.gs.ret.dropout_on(), engine.gs.ret.scan_type))
+                let y_ppem = ((self.em16[1] as f64 / 65536.0).round() as i32).max(0);
+                (out, (engine.gs.ret.dropout_on_at(y_ppem, engine.gs.ret.is_rotated, engine.gs.ret.is_stretched), engine.gs.ret.scan_type), engine.gs.ret.scan_word != self.retained.scan_word)
             }
-            Err(_) => (cur, self.scan_control()),
+            Err(_) => (cur, self.scan_control(), false),
         }
     }
 
@@ -916,7 +1165,8 @@ impl<'a> Instance<'a> {
         let inhibited = (self.retained.instruct_control & 1) != 0;
         let round_x = !gi.subpixel_positioned && !self.retained.gdi_render && (!self.retained.compatible_advance || inhibited);
         let sp = !round_x && gi.subpixel_hinting && !gi.vertical_lcd && (!gi.compatible_width || self.retained.gdi_render);
-        let rx = |x: i32| if sp { math::RoundState::default().round_sp(x) } else { math::round(x) };
+        let keep_x = inhibited && self.retained.compatible_advance && !self.retained.gdi_render;
+        let rx = |x: i32| if keep_x { x } else if sp { math::RoundState::default().round_sp(x) } else { math::round(x) };
         p.map(|q| Point::new(rx(math::fixmul(q.x, self.x_scale)), math::round(math::fixmul(q.y, self.y_scale))))
     }
 }

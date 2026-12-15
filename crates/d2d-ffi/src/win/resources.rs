@@ -1,7 +1,7 @@
 //! Brushes, gradient-stop collections, stroke styles, drawing-state blocks and bitmaps. Each wraps
 //! the matching `d2d` handle; the context recovers them with `cast_object_ref`/`cast_object`.
 
-use super::{E_NOTIMPL, col};
+use super::{E_NOTIMPL, col, mat, vec2};
 
 /// Presentation state for surface/HWND/DC-backed bitmaps. Those targets only exist on Windows
 /// (`win::present`); off Windows the `BitmapObj::present` field is therefore always `None`.
@@ -38,7 +38,7 @@ pub(crate) struct SolidBrushObj {
     color: Cell<D2D1_COLOR_F>,
     opacity: Cell<f32>,
     transform: Cell<Matrix3x2>,
-    factory: Option<ID2D1Factory>,
+    pub(crate) factory: Option<ID2D1Factory>,
 }
 impl SolidBrushObj {
     pub(crate) fn new(brush: SolidColorBrush, color: D2D1_COLOR_F, opacity: f32, transform: Matrix3x2) -> Self {
@@ -59,6 +59,12 @@ impl SolidBrushObj {
     /// live state rather than the creation-time `brush` snapshot — native honours post-creation mutation.
     pub(crate) fn current(&self) -> (D2D1_COLOR_F, f32) {
         (self.color.get(), self.opacity.get())
+    }
+    /// The core brush a draw uses: rebuilt from the current colour and opacity, so every draw honours a post-creation
+    /// `SetColor`/`SetOpacity` as native's does (it realizes brushes per draw).
+    pub(crate) fn live(&self, dc: &d2d::DeviceContext) -> SolidColorBrush {
+        let (c, o) = self.current();
+        dc.create_solid_color_brush(col(&c), Some(o))
     }
 }
 impl ID2D1Resource_Impl for SolidBrushObj_Impl {
@@ -109,17 +115,58 @@ pub(crate) enum BrushParams {
     Image { extend: [D2D1_EXTEND_MODE; 2], interp: D2D1_INTERPOLATION_MODE, source: D2D_RECT_F, image: RefCell<Option<ID2D1Image>> },
 }
 
+/// One object answers every brush interface, so the bitmap- and image-brush extend and interpolation setters and getters act on
+/// whichever kind it was created as (an app holding an image brush through a bitmap-brush pointer, which native refuses).
+/// ponytail: QueryInterface succeeds for the other kinds' interfaces where native returns E_NOINTERFACE.
 #[implement(ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1ImageBrush, ID2D1BitmapBrush1)]
 pub(crate) struct PixelBrushObj {
-    pub(crate) brush: PixelBrush,
+    /// The core brush as last realized; a setter marks it `dirty` and the next draw rebuilds it ([`Self::live`]).
+    brush: RefCell<PixelBrush>,
+    dirty: Cell<bool>,
     opacity: Cell<f32>,
     transform: Cell<Matrix3x2>,
     params: RefCell<BrushParams>,
-    factory: Option<ID2D1Factory>,
+    pub(crate) factory: Option<ID2D1Factory>,
 }
 impl PixelBrushObj {
     pub(crate) fn new(brush: PixelBrush, opacity: f32, transform: Matrix3x2, params: BrushParams) -> Self {
-        Self { brush, opacity: Cell::new(opacity), transform: Cell::new(transform), params: RefCell::new(params), factory: None }
+        Self { brush: RefCell::new(brush), dirty: Cell::new(false), opacity: Cell::new(opacity), transform: Cell::new(transform), params: RefCell::new(params), factory: None }
+    }
+    /// The core brush a draw uses: after any setter (opacity, transform, extend modes, interpolation, points, radii, source
+    /// rectangle, bitmap or image), rebuilt from the brush's current state as native realizes brushes per draw (VM: a bitmap
+    /// brush given its extend modes, interpolation, opacity and transform after creation draws as one created with them).
+    pub(crate) fn live(&self, dc: &mut d2d::DeviceContext) -> PixelBrush {
+        if self.dirty.replace(false) {
+            if let Some(b) = self.rebuild(dc) {
+                *self.brush.borrow_mut() = b;
+            }
+        }
+        self.brush.borrow().clone()
+    }
+    fn rebuild(&self, dc: &mut d2d::DeviceContext) -> Option<PixelBrush> {
+        let opacity = self.opacity.get();
+        let m = mat(&self.transform.get());
+        let transform = (m != mat(&IDENTITY_M)).then_some(m);
+        match &*self.params.borrow() {
+            BrushParams::Linear { start, end, stops } => {
+                let so = stops.cast_object_ref::<StopsObj>().ok()?;
+                Some(dc.create_linear_gradient_brush(vec2(start), vec2(end), &so.stops, so.gamma, so.extend, opacity, transform))
+            }
+            BrushParams::Radial { center, offset, radius, stops } => {
+                let so = stops.cast_object_ref::<StopsObj>().ok()?;
+                Some(dc.create_radial_gradient_brush(vec2(center), vec2(offset), *radius, &so.stops, so.gamma, so.extend, opacity, transform))
+            }
+            BrushParams::Bitmap { extend, interp, bitmap } => {
+                let bmp = bitmap.borrow().clone()?;
+                let obj = bmp.cast_object_ref::<BitmapObj>().ok()?;
+                let src = obj.src.borrow();
+                Some(dc.create_bitmap_brush(src.as_ref()?, [extend[0].0 as u32, extend[1].0 as u32], interp.0 as u32, opacity, transform))
+            }
+            BrushParams::Image { extend, interp, source, image } => {
+                let img = image.borrow().clone()?;
+                super::context::image_pixel_brush(dc, &img, source, [extend[0].0 as u32, extend[1].0 as u32], interp.0 as u32, opacity, transform).ok()
+            }
+        }
     }
     /// Record the creating factory (chained before `.into()`), for `GetFactory`.
     pub(crate) fn with_factory(mut self, factory: ID2D1Factory) -> Self {
@@ -134,9 +181,11 @@ impl ID2D1Resource_Impl for PixelBrushObj_Impl {
 }
 impl ID2D1Brush_Impl for PixelBrushObj_Impl {
     fn SetOpacity(&self, o: f32) {
+        self.dirty.set(true);
         self.opacity.set(o);
     }
     fn SetTransform(&self, t: *const Matrix3x2) {
+        self.dirty.set(true);
         if !t.is_null() {
             self.transform.set(unsafe { *t });
         }
@@ -152,11 +201,13 @@ impl ID2D1Brush_Impl for PixelBrushObj_Impl {
 }
 impl ID2D1LinearGradientBrush_Impl for PixelBrushObj_Impl {
     fn SetStartPoint(&self, p: &Vector2) {
+        self.dirty.set(true);
         if let BrushParams::Linear { start, .. } = &mut *self.params.borrow_mut() {
             *start = *p;
         }
     }
     fn SetEndPoint(&self, p: &Vector2) {
+        self.dirty.set(true);
         if let BrushParams::Linear { end, .. } = &mut *self.params.borrow_mut() {
             *end = *p;
         }
@@ -181,21 +232,25 @@ impl ID2D1LinearGradientBrush_Impl for PixelBrushObj_Impl {
 }
 impl ID2D1RadialGradientBrush_Impl for PixelBrushObj_Impl {
     fn SetCenter(&self, p: &Vector2) {
+        self.dirty.set(true);
         if let BrushParams::Radial { center, .. } = &mut *self.params.borrow_mut() {
             *center = *p;
         }
     }
     fn SetGradientOriginOffset(&self, p: &Vector2) {
+        self.dirty.set(true);
         if let BrushParams::Radial { offset, .. } = &mut *self.params.borrow_mut() {
             *offset = *p;
         }
     }
     fn SetRadiusX(&self, r: f32) {
+        self.dirty.set(true);
         if let BrushParams::Radial { radius, .. } = &mut *self.params.borrow_mut() {
             radius[0] = r;
         }
     }
     fn SetRadiusY(&self, r: f32) {
+        self.dirty.set(true);
         if let BrushParams::Radial { radius, .. } = &mut *self.params.borrow_mut() {
             radius[1] = r;
         }
@@ -232,26 +287,31 @@ impl ID2D1RadialGradientBrush_Impl for PixelBrushObj_Impl {
 }
 impl ID2D1ImageBrush_Impl for PixelBrushObj_Impl {
     fn SetImage(&self, i: Ref<ID2D1Image>) {
+        self.dirty.set(true);
         if let BrushParams::Image { image, .. } = &*self.params.borrow() {
             *image.borrow_mut() = i.as_ref().map(|i| i.clone());
         }
     }
     fn SetExtendModeX(&self, m: D2D1_EXTEND_MODE) {
-        if let BrushParams::Image { extend, .. } = &mut *self.params.borrow_mut() {
+        self.dirty.set(true);
+        if let BrushParams::Image { extend, .. } | BrushParams::Bitmap { extend, .. } = &mut *self.params.borrow_mut() {
             extend[0] = m;
         }
     }
     fn SetExtendModeY(&self, m: D2D1_EXTEND_MODE) {
-        if let BrushParams::Image { extend, .. } = &mut *self.params.borrow_mut() {
+        self.dirty.set(true);
+        if let BrushParams::Image { extend, .. } | BrushParams::Bitmap { extend, .. } = &mut *self.params.borrow_mut() {
             extend[1] = m;
         }
     }
     fn SetInterpolationMode(&self, m: D2D1_INTERPOLATION_MODE) {
-        if let BrushParams::Image { interp, .. } = &mut *self.params.borrow_mut() {
+        self.dirty.set(true);
+        if let BrushParams::Image { interp, .. } | BrushParams::Bitmap { interp, .. } = &mut *self.params.borrow_mut() {
             *interp = m;
         }
     }
     fn SetSourceRectangle(&self, r: *const D2D_RECT_F) {
+        self.dirty.set(true);
         if let (false, BrushParams::Image { source, .. }) = (r.is_null(), &mut *self.params.borrow_mut()) {
             *source = unsafe { *r };
         }
@@ -263,19 +323,19 @@ impl ID2D1ImageBrush_Impl for PixelBrushObj_Impl {
     }
     fn GetExtendModeX(&self) -> D2D1_EXTEND_MODE {
         match &*self.params.borrow() {
-            BrushParams::Image { extend, .. } => extend[0],
+            BrushParams::Image { extend, .. } | BrushParams::Bitmap { extend, .. } => extend[0],
             _ => D2D1_EXTEND_MODE(0),
         }
     }
     fn GetExtendModeY(&self) -> D2D1_EXTEND_MODE {
         match &*self.params.borrow() {
-            BrushParams::Image { extend, .. } => extend[1],
+            BrushParams::Image { extend, .. } | BrushParams::Bitmap { extend, .. } => extend[1],
             _ => D2D1_EXTEND_MODE(0),
         }
     }
     fn GetInterpolationMode(&self) -> D2D1_INTERPOLATION_MODE {
         match &*self.params.borrow() {
-            BrushParams::Image { interp, .. } => *interp,
+            BrushParams::Image { interp, .. } | BrushParams::Bitmap { interp, .. } => *interp,
             _ => D2D1_INTERPOLATION_MODE(0),
         }
     }
@@ -287,41 +347,45 @@ impl ID2D1ImageBrush_Impl for PixelBrushObj_Impl {
 }
 impl ID2D1BitmapBrush_Impl for PixelBrushObj_Impl {
     fn SetExtendModeX(&self, m: D2D1_EXTEND_MODE) {
-        if let BrushParams::Bitmap { extend, .. } = &mut *self.params.borrow_mut() {
+        self.dirty.set(true);
+        if let BrushParams::Bitmap { extend, .. } | BrushParams::Image { extend, .. } = &mut *self.params.borrow_mut() {
             extend[0] = m;
         }
     }
     fn SetExtendModeY(&self, m: D2D1_EXTEND_MODE) {
-        if let BrushParams::Bitmap { extend, .. } = &mut *self.params.borrow_mut() {
+        self.dirty.set(true);
+        if let BrushParams::Bitmap { extend, .. } | BrushParams::Image { extend, .. } = &mut *self.params.borrow_mut() {
             extend[1] = m;
         }
     }
     fn SetInterpolationMode(&self, m: D2D1_BITMAP_INTERPOLATION_MODE) {
+        self.dirty.set(true);
         // Legacy setter: NEAREST/LINEAR map onto the full mode.
-        if let BrushParams::Bitmap { interp, .. } = &mut *self.params.borrow_mut() {
+        if let BrushParams::Bitmap { interp, .. } | BrushParams::Image { interp, .. } = &mut *self.params.borrow_mut() {
             *interp = D2D1_INTERPOLATION_MODE(m.0);
         }
     }
     fn SetBitmap(&self, b: Ref<ID2D1Bitmap>) {
+        self.dirty.set(true);
         if let BrushParams::Bitmap { bitmap, .. } = &*self.params.borrow() {
             *bitmap.borrow_mut() = b.as_ref().map(|b| b.clone());
         }
     }
     fn GetExtendModeX(&self) -> D2D1_EXTEND_MODE {
         match &*self.params.borrow() {
-            BrushParams::Bitmap { extend, .. } => extend[0],
+            BrushParams::Bitmap { extend, .. } | BrushParams::Image { extend, .. } => extend[0],
             _ => D2D1_EXTEND_MODE(0),
         }
     }
     fn GetExtendModeY(&self) -> D2D1_EXTEND_MODE {
         match &*self.params.borrow() {
-            BrushParams::Bitmap { extend, .. } => extend[1],
+            BrushParams::Bitmap { extend, .. } | BrushParams::Image { extend, .. } => extend[1],
             _ => D2D1_EXTEND_MODE(0),
         }
     }
     fn GetInterpolationMode(&self) -> D2D1_BITMAP_INTERPOLATION_MODE {
         match &*self.params.borrow() {
-            BrushParams::Bitmap { interp, .. } => {
+            BrushParams::Bitmap { interp, .. } | BrushParams::Image { interp, .. } => {
                 D2D1_BITMAP_INTERPOLATION_MODE((*interp != D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR) as i32)
             }
             _ => D2D1_BITMAP_INTERPOLATION_MODE(0),
@@ -335,13 +399,14 @@ impl ID2D1BitmapBrush_Impl for PixelBrushObj_Impl {
 }
 impl ID2D1BitmapBrush1_Impl for PixelBrushObj_Impl {
     fn SetInterpolationMode1(&self, m: D2D1_INTERPOLATION_MODE) {
-        if let BrushParams::Bitmap { interp, .. } = &mut *self.params.borrow_mut() {
+        self.dirty.set(true);
+        if let BrushParams::Bitmap { interp, .. } | BrushParams::Image { interp, .. } = &mut *self.params.borrow_mut() {
             *interp = m;
         }
     }
     fn GetInterpolationMode1(&self) -> D2D1_INTERPOLATION_MODE {
         match &*self.params.borrow() {
-            BrushParams::Bitmap { interp, .. } => *interp,
+            BrushParams::Bitmap { interp, .. } | BrushParams::Image { interp, .. } => *interp,
             _ => D2D1_INTERPOLATION_MODE(0),
         }
     }

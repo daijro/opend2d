@@ -954,7 +954,8 @@ fn read_via_loader(loader: &IDWriteFontFileLoader, key: &[u8]) -> WResult<Vec<u8
 
 /// `CreateFontFace`: build a face from the first file (one file per TrueType/OpenType face) at
 /// `index`. Returns the same [`FaceObj`] the system collection yields.
-pub(crate) fn make_font_face(numfiles: u32, files: *const Option<IDWriteFontFile>, index: u32) -> WResult<IDWriteFontFace> {
+/// `IDWriteFactory::CreateFontFace`: the face of `index` in the first file, under the simulations asked for.
+pub(crate) fn make_font_face(numfiles: u32, files: *const Option<IDWriteFontFile>, index: u32, sims: u16) -> WResult<IDWriteFontFace> {
     if numfiles == 0 || files.is_null() {
         return Err(E_INVALIDARG.into());
     }
@@ -966,7 +967,7 @@ pub(crate) fn make_font_face(numfiles: u32, files: *const Option<IDWriteFontFile
     let family = family_name(&bytes, index);
     // Preserve this file's form (path vs in-memory) so the face's GetFiles round-trips like native.
     let source = file.cast_object_ref::<FontFileObj>().map(|f| f.as_source()).unwrap_or_else(|_| super::fonts::FontSource::Bytes(bytes.clone()));
-    let face: IDWriteFontFace7 = FaceObj { bytes, index, family, source, sims: 0, axis_values: Vec::new() }.into();
+    let face: IDWriteFontFace7 = FaceObj { bytes, index, family, source, sims, axis_values: Vec::new() }.into();
     Ok(face.cast()?)
 }
 

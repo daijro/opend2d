@@ -5,7 +5,7 @@
 use windows::Win32::Graphics::Imaging::*;
 use windows_core::GUID;
 
-// The CoTaskMemAlloc/PropVariantClear test-link stubs live in `bitmap_tests` (same test binary).
+// The off-Windows CoTaskMemAlloc/PropVariantClear symbols are defined for real in `meta.rs`.
 
 fn getstr(f: impl Fn(&mut [u16], *mut u32) -> windows_core::Result<()>) -> String {
     let mut n = 0u32;

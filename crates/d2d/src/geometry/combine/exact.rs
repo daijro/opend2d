@@ -8,7 +8,14 @@
 
 use std::cmp::Ordering;
 
-const LIMBS: usize = 6; // 384 bits of magnitude
+const LIMBS: usize = 6; // 384 bits of magnitude: holds every exact predicate on our workspace
+// coordinates (|v| < 2^49 after the fit workspace). The deepest product cross-multiplies two
+// intersections' rational coordinates — a numerator (~coord·det, under 2^152) times a determinant
+// (under 2^101) — reaching ~2^248, which 256 bits would hold BUT the lib test also drives products to
+// 2^300 (an extends-past-i128 stress), and a `mul` guard that a reachable value trips is a crash. 384
+// bits clears both with margin, so the guard is unreachable. The speedup is the i128 fast path for
+// narrow segments (`Seg::small`), NOT the Big width, so this stays the proven 6-limb type. WPF's
+// RobustIntersections instead sizes digit classes (CZ64/CZ128/CZ192) per predicate for 2^30 coords.
 
 /// A signed integer as sign and 384-bit magnitude (little-endian limbs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +115,12 @@ impl Big {
                 out[i + j] = t as u64;
                 carry = t >> 64;
             }
+            // Overflow guard: the dropped carry and any high partial product self.mag[i]*o.mag[j>=LIMBS-i]
+            // must be zero, or the magnitude exceeds 384 bits (would silently truncate). Unreachable for
+            // our predicates (deepest ~2^248) and the lib stress (2^300); a DEBUG tripwire kept in case
+            // the workspace coordinate bound ever widens past |v| < 2^76.
+            debug_assert!(carry == 0, "exact::Big::mul 384-bit overflow (carry)");
+            debug_assert!(o.mag[LIMBS - i..].iter().all(|&d| d == 0), "exact::Big::mul 384-bit overflow (high limb)");
         }
         let r = Big { neg: self.neg != o.neg, mag: out };
         if r.is_zero() { Big::ZERO } else { r }

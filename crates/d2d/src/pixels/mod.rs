@@ -71,12 +71,23 @@ pub struct Target<'a> {
     src_f: Option<[f32; 4]>,
     /// The draw's clip as a pixel rect (see [`copy_tess::fill_copy_in`]); `None` is the whole target.
     clip: Option<[i32; 4]>,
+    /// Drawing inside a layer pushed with IGNORE_ALPHA ([`Self::in_ignore_alpha_layer`]).
+    ignore_alpha_layer: bool,
 }
 
 impl<'a> Target<'a> {
     /// This target drawing under the pushed clips' pixel rect.
     pub(crate) fn with_clip(self, clip: Option<[i32; 4]>) -> Self {
         Target { clip, ..self }
+    }
+
+    /// Inside a layer pushed with IGNORE_ALPHA, an anti-aliased COPY rect fills by the trapezoid walk's
+    /// 1/16 edge coverage rather than the rect special case's eighths, and every COPY walk composites
+    /// through [`copy_tess::Cov::lerp_ignore_alpha`] from the unquantised source ([`Self::with_src_f`]) (VM
+    /// probes: AA rects drawn under COPY inside such a layer, their edges 11/16 and 7/16 where the eighths
+    /// give 6/8 and 3/8).
+    pub(crate) fn in_ignore_alpha_layer(self, ignore_alpha_layer: bool) -> Self {
+        Target { ignore_alpha_layer, ..self }
     }
 
     pub fn new(buf: &'a mut PixelBuffer) -> Self {
@@ -86,7 +97,7 @@ impl<'a> Target<'a> {
         } else {
             [0, 1, 2, 3]
         };
-        Self { buf, order, src_f: None, clip: None }
+        Self { buf, order, src_f: None, clip: None, ignore_alpha_layer: false }
     }
 
     /// Supply the unquantised premultiplied source (0..1 BGRA) for a MIN/ADD/MAX fill, so its blend
@@ -123,6 +134,10 @@ impl<'a> Target<'a> {
     /// fall out of the general coverage path as full-coverage (no fringe), matching native's
     /// `FillRegionShapeWriteOnce` fast path byte-for-byte without a separate branch.
     pub fn fill_rect(&mut self, rect: [f32; 4], src: [u8; 4], aa: Aa, blend: Blend) {
+        if self.ignore_alpha_layer && blend == Blend::Copy && aa == Aa::PerPrimitive {
+            let [l, t, r, b] = rect;
+            return self.fill_path(&[vec![[l, t], [r, t], [r, b], [l, b]]], FillMode::Winding, src, aa, blend, true);
+        }
         let (w, h) = (self.w(), self.h());
         rasterize_rect(rect, aa, w, h, |x, y, cov| self.blend_px_rounded(x, y, src, cov, blend, true));
     }
@@ -179,9 +194,10 @@ impl<'a> Target<'a> {
         // takes the faithful active-edge-list walk — Winding and Alternate (even-odd), convex, concave,
         // self-intersecting, or multi-contour — which pairs active edges by the fill rule.
         let single_axis_rect = is_single_axis_rect(figures);
-        // MIN of an opaque brush takes the same opaque walk (it needs no alpha blending either).
-        let opaque_min = blend == Blend::Min && src[3] == 255;
-        if (blend == Blend::Copy || opaque_min) && aa == Aa::PerPrimitive && !single_axis_rect && !figures.iter().all(|f| f.is_empty()) {
+        // MIN takes the same walk: d2d1 keeps WARP's own tessellator only for a blend that applies coverage through
+        // its alpha (SOURCE_OVER, ADD, MAX), and COPY and MIN lerp by it instead (MIN toward white), at any opacity.
+        let min = blend == Blend::Min;
+        if (blend == Blend::Copy || min) && aa == Aa::PerPrimitive && (!single_axis_rect || (self.ignore_alpha_layer && blend == Blend::Copy)) && !figures.iter().all(|f| f.is_empty()) {
             let (w, h) = (self.w(), self.h());
             let slices: Vec<&[[f32; 2]]> = figures.iter().map(|f| f.as_slice()).collect();
             let alternate = fill == FillMode::Alternate;
@@ -190,7 +206,14 @@ impl<'a> Target<'a> {
                 let (i, o) = (y * self.buf.stride + x * 4, self.order);
                 let p = &mut self.buf.data[i..i + 4];
                 let dst = [p[o[0]], p[o[1]], p[o[2]], p[o[3]]];
-                let out = if opaque_min { cov.min_white(dst, src) } else { cov.lerp(dst, src) };
+                let out = match (min, self.src_f) {
+                    // The unquantised source, read through the R↔B swap as below, when the caller has it.
+                    (true, Some(sf)) => cov.min_white_f(dst, [2, 1, 0, 3].map(|k| sf[k] * 255.0)),
+                    (true, None) => cov.min_white(dst, src),
+                    // `sf` is straight RGBA (see `blend_px`'s MIN); `dst` is logical BGRA.
+                    (false, Some(sf)) if self.ignore_alpha_layer => cov.lerp_ignore_alpha(dst, [sf[2], sf[1], sf[0], sf[3]]),
+                    _ => cov.lerp(dst, src),
+                };
                 for l in 0..4 {
                     p[o[l]] = out[l];
                 }
@@ -209,8 +232,27 @@ impl<'a> Target<'a> {
         } else {
             figures
         };
-        // A rectangle's own fill (not a geometry) keeps the once-rounded source-over (see `blend_px_rounded`).
+        // A rectangle's own fill (not a geometry) keeps the once-rounded source-over (see `blend_px_rounded`), on the axes. Off
+        // them it is drawn as any shape, its coverage-weighted source merged as the output merger does, `dst·(255 − sα)` in
+        // the high-byte form (VM: r50 52612's and 52699's underlines under a 26° and an 80° turn, FillRectangle of the same
+        // rect 1 px off at one-sample coverage, 223·251 merging to 219 where the exact /255 gives 219.502).
         let (w, h) = (self.w(), self.h());
+        if !geometry && blend == Blend::SourceOver && !is_single_axis_rect(figures) {
+            let order = self.order;
+            let stride = self.buf.stride;
+            let data = &mut self.buf.data;
+            rasterize_edges(&figure_edges(figures), fill, aa, w, h, |x, y, cov| {
+                let (i, p) = (y * stride + x * 4, src);
+                let k = (cov.min(64) as f32 * 255.0 / 64.0).round_ties_even() as i32;
+                let cs: [i32; 4] = core::array::from_fn(|l| { let t = p[l] as i32 * k; (t + (t >> 8) + 128) >> 8 });
+                let ia = 255 - cs[3];
+                for l in 0..4 {
+                    let t = data[i + order[l]] as i32 * ia;
+                    data[i + order[l]] = (cs[l] + ((t + (t >> 8) + 128) >> 8)).clamp(0, 255) as u8;
+                }
+            });
+            return;
+        }
         rasterize_edges(&figure_edges(figures), fill, aa, w, h, |x, y, cov| self.blend_px_rounded(x, y, src, cov, blend, !geometry));
     }
 
@@ -614,6 +656,21 @@ pub(crate) fn blend_cov(dst: [u8; 4], src: [u8; 4], c: f32, blend: Blend) -> [u8
     }
 }
 
+/// [`rasterize_rect`]'s per-primitive 8×8 coverage over the rect's exact edges, unsnapped: a sample `(k + ½)/8` counts when it
+/// lies at or past the left/top edge and before the right/bottom one. Above 8bpc precision a sampled DrawBitmap's edges take
+/// this (VM g70: an edge at 21.5638 covers the sample at 21.5625, 5/8, where the 1/256 snap to 21.5625 left it out at
+/// precision 0; one at 3.0625076 leaves the sample at 3.0625 out, 7/8).
+pub(crate) fn rasterize_rect_unsnapped(rect: [f32; 4], w: usize, h: usize, f: impl FnMut(usize, usize, u32)) {
+    let outer = CROP_EIGHTHS.with(|c| c.replace(true));
+    rasterize_rect(rect, Aa::PerPrimitive, w, h, f);
+    CROP_EIGHTHS.with(|c| c.set(outer));
+}
+
+thread_local! {
+    /// Set while an image rectangle's crop fill rasterizes ([`rasterize_rect`]'s unsnapped eighths).
+    pub(crate) static CROP_EIGHTHS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
 /// Rasterize an axis-aligned device rectangle's coverage, calling `f(x, y, samples∈1..=64)` once per
 /// covered pixel. Format-independent — the BGRA8 [`Target`] and the float target (`crate::float`)
 /// share it, so the 8×8 coverage rule is pinned in one place. Empty/inverted/non-finite rects and
@@ -627,7 +684,10 @@ pub(crate) fn rasterize_rect(rect: [f32; 4], aa: Aa, w: usize, h: usize, mut f: 
         // WARP snaps each edge to the 24.8 device grid (round-half-up) before the centre/top-left
         // test; an edge landing within 1/256 above a pixel centre thus covers that pixel (clal-d).
         // `v as f32` matches the device coords' single-precision origin, as the AA `e8` path does.
-        let snap = |v: f64| ((v as f32 * 256.0 + 0.5).floor() as f64) / 256.0;
+        // A CUBIC or MULTI_SAMPLE_LINEAR crop's alpha blit takes its edges unsnapped here too (below; r30 42288: an
+        // aliased crop edge at x 12.5016 covers the pixel centre 12.5, which the snap to 12.5 left out).
+        let unsnapped = CROP_EIGHTHS.with(|c| c.get());
+        let snap = |v: f64| if unsnapped { v as f32 as f64 } else { ((v as f32 * 256.0 + 0.5).floor() as f64) / 256.0 };
         let (l, t, r, b) = (snap(l), snap(t), snap(r), snap(b));
         for y in 0..h {
             let cy = y as f64 + 0.5;
@@ -647,7 +707,12 @@ pub(crate) fn rasterize_rect(rect: [f32; 4], aa: Aa, w: usize, h: usize, mut f: 
     // 1/256 to nearest, then goes to eighths as `(8·q + 127) >> 8`, and a pixel's coverage is its
     // x-eighths × y-eighths of 64 (r5 5887: x 23.6228 covers 3/8, y 56.6894 3/8; r3 2957: y 27.1960
     // covers 6/8; a .6905 edge covers 2/8, not truncation's 3/8: q8829-*, bre-*, r9 14672).
-    let e8 = |v: f64| (8 * (v as f32 * 256.0).round_ties_even() as i32 as i64 + 127) >> 8;
+    // A CUBIC or MULTI_SAMPLE_LINEAR image rectangle's crop fill (a cropped effect or flood) is an alpha blit that takes
+    // each edge's eighths from the device edge itself, half rounding down, without the 1/256 snap (VM: a crop's left edge
+    // at x 24.4375 covers 5/8 of its pixel, at 24.4376 4/8, where both snap to 24.4375; r27 32183).
+    let unsnapped = CROP_EIGHTHS.with(|c| c.get());
+    // (Unsnapped: the first eighth at or past the edge, clamped so a huge edge's span cannot overflow.)
+    let e8 = |v: f64| if unsnapped { (8.0 * v - 0.5).ceil().clamp(i64::MIN as f64 / 2.0, i64::MAX as f64 / 2.0) as i64 } else { (8 * (v as f32 * 256.0).round_ties_even() as i32 as i64 + 127) >> 8 };
     let (l8, t8, r8, b8) = (e8(l), e8(t), e8(r), e8(b));
     let span = |lo: i64, hi: i64, n: usize| ((lo >> 3).clamp(0, n as i64) as usize, ((hi + 7) >> 3).clamp(0, n as i64) as usize);
     let ((x0, x1), (y0, y1)) = (span(l8, r8, w), span(t8, b8, h));

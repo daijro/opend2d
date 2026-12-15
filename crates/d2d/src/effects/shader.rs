@@ -64,13 +64,17 @@ fn content_dims(rect: [i32; 4]) -> (f32, f32) {
 }
 
 /// Fit the per-input TEXCOORD plane the way WARP's rasteriser does: the default effect VS emits, at
-/// each corner of the draw quad (= the input's 1:1 output rect `[l, t, r, b]`), the input's normalized
-/// coordinate `(pos − origin)/texture_size` and its per-texel step `.zw`; WARP splits the quad into two
-/// triangles and fits each of the four components with [`setup_triangle_attr`] (exact-area reciprocal).
-/// Returns `[triangle][component]` plane coefficients. This matches native at the ±1-ULP edges that an
-/// analytic `(pos − origin)/size` misses (the unit-triangle fit drops ~ULP — see `warp/plane.rs`), the
-/// way `builtin::filters_hp` already does for the blur passes.
-pub(super) fn fit_input_planes(rect: [i32; 4], dim_x: f32, dim_y: f32) -> [[[f32; 3]; 4]; 2] {
+/// each corner of the draw quad `quad` (the pass's output rect: what is drawn of the shader's 1:1 output), input
+/// `rect`'s normalized coordinate `(pos − origin)/texture_size` and its per-texel step `.zw`; WARP splits the quad
+/// into two triangles and fits each of the four components with [`setup_triangle_attr`] at the corners' positions
+/// in the pass's render target, `org` past the effect-space ones (the device pixel of the effect's origin for the
+/// draw onto the target, the atlas place for an intermediate).
+/// Returns `[triangle][component]` plane coefficients. The fit drops an ULP off a gradient whose quad is not a
+/// power of two, and where the result lands depends on the render-target position: a tap the analytic
+/// `(pos − origin)/size` puts on a texel centre then sits an ULP below it, which WARP's LINEAR sample blends
+/// (VM: a 0/255 checker read through an identity LINEAR shader marks exactly the pixels this fit puts below a
+/// centre, on a bitmap and on an atlased intermediate, over 16×55..62×53 quads drawn at offsets).
+pub(super) fn fit_input_planes(rect: [i32; 4], dim_x: f32, dim_y: f32, quad: [i32; 4], org: [i32; 2], rt: Option<[f32; 2]>) -> [[[f32; 3]; 4]; 2] {
     use crate::warp::plane::setup_triangle_attr;
     let [l, t, r, b] = rect;
     let (w, h) = ((r - l) as f32, (b - t) as f32);
@@ -82,26 +86,96 @@ pub(super) fn fit_input_planes(rect: [i32; 4], dim_x: f32, dim_y: f32) -> [[[f32
     let (ud_y, uc_y) = crate::sampling::float_plane(0.0, h, t as f32, b as f32, dim_y);
     // Per-vertex value: [u, v, per-texel step x, per-texel step y].
     let corner = |x: i32, y: i32| [ud_x * x as f32 + uc_x, ud_y * y as f32 + uc_y, ud_x, ud_y];
+    // The draw's quad: the pass's output rect, at whose corners the default VS writes the texcoords (VM DDI).
+    let [l, t, r, b] = quad;
+    // Its vertex buffer holds clip-space positions, the corner through [2/W, −1 + 2·org.x/W, −2/H, 1 − 2·org.y/H] in f32.
+    // A corner that lands past the render target's edge (an f32 ulp past it, for a quad flush with the target) is
+    // clipped there before WARP sets up the planes (r29b 41131: a 32x96 target's bottom row at y −1.000000119).
+    if let Some([w, h]) = rt {
+        let c = [2.0 / w, -1.0 + 2.0 * org[0] as f32 / w, -2.0 / h, 1.0 - 2.0 * org[1] as f32 / h];
+        let ndc = |x: i32, y: i32| [x as f32 * c[0] + c[1], y as f32 * c[2] + c[3]];
+        if [(l, t), (r, t), (l, b), (r, b)].iter().any(|&(x, y)| ndc(x, y).iter().any(|v| v.abs() > 1.0)) {
+            return [[(r, t), (l, t), (r, b)], [(l, b), (l, t), (r, b)]].map(|tri| {
+                let poly: Vec<[f32; 7]> = tri.iter().map(|&(x, y)| {
+                    let (p, a) = (ndc(x, y), corner(x, y));
+                    [p[0], p[1], 1.0, a[0], a[1], a[2], a[3]]
+                }).collect();
+                let poly = clip_to_rt(poly);
+                let px = |v: &[f32; 7]| {
+                    let rw = 1.0 / v[2];
+                    [(v[0] * rw) * (w * 0.5) + w * 0.5, (-(v[1] * rw)) * (h * 0.5) + h * 0.5].map(|q| (q * 256.0).round_ties_even() as i64)
+                };
+                // ponytail: the fan's largest triangle carries the plane; a quad clipped by more than a sliver would need
+                // each fan triangle's own plane by pixel.
+                let fan = (1..poly.len().saturating_sub(1)).map(|i| [poly[0], poly[i], poly[i + 1]]).max_by_key(|v| {
+                    let p = v.map(|v| px(&v));
+                    ((p[1][0] - p[0][0]) as i128 * (p[2][1] - p[0][1]) as i128 - (p[2][0] - p[0][0]) as i128 * (p[1][1] - p[0][1]) as i128).abs()
+                });
+                let Some(v) = fan else { return [[0.0, 0.0, 0.0]; 4] };
+                let p = v.map(|v| px(&v));
+                core::array::from_fn(|k| setup_triangle_attr(p.map(|q| q[0]), p.map(|q| q[1]), v.map(|v| v[3 + k])))
+            });
+        }
+    }
     let tris = [[(l, t), (r, b), (r, t)], [(l, b), (l, t), (r, b)]];
     tris.map(|tri| {
-        let sx = tri.map(|(x, _)| x as i64 * 256);
-        let sy = tri.map(|(_, y)| y as i64 * 256);
+        let sx = tri.map(|(x, _)| (x as i64 + org[0] as i64) * 256);
+        let sy = tri.map(|(_, y)| (y as i64 + org[1] as i64) * 256);
         let v = tri.map(|(x, y)| corner(x, y));
         core::array::from_fn(|c| setup_triangle_attr(sx, sy, [v[0][c], v[1][c], v[2][c]]))
     })
 }
 
-/// Evaluate the fitted TEXCOORD planes ([`fit_input_planes`]) at pixel centre `(px, py)`: pick the
+/// Clip a clip-space polygon `[x, y, w, attributes..]` to the render target as WARP does: the planes w ≥ 0, x ≥ −w,
+/// x ≤ w, y ≤ w, y ≥ −w in turn, each crossing interpolated from its inside endpoint, the differences in f32 and the
+/// multiply, divide and add in f64.
+fn clip_to_rt(mut poly: Vec<[f32; 7]>) -> Vec<[f32; 7]> {
+    for k in 0..5 {
+        let d = |v: &[f32; 7]| [v[2], v[0] + v[2], v[2] - v[0], v[2] - v[1], v[1] + v[2]][k];
+        let mut out = Vec::new();
+        for i in 0..poly.len() {
+            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+            let (da, db) = (d(&a), d(&b));
+            if da >= 0.0 {
+                out.push(a);
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                let (a, b, da, db) = if da >= 0.0 { (a, b, da, db) } else { (b, a, db, da) };
+                out.push(core::array::from_fn(|c| ((b[c] - a[c]) as f64 * da as f64 / (da - db) as f64 + a[c] as f64) as f32));
+            }
+        }
+        poly = out;
+    }
+    poly
+}
+
+/// Evaluate the fitted TEXCOORD planes ([`fit_input_planes`]) at effect-space pixel centre `(px, py)`: pick the
 /// triangle the pixel falls in (the quad's diagonal split, as WARP's rasteriser does) and evaluate the
-/// four components in WARP's add order (`a[0]·px + (a[1]·py + a[2])`). Returns `[u, v, step_x, step_y]`.
-pub(super) fn eval_input_texcoord(planes: &[[[f32; 3]; 4]; 2], rect: [i32; 4], px: f32, py: f32) -> [f32; 4] {
+/// four components in WARP's add order (`a[0]·px + (a[1]·py + a[2])`) at the render-target position, `org` on.
+/// Returns `[u, v, step_x, step_y]`.
+pub(super) fn eval_input_texcoord(planes: &[[[f32; 3]; 4]; 2], rect: [i32; 4], px: f32, py: f32, org: [i32; 2]) -> [f32; 4] {
     let [l, t, r, b] = rect;
     let (w, h) = ((r - l) as f32, (b - t) as f32);
     let k = usize::from((py - t as f32) * w > (px - l as f32) * h);
+    let (px, py) = (px + org[0] as f32, py + org[1] as f32);
     core::array::from_fn(|c| {
         let a = &planes[k][c];
         a[0] * px + (a[1] * py + a[2])
     })
+}
+
+/// Whether the shader writes its output only with one `sample` (the whole `o0`, unsaturated) and has no flow control:
+/// WARP compiles such a pass to its integer pipeline, whose LINEAR sample truncates to the byte before an 8-bit
+/// store, where any other shader takes the sample as a float (WARP JIT: a texcoord-offset copy shader truncates
+/// `>> 7` and blends in integer, a gain shader converts the same fixed-point sample to float).
+fn pure_copy(shader: &Shader) -> bool {
+    let insts = &shader.program.insts;
+    let writes_o = |i: &d2d_shader::sm4::Inst| i.operands.first().is_some_and(|o| o.ty == 2);
+    let samples: Vec<_> = insts.iter().filter(|i| matches!(i.op, Opcode::Sample | Opcode::SampleL | Opcode::SampleB | Opcode::SampleD | Opcode::SampleC | Opcode::SampleCLz | Opcode::Ld | Opcode::Gather4)).collect();
+    let flow = insts.iter().any(|i| matches!(i.op, Opcode::Loop | Opcode::If | Opcode::Switch | Opcode::Discard | Opcode::Breakc | Opcode::Continue));
+    let [s] = samples[..] else { return false };
+    let full = s.operands.first().is_some_and(|o| o.ty == 2 && o.indices.first().is_some_and(|i| matches!(i, d2d_shader::sm4::Index::Imm(0))) && matches!(o.sel, d2d_shader::sm4::Sel::Mask(0xf)));
+    !flow && s.op == Opcode::Sample && !s.saturate && full && insts.iter().filter(|i| writes_o(i)).count() == 1
 }
 
 /// One realized pixel-shader draw transform: the parsed shader, its `b0` bytes, the input arity and
@@ -151,7 +225,16 @@ pub struct ShaderNode {
     /// pixel. [`planes_for`] reuses a cached entry only while `(rect, dim)` still match, so it is computed
     /// once per input per draw and a later draw with a different rect recomputes: self-invalidating, so
     /// it needs no explicit per-draw clear. [perf]
-    input_planes: RefCell<Vec<Option<([i32; 4], (f32, f32), [[[f32; 3]; 4]; 2])>>>,
+    input_planes: RefCell<Vec<Option<([i32; 4], (f32, f32), [i32; 4], [i32; 2], [[[f32; 3]; 4]; 2])>>>,
+    /// This draw's output quad (the pass's output rect), when bounded ([`ShaderNode::set_quad`]).
+    quad: std::cell::Cell<Option<[i32; 4]>>,
+    /// Where this draw's effect-space pixels sit in the render target the pass writes ([`ShaderNode::set_origin`]).
+    origin: std::cell::Cell<[i32; 2]>,
+    /// The size of that render target when the pass draws onto the draw's own target ([`ShaderNode::set_rt`]).
+    rt: std::cell::Cell<Option<[f32; 2]>>,
+    /// The shader's output is one `sample` of an input, unaltered ([`pure_copy`]): WARP fuses such a pass into its
+    /// integer pipeline.
+    copy: bool,
     /// The per-input `(device rect, normalizing dim)` for the current draw, computed once and reused by
     /// every pixel's `fill_inputs` and sample closure. Both are fixed for a draw (they come from the
     /// graph's input bounds and kinds), so [`ensure_draw_inputs`] fills this on the first pixel and the
@@ -189,6 +272,7 @@ impl ShaderNode {
         });
         let pre = predecode_shader(&shader);
         let scratch = RefCell::new(ExecScratch::new(&shader));
+        let copy = pure_copy(&shader);
         Ok(Rc::new(ShaderNode {
             shader,
             cbuffer,
@@ -202,6 +286,10 @@ impl ShaderNode {
             quad_cache: RefCell::new(std::collections::HashMap::new()),
             filter,
             input_planes: RefCell::new(Vec::new()),
+            quad: std::cell::Cell::new(None),
+            origin: std::cell::Cell::new([0, 0]),
+            rt: std::cell::Cell::new(None),
+            copy,
             draw_inputs: RefCell::new((Vec::new(), Vec::new())),
         }))
     }
@@ -251,9 +339,11 @@ impl ShaderNode {
         self.quad_cache.borrow().len()
     }
 
-    /// Input `slot`'s requested-rect reach past the output rect (`[l, t, r, b]`; see `reach`).
+    /// Input `slot`'s requested-rect reach past the output rect (`[l, t, r, b]`; see `reach`). A reach that saturates the
+    /// request to Direct2D's infinite rect is infinite, `i32::MAX` (an infinite input rect's right and bottom edges, a pixel
+    /// short of it, came through as finite: Paint.NET's Ripple and Wavey Transform then realized a giant input).
     pub fn reach(&self, slot: usize) -> [i32; 4] {
-        self.reach.borrow().get(slot).copied().unwrap_or([0; 4])
+        self.reach.borrow().get(slot).copied().unwrap_or([0; 4]).map(|v| if v >= 1 << 30 { i32::MAX } else { v })
     }
 
     /// Whether the input sampler magnifies with a linear (bilinear) filter rather than point (nearest);
@@ -277,18 +367,51 @@ impl ShaderNode {
     /// compares against are fit from the identical planes.
     pub(super) fn planes_for(&self, slot: u32, rect: [i32; 4], dim: (f32, f32)) -> [[[f32; 3]; 4]; 2] {
         let s = slot as usize;
-        if let Some(Some((r, d, p))) = self.input_planes.borrow().get(s) {
-            if *r == rect && *d == dim {
+        let (quad, org) = (self.quad_or(rect), self.origin.get());
+        if let Some(Some((r, d, q, o, p))) = self.input_planes.borrow().get(s) {
+            if *r == rect && *d == dim && *q == quad && *o == org {
                 return *p;
             }
         }
-        let p = fit_input_planes(rect, dim.0, dim.1);
+        let p = fit_input_planes(rect, dim.0, dim.1, quad, org, self.rt.get());
         let mut cache = self.input_planes.borrow_mut();
         if cache.len() <= s {
             cache.resize(s + 1, None);
         }
-        cache[s] = Some((rect, dim, p));
+        cache[s] = Some((rect, dim, quad, org, p));
         p
+    }
+
+    /// Set where this draw's effect-space pixels sit in the render target the pass writes ([`fit_input_planes`]).
+    pub(super) fn set_origin(&self, org: [i32; 2]) {
+        self.origin.set(org);
+    }
+
+    /// Set the size of the render target the pass draws onto ([`fit_input_planes`]'s clip); the fitted planes are refit.
+    pub(super) fn set_rt(&self, rt: Option<[f32; 2]>) {
+        if self.rt.replace(rt) != rt {
+            self.input_planes.borrow_mut().clear();
+        }
+    }
+
+    /// [`ShaderNode::set_origin`]'s value, which [`eval_input_texcoord`] takes.
+    pub(super) fn origin(&self) -> [i32; 2] {
+        self.origin.get()
+    }
+
+    /// Whether the shader's output is one `sample` of an input, unaltered ([`pure_copy`]).
+    pub(super) fn is_copy(&self) -> bool {
+        self.copy
+    }
+
+    /// Set this draw's output quad, the rect the pass draws ([`fit_input_planes`]).
+    pub(super) fn set_quad(&self, q: Option<[i32; 4]>) {
+        self.quad.set(q);
+    }
+
+    /// The quad the texcoord planes are fitted on: the pass's output rect, else the input's own rect.
+    pub(super) fn quad_or(&self, rect: [i32; 4]) -> [i32; 4] {
+        self.quad.get().unwrap_or(rect)
     }
 
     /// The PS input registers the default effect VS fills for output pixel centre `(px, py)`.
@@ -315,7 +438,7 @@ impl ShaderNode {
                 Role::Input(i) => {
                     let rect = input_rects.get(i as usize).copied().unwrap_or([0, 0, 1, 1]);
                     let dim = input_dims.get(i as usize).copied().unwrap_or_else(|| content_dims(rect));
-                    eval_input_texcoord(&self.planes_for(i, rect, dim), rect, px, py).map(f32::to_bits)
+                    eval_input_texcoord(&self.planes_for(i, rect, dim), self.quad_or(rect), px, py, self.origin()).map(f32::to_bits)
                 }
             };
         }

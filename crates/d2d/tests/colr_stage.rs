@@ -57,6 +57,7 @@ fn render_ours(font: &[u8], text: &str, em: f32, baseline: [f32; 2], color: [f32
         no_snap: false,
         simulations: 0,
         coords: &[],
+        coords_fixed: &[],
     };
     dc.draw_color_glyph_run(&run, &brush, palette, &RenderingParams::default());
     dc.end_draw();
@@ -174,7 +175,7 @@ fn colr_plain_vs_leaf() {
         dc.set_text_antialias_mode(2);
         let run = TGlyphRun {
             font_data: &font, face_index: 0, em_size: 50.0, glyphs: &glyphs,
-            baseline_origin: [bx, 52.0], measuring_mode: 0, is_sideways: false, bidi_level: 0, no_snap: false, simulations: 0, coords: &[],
+            baseline_origin: [bx, 52.0], measuring_mode: 0, is_sideways: false, bidi_level: 0, no_snap: false, simulations: 0, coords: &[], coords_fixed: &[],
         };
         dc.draw_glyph_run(&run, &brush, &RenderingParams::default());
         dc.end_draw();

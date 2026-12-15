@@ -122,17 +122,19 @@ impl EffectImpl for BridgeEffectImpl {
         unsafe { app.Initialize(&ectx, &graph_com) }.map_err(|e| e.code())
     }
 
-    fn prepare_for_render(&self) {
+    fn prepare_for_render(&self) -> Result<(), HRESULT> {
         // Native calls PrepareForRender before every draw: the app re-pushes its pixel-shader constant
         // buffer through SetPixelShaderConstantBuffer onto the DrawInfo it holds, which shares its b0
         // cell with the core ShaderNode — so the shader sees the current constants this draw. [G2]
+        // Its failure fails the draw (a resource texture past Direct3D's limits, created there by ComputeSharp).
         if let Some(app) = self.app.borrow().clone() {
-            let _ = unsafe { app.PrepareForRender(D2D1_CHANGE_TYPE_NONE) };
+            unsafe { app.PrepareForRender(D2D1_CHANGE_TYPE_NONE) }.map_err(|e| e.code())?;
         }
         // Then its draw transforms' input rects, which may depend on the constants just pushed.
         for (t, reach, n) in self.probes.borrow().iter() {
             *reach.borrow_mut() = input_reach(t, *n);
         }
+        Ok(())
     }
 
     fn set_bound_value(&self, name: &str, data: &[u8]) {
@@ -172,7 +174,12 @@ fn input_reach(t: &ID2D1Transform, n: u32) -> Vec<[i32; 4]> {
         return Vec::new();
     }
     let past = |v: i64| v.clamp(0, i32::MAX as i64) as i32;
-    req.iter().map(|r| [past(-(r.left as i64)), past(-(r.top as i64)), past(r.right as i64 - 1), past(r.bottom as i64 - 1)]).collect()
+    // A side the transform asks infinitely is `i32::MAX` on every side (the right and bottom edges of D2D's infinite rect
+    // would otherwise come out a pixel short of it, read as a finite reach).
+    let side = |edge: i32, inf: i32, v: i64| if edge == inf { i32::MAX } else { past(v) };
+    req.iter()
+        .map(|r| [side(r.left, i32::MIN, -(r.left as i64)), side(r.top, i32::MIN, -(r.top as i64)), side(r.right, i32::MAX, r.right as i64 - 1), side(r.bottom, i32::MAX, r.bottom as i64 - 1)])
+        .collect()
 }
 
 /// `ID2D1DrawTransform`: hand it an `ID2D1DrawInfo`, collect its pixel shader + `b0` + bound resource
@@ -181,6 +188,9 @@ fn draw_transform(ctx: &EffectContext, node: &ID2D1TransformNode, probes: &Probe
     let input_count = unsafe { node.GetInputCount() };
     let draw: ID2D1DrawTransform = node.cast()?;
     let info = DrawInfoObj::default().into_object();
+    // An input the transform never describes samples MIN_MAG_MIP_LINEAR, Direct2D's default (Koh's Chromatic Aberration,
+    // whose shaders never call SetInputDescription: 1728 px against genuine Paint.NET with point taps, 4 with linear).
+    info.filter.set(D2D1_FILTER_MIN_MAG_MIP_LINEAR.0 as u32);
     let iface: ID2D1DrawInfo = info.to_interface();
     unsafe { draw.SetDrawInfo(&iface)? };
     let ps_id = info.shader_id.get().ok_or(Error::from(E_FAIL))?;
@@ -696,9 +706,9 @@ struct DrawInfoObj {
     vs_id: Cell<Option<GUID>>,
     vb: RefCell<Option<Rc<VertexBuffer>>>,
     vs_cbuffer: RefCell<Vec<u8>>,
-    /// The input sampler's `D2D1_FILTER` from `SetInputDescription` (input 0); `0` =
-    /// `MIN_MAG_MIP_POINT`, the effect default (`Default`). Selects point vs bilinear when a shader
-    /// samples a fractional computed position (see `ShaderNode::mag_linear`).
+    /// The input sampler's `D2D1_FILTER` from `SetInputDescription` (input 0), `MIN_MAG_MIP_LINEAR` until the
+    /// transform describes it ([`draw_transform`]). Selects point vs bilinear when a shader samples a fractional
+    /// computed position (see `ShaderNode::mag_linear`).
     filter: Cell<u32>,
 }
 #[allow(non_snake_case)]

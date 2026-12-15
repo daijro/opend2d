@@ -30,7 +30,7 @@ pub(crate) fn unorm_mul(v: i32, m: i32) -> i32 {
 /// correction `p>>8` is taken *before* the single `+128` round, unlike `unorm_mul`, which folds `+128`
 /// into the correction and over-rounds ~1 LSB per factor (the error compounds across the opacity /
 /// bounds-coverage / brush / mask chain — fuzz r5 5814's d12).
-fn blend_mul(v: i32, m: i32) -> i32 {
+pub(crate) fn blend_mul(v: i32, m: i32) -> i32 {
     let p = v * m;
     (p + (p >> 8) + 128) >> 8
 }
@@ -98,7 +98,7 @@ fn eighth_axis(lo: i64, hi: i64, p: i64) -> i64 {
     }
 }
 
-fn layer_bounds_cova(rect: [f32; 4], px: i32, py: i32) -> i32 {
+pub(crate) fn layer_bounds_cova(rect: [f32; 4], px: i32, py: i32) -> i32 {
     let [l, t, r, b] = rect.map(eighth_q);
     let c = eighth_axis(l, r, px as i64) * eighth_axis(t, b, py as i64);
     ((255 * c + 31) >> 6) as i32
@@ -167,13 +167,16 @@ pub(crate) enum Frame {
 }
 
 /// An opacity brush and the device rect of the pixels its pop fills, with what the pop needs to place it again: its
-/// brush→device matrix at the push (before a bitmap's DPI), the unit mode then and the layer opacity.
+/// brush→device matrix at the push (before a bitmap's DPI), the unit mode, world transform and DPI then, and the layer
+/// opacity.
 #[derive(Clone)]
 pub(crate) struct PopBrush {
     pub brush: crate::PixelBrush,
     pub region: [f32; 4],
     pub b2d: [f32; 6],
     pub unit: u32,
+    pub world: [f32; 6],
+    pub dpi: (f32, f32),
     pub opacity: f32,
 }
 
@@ -223,6 +226,8 @@ pub(crate) struct LayerParams {
     /// forces the working pixel's alpha to 255 before the opacity/mask factors (undrawn regions of
     /// the bounds become opaque black × the factors), per Direct2D's layer setup.
     pub ignore_alpha: bool,
+    /// The layer sits in an IGNORE_ALPHA layer: its pop composites onto a surface whose alpha is ignored.
+    pub parent_ignore: bool,
     /// The layer's `maskAntialiasMode == ALIASED`: the axis-aligned content-bounds rect is a hard
     /// centre-sample clip, not the eighth-pixel antialiased ring (`bounds_mask`/`layer_bounds_cova`).
     pub aliased: bool,
@@ -585,11 +590,56 @@ pub(crate) fn aliased_quad_cov(quad: &[[f32; 2]; 4], w: usize, h: usize) -> Vec<
     cov
 }
 
+/// A masked layer whose singular CUBIC or HIGH_QUALITY_CUBIC opacity brush voids its pop (`void_pop`) replaces the
+/// backdrop with its content over the geometric mask's bounds within the layer's bounds, where an unmasked one leaves
+/// the backdrop (VM probes: a masked layer with the singular brush of r27 32222, its bounds finite, inverted or with
+/// an infinite edge: every pixel whose centre is in that rect takes the layer's content, transparent when empty, the
+/// mask's shape aside; r27 32222's inner IGNORE_ALPHA layer shows there; no opacity brush, or a regular one, keeps
+/// the backdrop).
+// ponytail: probed with an ALIASED mask only; an antialiased one may ring the rect's fractional edges.
+pub(crate) fn void_pop_erase(saved: &mut PixelBuffer, working: &PixelBuffer, f: &LayerParams) {
+    let (Some(_), Some(mb)) = (&f.mask, f.mask_bounds) else { return };
+    let [l, t, r, b] = f.bounds;
+    // The rect rounds out to whole pixels (32222: an ellipse top at 17.85 takes row 17, a layer left at 7.59 column 7).
+    let rect = [l.max(mb[0]).floor(), t.max(mb[1]).floor(), r.min(mb[2]).ceil(), b.min(mb[3]).ceil()];
+    let (w, h, st) = (saved.desc.width as i32, saved.desc.height as i32, saved.stride);
+    for py in 0..h {
+        for px in 0..w {
+            let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
+            if rect[0] <= cx && cx < rect[2] && rect[1] <= cy && cy < rect[3] {
+                let i = py as usize * st + px as usize * 4;
+                saved.data[i..i + 4].copy_from_slice(&working.data[i..i + 4]);
+            }
+        }
+    }
+}
+
 pub(crate) fn layer_back(saved: &mut PixelBuffer, working: &PixelBuffer, f: &LayerParams, tile: [u32; 2]) {
     let (w, h, st) = (saved.desc.width as i32, saved.desc.height as i32, saved.stride);
     if let Some(nc) = &f.native {
         let [x0, y0, x1, y1] = nc.rect;
         if x1 <= x0 || y1 <= y0 || nc.nan {
+            return;
+        }
+        // A pop that draws nothing leaves the layer as drawn within the pixel rect its push clipped to, at full weight:
+        // the bounds geometry (its antialiased edge, a rotated quad) only acts in the pop's own fills (r27 32560: a quad
+        // whose corners overflow covers nothing, yet the cleared layer stays; r27 32771). An aliased layer's rect keeps
+        // the pixels whose centres it holds (r27 32862).
+        if f.keep_pop {
+            let [l, t, r, b] = f.bounds;
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
+                    if f.aliased && !(l <= cx && cx < r && t <= cy && cy < b) {
+                        continue;
+                    }
+                    let i = py as usize * st + px as usize * 4;
+                    let under = if f.ignore_alpha && !f.init { 255 - working.data[i + 3] as i32 } else { 0 };
+                    for k in 0..4 {
+                        saved.data[i + k] = (working.data[i + k] as i32 + blend_mul(saved.data[i + k] as i32, under)) as u8;
+                    }
+                }
+            }
             return;
         }
         if nc.fail {
@@ -656,7 +706,11 @@ pub(crate) fn layer_back(saved: &mut PixelBuffer, working: &PixelBuffer, f: &Lay
     // strip-clipped to the safe box (±524287). So a bound past the left edge lands on the inverse's own
     // (a zero-width span: the walk scans complex rows, r13 18436) while one past the right stays two
     // pixels in (r17 22667). `inv` is that fill's coverage, the backdrop's lerp weight.
-    let copy_walk = f.blend == crate::pixels::Blend::Copy && f.bounds_mask.is_none() && !f.aliased && hard.is_none() && far.is_none();
+    // Rotated or skewed bounds pushed under COPY take the same walk through the inverse of their device quad (VM probes
+    // geo/c396 of a 53-degree layer at 192 dpi: native's edge coverage is the walk's fractional trapezoid, not the bounds
+    // mask's eighths; 138 px with or without content, and r25 30396's INITIALIZE_FROM_BACKGROUND edge).
+    let copy_quad = f.init_quad.filter(|_| f.blend == crate::pixels::Blend::Copy);
+    let copy_walk = f.blend == crate::pixels::Blend::Copy && (f.bounds_mask.is_none() || copy_quad.is_some()) && !f.aliased && hard.is_none() && far.is_none();
     // The layer a command-list clip becomes under a rotation or skew pops in one draw: the saved
     // backdrop back through the quad's inverse by the same walk, a lerp (DDI of clclip p2); an aliased
     // clip's inverse is its aliased bounds mask's complement. A plain INITIALIZE_FROM_BACKGROUND layer
@@ -669,7 +723,7 @@ pub(crate) fn layer_back(saved: &mut PixelBuffer, working: &PixelBuffer, f: &Lay
         let (oy0, oy1) = (y0 as f32, y1 as f32);
         let outer = [[-SAFE, oy0], [SAFE + 2.0, oy0], [SAFE + 2.0, oy1], [-SAFE, oy1]];
         let [cl, ct, cr, cb] = [l, t, r, b].map(|v| v.clamp(-SAFE, SAFE));
-        let inner = quad_walk.map_or([[cl, ct], [cl, cb], [cr, cb], [cr, ct]], |q| q.map(|p| p.map(|v| v.clamp(-SAFE, SAFE))));
+        let inner = quad_walk.or(copy_quad).map_or([[cl, ct], [cl, cb], [cr, cb], [cr, ct]], |q| q.map(|p| p.map(|v| v.clamp(-SAFE, SAFE))));
         let mut inv = vec![0u8; (w * h) as usize];
         if let (Some(_), true, Some(m)) = (quad_walk, f.aliased, &f.bounds_mask) {
             return m.iter().map(|&c| 255 - c).collect();
@@ -730,6 +784,24 @@ pub(crate) fn layer_back(saved: &mut PixelBuffer, working: &PixelBuffer, f: &Lay
             // 8-bit alpha, then the saved backdrop under it (fuzz r16..r22 INIT|IGNORE_ALPHA ±1 family).
             // Under ADD the last step adds the backdrop instead (r20 25602).
             let add = f.blend == crate::pixels::Blend::Add;
+            // An IGNORE_ALPHA layer inside another pops onto that layer's alpha-ignored surface in two blend-unit passes,
+            // each rounded: the saved backdrop, read opaque, goes over the layer's pixel at `255 − f` (the pixel by `f` plus
+            // the backdrop by `255 − f`, `f` the opacity byte; skipped at opacity 1), then a geometric mask's inverse is
+            // filled with the backdrop at full opacity, the pass's pixel by `255 − ci` plus the backdrop by `ci`, `ci` the
+            // inverse coverage (VM probes g3c/pop2, pop3, pop4: every channel of nested INIT and plain IGNORE_ALPHA layers at
+            // opacity 0.818 and 0.3, under an aliased and an antialiased mask; a layer under a premultiplied surface, or a
+            // premultiplied layer under an alpha-ignored one, keeps the float pop; r46 46483, 46897).
+            if f.ignore_alpha && f.parent_ignore && f.blend == crate::pixels::Blend::SourceOver && bc == 255 && f.brush_alpha.is_none() {
+                // The opacity reaches the blend unit as a colour's alpha, stored round half up (0.3 is 77, not 76).
+                let o = (f.opacity.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as i32;
+                let ci = 255 - f.mask.as_ref().map_or(255, |m| m[p] as i32);
+                for k in 0..4 {
+                    let (c, b) = (working.data[i + k] as i32, saved.data[i + k] as i32);
+                    let s1 = if o == 255 { c } else { (blend_mul(c, o) + blend_mul(b, 255 - o)).min(255) };
+                    saved.data[i + k] = (blend_mul(b, ci) + blend_mul(s1, 255 - ci)).min(255) as u8;
+                }
+                continue;
+            }
             if f.ignore_alpha && (f.blend == crate::pixels::Blend::SourceOver || add) {
                 let cov = 1.0 - (255 - bc) as f32 / 255.0;
                 let cov = cov * f.mask.as_ref().map_or(1.0, |m| m[p] as f32 / 255.0);
@@ -1014,6 +1086,49 @@ pub(crate) fn opacity_mask_fill(
     }
 }
 
+/// [`opacity_mask_fill`] over a dest whose device quad runs past the device grid (`figures`, mapped): WARP clips the quad to
+/// the target in f32 before it sets up its planes, so each pixel centre the clipped quad covers samples the mask through
+/// the same fitted plane, where it maps (VM probes: dests of 1e9 to 1e12 device pixels mapped onto the mask's interior, onto
+/// its corner and stretched on one axis; r47 47824). `src_at` is the brush's premultiplied BGRA (0..1) at a pixel centre.
+pub(crate) fn opacity_mask_fill_huge(
+    target: &mut PixelBuffer,
+    mask: &Bitmap,
+    figures: &[Vec<[f32; 2]>],
+    uv: [f32; 6],
+    blend: crate::pixels::Blend,
+    src_at: impl Fn(f32, f32) -> [f32; 4],
+) {
+    let Some(figs) = crate::pixels::clip_huge(figures) else { return };
+    let (w, h, st) = (target.desc.width as i32, target.desc.height as i32, target.stride);
+    let quads: Vec<Vec<[i32; 2]>> = figs.iter().map(|f| f.iter().map(|p| p.map(|v| ((v - 0.5) * 16.0).ceil() as i32)).collect()).collect();
+    let mut inside = vec![false; (w * h) as usize];
+    crate::pixels::warp_geom::fill_aliased(&quads, true, w as usize, h as usize, |y, a, b| inside[y * w as usize + a..y * w as usize + b].fill(true));
+    let tex = Texture { data: &mask.premul_bgra, width: mask.width, height: mask.height };
+    let pow2 = [mask.width.is_power_of_two(), mask.width.is_power_of_two() && mask.height.is_power_of_two()];
+    for py in 0..h {
+        for px in 0..w {
+            if !inside[(py * w + px) as usize] {
+                continue;
+            }
+            let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
+            let xq = mask_axis(0.0, uv[0] * cx + (uv[2] * cy + uv[4]), mask.width, 0.0, pow2[0]);
+            let yq = mask_axis(0.0, uv[1] * cx + (uv[3] * cy + uv[5]), mask.height, 0.0, pow2[1]);
+            let m = crate::sampling::norm_v128(tex.bilinear_v128([Extend::Clamp; 2], 3, xq, yq));
+            let brush = src_at(cx, cy);
+            let i = py as usize * st + px as usize * 4;
+            if blend == crate::pixels::Blend::Min {
+                let a = (m * brush[3]).clamp(0.0, 1.0);
+                for (d, b) in target.data[i..i + 4].iter_mut().zip(brush) {
+                    *d = (*d).min((((m * b).clamp(0.0, 1.0) + 1.0 - a) * 255.0).round_ties_even().clamp(0.0, 255.0) as u8);
+                }
+                continue;
+            }
+            let src: [i32; 4] = core::array::from_fn(|c| ((m * brush[c]).clamp(0.0, 1.0) * 255.0).round_ties_even() as i32);
+            mask_blend_store(&mut target.data[i..i + 4], src, blend);
+        }
+    }
+}
+
 /// `FillOpacityMask` with a gradient/bitmap/image brush: identical to [`opacity_mask_fill`] but the
 /// modulated colour is the brush's per-pixel premultiplied source (device pixel centre, WARP's
 /// gradient PS 8-bit ramp) instead of a VS-constant solid. `mask × brushSource` runs in f32 with the
@@ -1073,6 +1188,7 @@ pub(crate) fn opacity_mask_fill_xform(
     dip: [f32; 4],
     m: [f64; 6],
     source: [f32; 4],
+    uv: Option<[f32; 6]>,
     blend: crate::pixels::Blend,
     src_at: impl Fn(f32, f32) -> [f32; 4],
 ) {
@@ -1111,14 +1227,24 @@ pub(crate) fn opacity_mask_fill_xform(
     for py in y0..y1 {
         for px in x0..x1 {
             let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
-            let ux = (mi[0] * cx as f64 + mi[2] * cy as f64 + mi[4]) as f32;
-            let uy = (mi[1] * cx as f64 + mi[3] * cy as f64 + mi[5]) as f32;
             if !inside[(py * w + px) as usize] {
                 continue;
             }
-            let (u, v) = ((ux - dl) / (dr - dl), (uy - dt) / (db - dt));
-            let xq = mask_axis(0.0, (sl + u * (sr - sl)) / tw, mask.width, 0.0, power_of_two);
-            let yq = mask_axis(0.0, (stop + v * (sb - stop)) / th, mask.height, 0.0, power_of_two);
+            // The mask kernel evaluates the same fitted texcoord plane as the axis-aligned fill ([`fom_uv_plane`]: the
+            // source clamped to the mask), with the same per-axis power-of-two rule (VM span capture of r27 32826's
+            // rotated FillOpacityMask: its planes are this one's, a source past the mask's bottom clamped to it).
+            let (xq, yq) = match uv {
+                Some(p) => (
+                    mask_axis(0.0, p[0] * cx + (p[2] * cy + p[4]), mask.width, 0.0, mask.width.is_power_of_two()),
+                    mask_axis(0.0, p[1] * cx + (p[3] * cy + p[5]), mask.height, 0.0, power_of_two),
+                ),
+                None => {
+                    let ux = (mi[0] * cx as f64 + mi[2] * cy as f64 + mi[4]) as f32;
+                    let uy = (mi[1] * cx as f64 + mi[3] * cy as f64 + mi[5]) as f32;
+                    let (u, v) = ((ux - dl) / (dr - dl), (uy - dt) / (db - dt));
+                    (mask_axis(0.0, (sl + u * (sr - sl)) / tw, mask.width, 0.0, power_of_two), mask_axis(0.0, (stop + v * (sb - stop)) / th, mask.height, 0.0, power_of_two))
+                }
+            };
             let mcov = crate::sampling::norm_v128(tex.bilinear_v128([Extend::Clamp; 2], 3, xq, yq));
             let s = src_at(cx, cy);
             let src: [i32; 4] = core::array::from_fn(|c| ((mcov * s[c]).clamp(0.0, 1.0) * 255.0).round_ties_even() as i32);

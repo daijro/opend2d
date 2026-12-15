@@ -10,8 +10,9 @@
 //! access lands where native's does.
 
 /// The dictionaries: dwrite.dll's `SIAMMAIN` (words) and `SIAMSPL` (special words) resources. They are
-/// loaded from a dwrite.dll image ([`set_dictionary_from_dwrite`]) rather than shipped; without them Thai
-/// text breaks only where the Unicode rules allow.
+/// loaded from a dwrite.dll image ([`set_dictionary_from_dwrite`]) rather than shipped: on Windows from the
+/// system's own dwrite.dll on first use, elsewhere only when a caller hands one over. Without them Thai text
+/// breaks only where the Unicode rules allow.
 static DICT: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
 
 /// Load the dictionaries from a dwrite.dll image (its `SIAMDB` resources); false when the image has none.
@@ -28,6 +29,21 @@ pub fn set_dictionary_from_dwrite(dll: &[u8]) -> bool {
 }
 
 fn dict() -> Option<&'static (Vec<u8>, Vec<u8>)> {
+    // Windows ships the dictionaries in its own dwrite.dll: read them once from System32 by full path (a
+    // dwrite.dll beside the application may be this library's drop-in), kept only when the resource magic and
+    // versions match this breaker's (an unknown layout, or Wine's dwrite.dll, leaves Thai on the Unicode rules).
+    #[cfg(windows)]
+    {
+        static SYSTEM: std::sync::Once = std::sync::Once::new();
+        SYSTEM.call_once(|| {
+            if DICT.get().is_none() {
+                let win = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir")).unwrap_or_else(|| "C:\\Windows".into());
+                if let Ok(dll) = std::fs::read(std::path::Path::new(&win).join("System32").join("dwrite.dll")) {
+                    set_dictionary_from_dwrite(&dll);
+                }
+            }
+        });
+    }
     DICT.get()
 }
 
@@ -1257,12 +1273,15 @@ mod tests {
 
     /// The breaker against 349 phrases probed on the reference VM (Tahoma 12, th-th, in a 0.5-DIP box so every
     /// opportunity shows): `probes.txt` holds each phrase and the UTF-16 positions where native allows a line
-    /// break; those after a space are the Unicode rules', not the breaker's. Opt-in, as the dictionaries are not
-    /// shipped: runs only with `D2D_THAI_DICT` naming a dwrite.dll.
+    /// break; those after a space are the Unicode rules', not the breaker's. The dictionaries are not shipped: this
+    /// runs with `D2D_THAI_DICT` naming a dwrite.dll, and on Windows with the system's own.
     #[test]
     fn breaks_match_native_probes() {
-        let Some(dll) = std::env::var_os("D2D_THAI_DICT").and_then(|p| std::fs::read(p).ok()) else { return };
-        assert!(set_dictionary_from_dwrite(&dll));
+        match std::env::var_os("D2D_THAI_DICT").and_then(|p| std::fs::read(p).ok()) {
+            Some(dll) => assert!(set_dictionary_from_dwrite(&dll)),
+            None if cfg!(windows) => assert!(dict().is_some(), "no Thai dictionaries in System32's dwrite.dll"),
+            None => return,
+        }
         let mut bad = Vec::new();
         for line in include_str!("thai/probes.txt").lines() {
             let (text, want) = line.split_once('\t').unwrap();

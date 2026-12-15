@@ -24,6 +24,11 @@
       entry that drives the glue encoder with an explicit CWMIStrCodecParam (plus
       an optional independent QP for the planar-alpha codestream, which wmphoto
       sets to lossless) and returns the container bytes.
+   4. src/api.rs `encode_wmp_container`, src/image/encode/strenc.rs
+      `str_io_enc_init`/`str_io_enc_term` — the container and the per-band streams
+      are in-memory list streams (`WMPListStream::to_vec`), never temporary
+      files, so the encoder runs without a file system (wasm32); the unused
+      `libc` dependency is dropped. The bytes are unchanged.
  Everything else is upstream v0.1.0 verbatim.
 ================================================================================
 -->

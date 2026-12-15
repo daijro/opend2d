@@ -29,11 +29,15 @@ impl IDWriteTypography_Impl for TypographyObj_Impl {
     }
 }
 
+/// A number substitution: its method and locale, which the analyzer reads back ([`d2d::text::numsub`]).
 #[implement(IDWriteNumberSubstitution)]
-pub(crate) struct NumberSubstitutionObj;
+pub(crate) struct NumberSubstitutionObj {
+    pub(crate) method: u32,
+    pub(crate) locale: String,
+}
 
-pub(crate) fn number_substitution() -> IDWriteNumberSubstitution {
-    NumberSubstitutionObj.into()
+pub(crate) fn number_substitution(method: u32, locale: String) -> IDWriteNumberSubstitution {
+    NumberSubstitutionObj { method, locale }.into()
 }
 
 impl IDWriteNumberSubstitution_Impl for NumberSubstitutionObj_Impl {}

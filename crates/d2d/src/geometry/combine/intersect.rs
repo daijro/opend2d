@@ -50,6 +50,9 @@ pub struct Seg {
     /// A transverse intersection's double coordinates and their error bounds ([`Seg::approx`]), made once.
     apx: [f64; 2],
     err: [f64; 2],
+    /// Coordinates and determinants small enough that the exact rational comparison ([`Seg::coord_i128`]
+    /// and its cross-product) stays within `i128`/256 bits without a `Big`: the common fixed-grid case.
+    small: bool,
 }
 
 impl Seg {
@@ -70,6 +73,7 @@ impl Seg {
             d_abac: 0,
             apx: [0.0; 2],
             err: [0.0; 2],
+            small: false,
         };
         // Disjoint bounding boxes.
         if a0.min(b0) > c0.max(d0) || a0.max(b0) < c0.min(d0) || a1.min(b1) > c1.max(d1) || a1.max(b1) < c1.min(d1) {
@@ -122,6 +126,14 @@ impl Seg {
             s.apx[k] = a + q * ab;
             s.err[k] = (a.abs() + 6.0 * ab.abs()) * f64::EPSILON;
         }
+        // The exact rational comparison stays in i128/256 bits (no Big) when |a|,|ab| < 2^41 and the
+        // determinants < 2^84: then `coord`'s numerator a·d+n·ab < 2^126 (fits i128) and two of those
+        // cross-multiplied < 2^210 (fits 256 bits). The fixed 2^20 workspace (realization/region) keeps
+        // coordinates under 2^40, so this holds there; the fit workspace's wider coordinates take the
+        // Big path. Bounds validated here so [`Seg::coord_i128`] can multiply unchecked.
+        const C: u128 = 1 << 41;
+        const D: u128 = 1 << 84;
+        s.small = s.a[0].unsigned_abs() < C && s.a[1].unsigned_abs() < C && s.ab[0].unsigned_abs() < C && s.ab[1].unsigned_abs() < C && s.d_abdc.unsigned_abs() < D && s.d_acdc.unsigned_abs() < D;
         s
     }
 
@@ -147,6 +159,16 @@ impl Seg {
         let (n, d) = if self.d_abdc < 0 { (-self.d_acdc, -self.d_abdc) } else { (self.d_acdc, self.d_abdc) };
         let (d, n) = (Big::from_i128(d), Big::from_i128(n));
         (Big::from_i128(self.a[k]).mul(d).add(n.mul(Big::from_i128(self.ab[k]))), d)
+    }
+
+    /// [`Seg::coord`]'s `num / den` (den > 0) in native `i128`, multiplied UNCHECKED — only valid, and
+    /// only called, when `self.small` (bounds validated in `new`: `num = a·d + n·ab < 2^126`). The same
+    /// integers the `Big` form holds, so cross-multiplying two of these is the identical exact compare
+    /// without building a `Big` per numerator (the hot path: `yx_sort_intersection_pair` is ~50% of P1).
+    fn coord_i128(&self, k: usize) -> (i128, i128) {
+        debug_assert!(self.small);
+        let (n, d) = if self.d_abdc < 0 { (-self.d_acdc, -self.d_abdc) } else { (self.d_acdc, self.d_abdc) };
+        (self.a[k] * d + n * self.ab[k], d)
     }
 
     /// The parameter along AB (`ab`) or CD as the scanner's double (`ParameterAlongAB`/`CD`): 0 or 1 at
@@ -258,8 +280,15 @@ pub fn yx_sort_intersection_and_point(s: &Seg, e: [i64; 2]) -> Ordering {
         if x - err > p {
             return Ordering::Greater;
         }
-        let (n, d) = s.coord(k);
-        let o = n.cmp(&Big::from_i128(e[k] as i128).mul(d));
+        // n/d vs e[k] (den > 0) == n vs e[k]·d. `small` builds n in i128 (e[k]·d can exceed i128, so cross
+        // through Big either way).
+        let o = if s.small {
+            let (n, d) = s.coord_i128(k);
+            Big::from_i128(n).cmp(&Big::from_i128(e[k] as i128).mul(Big::from_i128(d)))
+        } else {
+            let (n, d) = s.coord(k);
+            n.cmp(&Big::from_i128(e[k] as i128).mul(d))
+        };
         if o != Ordering::Equal {
             return o;
         }
@@ -289,8 +318,15 @@ pub fn yx_sort_intersection_pair(s: &Seg, t: &Seg) -> Ordering {
         if x1 - e1 > x2 + e2 {
             return Ordering::Greater;
         }
-        let ((n1, d1), (n2, d2)) = (s.coord(k), t.coord(k));
-        let o = n1.mul(d2).cmp(&n2.mul(d1));
+        // n1/d1 vs n2/d2 (den > 0) == n1·d2 vs n2·d1. When both Segs are `small`, build the numerators in
+        // native i128 (no per-numerator Big) and cross-multiply through the Big; else the all-Big form.
+        let o = if s.small && t.small {
+            let ((n1, d1), (n2, d2)) = (s.coord_i128(k), t.coord_i128(k));
+            Big::from_i128(n1).mul(Big::from_i128(d2)).cmp(&Big::from_i128(n2).mul(Big::from_i128(d1)))
+        } else {
+            let ((n1, d1), (n2, d2)) = (s.coord(k), t.coord(k));
+            n1.mul(d2).cmp(&n2.mul(d1))
+        };
         if o != Ordering::Equal {
             return o;
         }
@@ -302,6 +338,22 @@ pub fn yx_sort_intersection_pair(s: &Seg, t: &Seg) -> Ordering {
 /// being AB (`s_ab`) or CD of each (`SortTransverseIntersectionsAlongCommonLineSegment`).
 pub fn param_cmp(s: &Seg, s_ab: bool, t: &Seg, t_ab: bool) -> Ordering {
     let ((n1, d1), (n2, d2)) = (s.param_frac(s_ab), t.param_frac(t_ab));
+    // Float filter (the two yx_sort comparators have one; param_cmp lacked it, so every parameter sort
+    // formed two Bigs). The parameters are n/d in [0, 1] with d > 0 and n >= 0, so λ1 vs λ2 == n1·d2 vs
+    // n2·d1; compute both cross products as f64 and decide when their rounding intervals are disjoint,
+    // falling to the exact cross-multiply only on a near tie. Each i128→f64 conversion and the multiply
+    // round once (<= 2^-53 relative), so the product's error is under 3.1·2^-53 of its magnitude;
+    // 4·2^-53 (= 2·f64::EPSILON) is a safe over-estimate, so a disjoint pair orders exactly. Ports WPF
+    // LambdaABSortTransverseIntersectionPair's double-product filter (LineSegmentIntersection.cpp:2214),
+    // which likewise compares the products and is exact only on a tie.
+    let (p1, p2) = (n1 as f64 * d2 as f64, n2 as f64 * d1 as f64);
+    let (e1, e2) = (p1.abs() * (2.0 * f64::EPSILON), p2.abs() * (2.0 * f64::EPSILON));
+    if p1 + e1 < p2 - e2 {
+        return Ordering::Less;
+    }
+    if p1 - e1 > p2 + e2 {
+        return Ordering::Greater;
+    }
     Big::from_i128(n1).mul(Big::from_i128(d2)).cmp(&Big::from_i128(n2).mul(Big::from_i128(d1)))
 }
 

@@ -18,4 +18,4 @@
 
 pub mod win;
 
-pub use win::{default_rendering_params, font_file_rasterizer, resolve_face, resolve_face_sims, resolve_face_sims_covering, resolve_face_sims_covering_typographic, resolve_face_sims_in, resolve_face_sims_typographic, wss_to_axis_values, ITextInterop};
+pub use win::{default_rendering_params, font_file_rasterizer, resolve_face, resolve_face_sims, resolve_face_sims_covering, resolve_face_sims_covering_files, resolve_face_sims_covering_typographic, resolve_face_sims_in, resolve_face_sims_typographic, wss_to_axis_values, ITextInterop};

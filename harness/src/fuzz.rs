@@ -10,6 +10,18 @@
 use serde_json::{json, Value};
 
 mod r27;
+mod r29;
+mod r30;
+mod r43;
+mod r44;
+mod r45;
+mod r46;
+mod r47;
+mod r48;
+mod r49;
+mod r53;
+mod r55;
+mod r56;
 
 /// Deterministic SplitMix64 — one seed → one scene, reproducibly, with no `rand` dependency.
 /// The `bool` is REALISTIC mode: finite, moderate, well-conditioned values only (what real pages/apps
@@ -411,6 +423,42 @@ pub fn gen_scene(seed: u64) -> Value {
     if (r27::EXT27_SEED..r27::EXT27_END).contains(&seed) {
         return r27::gen_layer_scene(seed);
     }
+    if (r29::EXT29_SEED..r29::EXT29_END).contains(&seed) || (r29::EXT29B_SEED..r29::EXT29B_END).contains(&seed) {
+        return r29::gen_custom_scene(seed);
+    }
+    if (r30::EXT30_SEED..r30::EXT30_END).contains(&seed) {
+        return r30::gen_brush_scene(seed);
+    }
+    if (r43::EXT43_SEED..r43::EXT43_END).contains(&seed) {
+        return r43::gen_text43_scene(seed);
+    }
+    if (r44::EXT44_SEED..r44::EXT44_END).contains(&seed) {
+        return r44::gen_text44_scene(seed);
+    }
+    if (r45::EXT45_SEED..r45::EXT45_END).contains(&seed) {
+        return r45::gen_text45_scene(seed);
+    }
+    if (r46::EXT46_SEED..r46::EXT46_END).contains(&seed) {
+        return r46::gen_broad_scene(seed);
+    }
+    if (r47::EXT47_SEED..r47::EXT47_END).contains(&seed) {
+        return r47::gen_print_scene(seed);
+    }
+    if (r48::EXT48_SEED..r48::EXT48_END).contains(&seed) {
+        return r48::gen_text48_scene(seed);
+    }
+    if (r49::EXT49_SEED..r49::EXT49_END).contains(&seed) {
+        return r49::gen_text49_scene(seed);
+    }
+    if (r53::EXT53_SEED..r53::EXT53_END).contains(&seed) {
+        return r53::gen_text53_scene(seed);
+    }
+    if (r55::EXT55_SEED..r55::EXT55_END).contains(&seed) {
+        return r55::gen_text55_scene(seed);
+    }
+    if (r56::EXT56_SEED..r56::EXT56_END).contains(&seed) {
+        return r56::gen_text56_scene(seed);
+    }
     // REALISTIC mode (FUZZ_REALISTIC set): finite/moderate/well-conditioned values only — what real
     // pages and apps produce, the divergences that are actual cross-site fingerprints. Default mode
     // stays adversarial (edge/degenerate), whose remaining gaps are low-risk (fuzz-buckets.md).
@@ -418,6 +466,9 @@ pub fn gen_scene(seed: u64) -> Value {
     // strokes, text, images, linear/radial gradients, clips, opacity layers, blur/colour effects,
     // patterns. Drops gradient mesh / ink / sprite batch / geometry realization (ops 26..29), which
     // canvas never produces, so every divergence found is a direct browser fingerprint.
+    if seed >= EXT28_SEED {
+        return gen_lut3d_scene(seed);
+    }
     if seed >= EXT26_SEED {
         return gen_geom_scene(seed);
     }
@@ -1497,6 +1548,41 @@ fn gen_geom_scene(seed: u64) -> Value {
     json!({"version": 2, "size": [w, h], "dpi": dpi, "ops": ops})
 }
 
+// --- round 28: LookupTable3D precision + lattice -------------------------------------------------
+
+/// First seed of round 28, the LookupTable3D round: every seed from here builds a LUT3D scene over a
+/// random input with a varied `D2D1_BUFFER_PRECISION` (1 = 8BPC_UNORM, 3 = 16BPC_UNORM, 5 = 32BPC_FLOAT)
+/// and a per-axis lattice of 2..=6 points (power-of-two and not), sometimes chained. Older seeds never
+/// reach it, so the captured corpora below 33000 generate byte-identical scenes.
+pub const EXT28_SEED: u64 = 33_000;
+
+fn gen_lut3d_scene(seed: u64) -> Value {
+    let mut r = Rng::new(seed);
+    let (w, h) = (*r.pick(&[16u32, 32, 48, 64]), *r.pick(&[16u32, 32, 48, 64]));
+    let (wf, hf) = (w as f32, h as f32);
+    let dpi = *r.pick(&[96.0f32, 96.0, 120.0, 144.0, 192.0, 72.0]);
+    let mut ops: Vec<Value> = vec![json!({"op": "clear", "color": color(&mut r)})];
+    // A random input bitmap drives the lattice across its whole domain.
+    let rgba: Vec<u8> = (0..(w * h * 4)).map(|_| r.below(256) as u8).collect();
+    ops.push(json!({"op": "bitmap", "id": "src", "size": [w, h], "rgba": rgba}));
+    let mut images: Vec<String> = vec!["src".to_string()];
+    // One to three chained LookupTable3D passes, each its own precision and lattice.
+    for i in 0..1 + r.below(3) {
+        let input = r.pick(&images).clone();
+        let l = format!("lut{i}");
+        let ext = [2 + r.below(5), 2 + r.below(5), 2 + r.below(5)]; // 2..=6 per axis
+        let n = (ext[0] * ext[1] * ext[2] * 4) as usize;
+        let data: Vec<f32> = (0..n).map(|_| r.unit()).collect();
+        let prec = *r.pick(&[1u32, 3, 5]);
+        ops.push(json!({"op": "lookup_table3d", "id": l, "input": input, "extents": ext, "data": data, "precision": prec}));
+        images.push(l);
+    }
+    let img = images.last().unwrap().clone();
+    ops.push(json!({"op": "draw_image", "image": img, "offset": [r.coord(-5.0, wf), r.coord(-5.0, hf)],
+        "interpolation": *r.pick(&[0u32, 1, 4]), "composite": r.below(14)}));
+    json!({"version": 2, "size": [w, h], "dpi": dpi, "ops": ops})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1552,4 +1638,21 @@ mod tests {
             crate::read_scene_value(&v).unwrap_or_else(|e| panic!("seed {s}: {e}"));
         }
     }
+
+    /// Round-28 LookupTable3D scenes parse as harness scenes (varied precision + lattice).
+    #[test]
+    fn r28_scenes_parse() {
+        for s in EXT28_SEED..EXT28_SEED + 300 {
+            let v = gen_scene(s);
+            crate::read_scene_value(&v).unwrap_or_else(|e| panic!("seed {s}: {e}"));
+        }
+    }
+
+    /// Round 28 is appended above 33000, so the seeds just below it (round-27's upper range) keep
+    /// generating the exact scenes their corpora were captured from — nothing below 33000 moves.
+    #[test]
+    fn r28_boundary_unchanged() {
+        assert_eq!(digest(EXT28_SEED - 40..EXT28_SEED), R28_BOUNDARY_DIGEST);
+    }
+    const R28_BOUNDARY_DIGEST: u64 = 17_995_952_306_139_154_749;
 }

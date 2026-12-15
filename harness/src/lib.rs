@@ -10,6 +10,10 @@ pub mod warp_ddi;
 // Seeded random scene generator for the differential fuzzer (the `fuzz-gen` bin and the fuzz runner).
 pub mod fuzz;
 
+fn yes() -> bool {
+    true
+}
+
 /// Deserialize helpers that accept the strings `"nan"`, `"inf"`/`"+inf"`/`"infinity"` and
 /// `"-inf"`/`"-infinity"` (case-insensitive) wherever a JSON number appears — the fuzzer feeds
 /// non-finite coordinates and JSON has no NaN/Infinity literal. Plain numbers deserialize unchanged,
@@ -182,7 +186,7 @@ pub mod num {
     pub fn opt_scalar<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f32>, D::Error> { d.deserialize_option(OptF32) }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Scene {
     pub version: u32,
@@ -209,6 +213,22 @@ pub struct Scene {
 /// _PROPERTIES fields plus the raw texel bytes, bound at `index`. `precision`/`channel_depth`/`filter`/
 /// `extend_modes` are the raw D2D1 enum values (precision 5 = 32BPC_FLOAT, channel_depth 1, filter 0 =
 /// MIN_MAG_MIP_POINT, extend 0 = CLAMP); `extent`×dims and the bytes must agree.
+/// A shader transform's input reach: one number for every side, or `[l, t, r, b]`.
+#[derive(Debug, Deserialize, Clone, Copy)]
+#[serde(untagged)]
+pub enum Inflate {
+    All(i32),
+    Sides([i32; 4]),
+}
+impl Inflate {
+    pub fn sides(self) -> [i32; 4] {
+        match self {
+            Inflate::All(v) => [v; 4],
+            Inflate::Sides(s) => s,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceTextureSpec {
@@ -224,9 +244,13 @@ pub struct ResourceTextureSpec {
     #[serde(default)]
     pub extend_modes: Vec<u32>,
     pub data: Vec<u8>,
+    /// Created (and bound) in the effect's PrepareForRender rather than its Initialize, as ComputeSharp's resource
+    /// texture manager does: a creation that fails then fails the draw. Absent ⇒ false.
+    #[serde(default)]
+    pub at_prepare: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
     Clear {
@@ -533,12 +557,20 @@ pub enum Op {
         // this many pixels, saturating, so 2147483647 is D2D's infinite rect (what ComputeSharp.D2D1 asks
         // for a complex input). Absent ⇒ identity, so every existing scene is unchanged.
         #[serde(default)]
-        input_inflate: Option<i32>,
+        input_inflate: Option<Inflate>,
         // `ID2D1DrawInfo::SetPixelShader` pixel options (`D2D1_PIXEL_OPTIONS`): 1 = TRIVIAL_SAMPLING, which
         // with a shader blob carrying its export library (`D2D_FUNCTION` + `D2D_FULL_SHADER`, as ComputeSharp
         // compiles Paint.NET's) lets D2D link the effect into a neighbouring pass. Absent ⇒ NONE (unlinked).
         #[serde(default)]
         pixel_options: u32,
+        // False: the draw transform never calls `SetInputDescription`, so the inputs take Direct2D's default
+        // filter (MIN_MAG_MIP_LINEAR), as ComputeSharp effects that declare none do. Absent ⇒ true (`filter` is set).
+        #[serde(default = "yes")]
+        describe_inputs: bool,
+        // True: the transform asks the infinite rect until PrepareForRender has run, then `input_inflate`, as a
+        // ComputeSharp transform mapper takes its constants there. Absent ⇒ false (`input_inflate` from the start).
+        #[serde(default)]
+        inflate_at_prepare: bool,
     },
     // Phase 3C: register a custom effect whose draw transform runs a custom vertex shader over a
     // vertex buffer (`vertices`: flat `[pos.x, pos.y, uv.x, uv.y]` per vertex, a POSITION+TEXCOORD
@@ -667,6 +699,16 @@ pub enum Op {
     CommandList {
         id: String,
         ops: Vec<Op>,
+    },
+    // ID2D1PrintControl: prints the command list `list` as one page `page` DIPs wide and high into an XPS package
+    // (CreatePrintControl with D2D1_PRINT_FONT_SUBSET_MODE `font_subset`, AddPage, Close). The oracle records both
+    // calls' results and the package; the differ compares its FixedPage markup and parts.
+    Print {
+        list: String,
+        #[serde(deserialize_with = "num::arr2")]
+        page: [f32; 2],
+        #[serde(default)]
+        font_subset: u32,
     },
     InkStyle {
         id: String,
@@ -1056,6 +1098,12 @@ pub enum Op {
         // (same color-glyph path; both render the COLR run).
         #[serde(default)]
         with_color_support: bool,
+        /// A brush resource as the foreground brush instead of `color`.
+        #[serde(default)]
+        brush: Option<String>,
+        /// Variable-font axis values (`[tag, value]`), the face instanced at them.
+        #[serde(default)]
+        axes: Vec<(String, f32)>,
     },
     /// Draw a color-bitmap (sbix / CBDT / CBLC) glyph run from an inline font through
     /// `ID2D1DeviceContext4::DrawColorBitmapGlyphRun` — browsers draw sbix/CBDT color web fonts here.
@@ -1203,6 +1251,24 @@ pub enum Op {
         #[serde(default)]
         target: Option<String>,
     },
+    // ID2D1RenderTarget::Flush: the queued draws render now.
+    Flush,
+    // EndDraw then BeginDraw: the frame ends and a new one starts on the same target.
+    EndDraw,
+    // A brush's setters after creation: each given field is set on brush `target` (SetOpacity, SetTransform, and on a
+    // bitmap or image brush SetExtendModeX/Y and SetInterpolationMode1/SetInterpolationMode). Native draws it as one
+    // created with that state; the core harness re-creates it so.
+    SetBrush {
+        target: String,
+        #[serde(default)]
+        opacity: Option<f32>,
+        #[serde(default)]
+        matrix: Option<[f32; 6]>,
+        #[serde(default)]
+        extend: Option<[u32; 2]>,
+        #[serde(default)]
+        interpolation: Option<u32>,
+    },
     // Change an effect's property between draws (ID2D1Properties::SetValue). General — effects mutate
     // properties between draws — and it makes an effect's post-change state (e.g. HistogramOutput
     // invalidation) a real regression test.
@@ -1227,6 +1293,9 @@ pub enum Op {
         offset: [i32; 2],
         border: [u32; 2],
         bounds: [i32; 4],
+        // A pass-through graph (SetPassthroughGraph(0) only, no transform), as Paint.NET's own Passthrough effect.
+        #[serde(default)]
+        passthrough: bool,
     },
     // Registers a 2-input blend custom effect (CreateBlendTransform + a D2D1_BLEND_DESCRIPTION).
     // `desc` = [src, dst, op, src_alpha, dst_alpha, op_alpha] (D2D1_BLEND / D2D1_BLEND_OPERATION).
@@ -1316,7 +1385,7 @@ pub enum Op {
 }
 
 /// One requested input for `EffectRequiredInput` (a `D2D1_EFFECT_INPUT_DESCRIPTION`).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct ReqInput {
     pub effect: String,
@@ -1325,7 +1394,7 @@ pub struct ReqInput {
 }
 
 /// One invalidation for `EffectInvalidRects`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct InvRect {
     pub input: u32,
@@ -1333,7 +1402,7 @@ pub struct InvRect {
 }
 
 /// DWRITE_TRIMMING + whether to install an ellipsis trimming sign (`CreateEllipsisTrimmingSign`).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Trimming {
     pub granularity: u32, // DWRITE_TRIMMING_GRANULARITY: 0 none, 1 character, 2 word
@@ -1347,7 +1416,7 @@ pub struct Trimming {
 
 /// A fixed-size inline-object placeholder set over `[position, position+length)` via
 /// `IDWriteTextLayout::SetInlineObject`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct InlineObj {
     pub position: u32,
@@ -1361,7 +1430,7 @@ pub struct InlineObj {
 }
 
 /// One typography feature over `[position, position+length)` (`IDWriteTypography::AddFontFeature`).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct FeatureRange {
     pub position: u32,
@@ -1374,7 +1443,7 @@ pub struct FeatureRange {
 /// SetFontSize / SetFontWeight / SetFontStyle / SetFontStretch / SetUnderline / SetStrikethrough /
 /// SetFontFamilyName setters browsers drive for rich-text runs (bold/italic/sized/underlined spans).
 /// Each `None` field skips its setter.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct RangeFormat {
     pub position: u32,
@@ -1393,9 +1462,13 @@ pub struct RangeFormat {
     pub strikethrough: Option<bool>,
     #[serde(default)]
     pub family: Option<String>,
+    /// `SetDrawingEffect` with this brush over the range: DrawTextLayout fills the range's glyphs and decorations with it
+    /// instead of the layout's brush. Absent ⇒ no effect.
+    #[serde(default)]
+    pub brush: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Stop {
     #[serde(deserialize_with = "num::scalar")]
@@ -1405,7 +1478,7 @@ pub struct Stop {
 
 /// An SVG attribute object value for `svg_set_object` — created via `ID2D1SvgDocument::Create*`
 /// then applied with `ID2D1SvgElement::SetAttributeValue`, exercising the four value interfaces.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SvgObject {
     Paint {
@@ -1427,7 +1500,7 @@ pub enum SvgObject {
     },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Shape {
     Rect {
@@ -1449,7 +1522,7 @@ pub enum Shape {
     Path { fill: u32, figures: Vec<Figure> },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Figure {
     #[serde(deserialize_with = "num::arr2")]
@@ -1464,7 +1537,7 @@ pub struct Figure {
     pub seg_flags: Vec<u32>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Segment {
     Line {
@@ -1497,14 +1570,14 @@ pub enum Segment {
     },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Property {
     pub index: u32,
     pub value: Value,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct InkSegment {
     #[serde(deserialize_with = "num::arr3")]
@@ -1515,7 +1588,7 @@ pub struct InkSegment {
     pub end: [f32; 3],
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct MeshPatch {
     #[serde(deserialize_with = "num::arr2x16")]
@@ -1524,7 +1597,7 @@ pub struct MeshPatch {
     pub extend: [u32; 4],
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Sprite {
     #[serde(deserialize_with = "num::arr4")]
@@ -1536,7 +1609,7 @@ pub struct Sprite {
     pub transform: Option<[f32; 6]>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(
     tag = "type",
     content = "value",
@@ -1564,7 +1637,7 @@ pub enum Value {
 
 // A D2D1_SIMPLE_COLOR_PROFILE (CreateColorContextFromSimpleColorProfile): CIE xy primaries + white
 // point and a gamma selector (D2D1_GAMMA1: 0=2.2, 1=1.0, 2=PQ).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct SimpleProfile {
     pub red: [f32; 2],

@@ -9,22 +9,22 @@ browser.
 *This software was largely built with the help of Claude. Please use with caution!*
 
 > [!WARNING]
-> **This is a public demo beta (0.1.0-beta.1). Full parity with Direct2D is not complete yet.**
-> 27 of 6,159 test scenes and about 390 of 20,600 randomly generated scenes still differ from
-> Windows, and a few API methods (such as the effect property name lookups) are not implemented
-> yet. Don't rely on it matching Windows in every case.
+> **This is a public demo beta (0.1.0-beta.2). Full parity with Direct2D is not complete yet.**
+> All 8,291 hand-written test scenes that run match Windows, and 28 of 63,198 randomly generated
+> scenes still differ. Text matches on all but 14 of 21,000 random text scenes, but each new batch of
+> random text scenes still finds about 0.8% that differ, usually by a few pixels. Don't rely on it
+> matching Windows in every case.
 
 <details>
 <summary>Not at parity yet</summary>
 
-- Text: some color emoji (rotated, skewed or overlapping COLR glyphs), hinted text in some fonts and
-  in fallback fonts for non-Latin scripts, synthetic bold in GDI-measured layouts, upright emoji in
-  vertical text, Arabic kashida justification, and Thai dictionary line breaking (off by default).
-- Bitmaps: anisotropic and high-quality cubic sampling in some rotated or fractionally placed draws,
-  and some image draws that share Direct2D's internal texture atlas.
-- Effects: a few of the 64 built-in effects are not exact on every input, for example LookupTable3D
-  with 8-bit tables or with sizes that aren't powers of two.
-- Float targets: reading back a high-precision float (R16 or R32) target is not supported.
+- Text: 14 of the 21,000 random text scenes in the fuzz corpora still differ, mostly by a few pixels
+  off by one step (some color emoji under turns, mirrors or shears, a few vertical layouts, and some
+  gradient-brush text). New random text scenes still differ at a rate of about 0.8% until each case
+  is fixed. Thai dictionary line breaking is off by default.
+- Bitmaps and effects: 14 of the random non-text scenes differ by a few pixels, almost all by one
+  step: directional blur, emboss and lighting chains, 3D perspective transforms, ink drawn with an
+  image brush, realized geometry, and draws that share Direct2D's internal texture atlas.
 - Off Windows: the Linux, macOS and FreeBSD libraries have the same COM API as the Windows DLLs,
   except for methods that need a window, a GDI device context, DXGI or a printer.
 - Partly implemented: GDI metafile playback covers only basic records, printing produces whole-page
@@ -32,7 +32,8 @@ browser.
   yet for round joins, round caps or square caps.
 - GPU: the GPU backend and shader translation are experimental and not covered by these results.
 
-[docs/gaps.md](docs/gaps.md) shows examples of each difference next to Windows' output.
+[docs/gaps.md](docs/gaps.md) shows every one of the 28 differing scenes next to Windows' output,
+with the fuzz seed that reproduces it.
 
 </details>
 
@@ -47,8 +48,9 @@ how the checks work.
 
 | | Result |
 | --- | --- |
-| Test scenes that match exactly | 6132 of 6159 |
-| Random fuzz scenes that match exactly | 98.1% (390 of about 20,600 differ) |
+| Test scenes that match exactly | 8,291 of 8,291 that run (4 skipped) |
+| Random fuzz scenes that match exactly | 99.96% (28 of 63,198 differ) |
+| Random text scenes that match exactly | 99.93% (14 of 21,000 differ) |
 | Same output on x86-64, wasm32, aarch64 and under Wine | yes |
 | C, C++ and Rust examples match through the COM interface | yes |
 

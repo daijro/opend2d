@@ -12,6 +12,15 @@ name = "windowscodecs"
 # `staticlib` for the `libwindowscodecs.a` the .NET browser-wasm (emscripten) relink in paint.rs needs.
 crate-type = ["cdylib", "rlib", "staticlib"]
 
+[features]
+# `jxr` (default) compiles the JPEG-XR (HD Photo / WMPhoto) encoder and decoder arms. Turning it off
+# (`--no-default-features`) drops the JPEG-XR codec: CreateEncoder/CreateDecoder for the JPEG-XR
+# container report WINCODEC_ERR_COMPONENTNOTFOUND (the error for a codec that isn't installed), and
+# the codec's engine is unreferenced so it links out. Desktop and OpenD2D's own wasm keep the default;
+# the plug-in host's wasm build turns it off to shrink the bundle.
+default = ["jxr"]
+jxr = []
+
 [dependencies]
 d2d = { path = "../d2d" }
 roxmltree = "0.20.0"

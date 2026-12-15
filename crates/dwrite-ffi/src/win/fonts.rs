@@ -198,10 +198,13 @@ fn stat_axis_values(font: &FontRef, dwrite_tag: DWRITE_FONT_AXIS_TAG) -> Vec<(St
 pub(crate) struct SystemFonts {
     families: Vec<FamilyData>,
     entries: Vec<FontEntry>,
-    /// Every spelling that resolves to a family: its WWS name, each face's GDI (name 1) and
-    /// typographic (name 16) names, lowercased → family index. Only the WWS families are enumerated;
-    /// the GDI/typographic aliases let `FindFamilyName` / fallback still locate every face.
+    /// The family names `FindFamilyName` (and a format's or fallback's family) answers to, lowercased →
+    /// family index: only the family model's own names. Native's system collection lays a format naming
+    /// "Arial Black", "Calibri Light" or "Yu Gothic UI Semibold" out in the fallback Segoe UI (VM).
     aliases: HashMap<String, usize>,
+    /// Each static face's GDI name (name 1) and typographic name (name 16) → its family, lowercased: how
+    /// a face's own name maps back to its family, and how GDI interop finds a `LOGFONT` face name.
+    gdi_names: HashMap<String, usize>,
     /// Which `DWRITE_FONT_FAMILY_MODEL` the faces are grouped under: `false` = weight-stretch-style
     /// (GDI families, trailing style tokens stripped), `true` = typographic (grouped by the
     /// typographic/preferred family, name id 16).
@@ -315,7 +318,7 @@ impl SystemFonts {
         Self::from_sources_model(sources, false)
     }
     fn from_sources_model(sources: Vec<FontSource>, typographic: bool) -> Arc<SystemFonts> {
-        let mut sf = SystemFonts { families: Vec::new(), entries: Vec::new(), aliases: HashMap::new(), typographic };
+        let mut sf = SystemFonts { families: Vec::new(), entries: Vec::new(), aliases: HashMap::new(), gdi_names: HashMap::new(), typographic };
         for src in sources {
             let Some(bytes) = src.read() else { continue };
             let mut face = 0u32;
@@ -335,7 +338,7 @@ impl SystemFonts {
         Self::from_faces_model(faces, false)
     }
     pub(crate) fn from_faces_model(faces: Vec<(FontSource, u32)>, typographic: bool) -> Arc<SystemFonts> {
-        let mut sf = SystemFonts { families: Vec::new(), entries: Vec::new(), aliases: HashMap::new(), typographic };
+        let mut sf = SystemFonts { families: Vec::new(), entries: Vec::new(), aliases: HashMap::new(), gdi_names: HashMap::new(), typographic };
         for (src, face) in faces {
             if let Some(bytes) = src.read() {
                 // Font-set members are explicit faces, so add each as itself (no fvar re-expansion).
@@ -423,7 +426,7 @@ impl SystemFonts {
     }
 
     /// Add one face as an entry under its WWS `family`. `names` (a static face's GDI name 1 and
-    /// typographic name 16) also alias to the family, in the weight-stretch-style model only. The entry's displayed family name is the GDI
+    /// typographic name 16) map to the family in `gdi_names`. The entry's displayed family name is the GDI
     /// name for a static face, else the WWS family.
     #[allow(clippy::too_many_arguments)]
     fn add_entry(&mut self, family: String, names: Option<(String, Option<String>)>, weight: u16, stretch: u16, style: u8, sims: u16, src: &FontSource, face: u32) {
@@ -433,13 +436,9 @@ impl SystemFonts {
         let fi = self.family_index(&family);
         self.families[fi].faces.push(entry);
         self.aliases.entry(family.to_ascii_lowercase()).or_insert(fi);
-        // A typographic collection answers only to its typographic family names: native's cold font-set
-        // collection does not find "Arial Black" (ariblk sits under "Arial") and lays it out in the
-        // fallback Segoe UI.
-        if let Some((n1, typo)) = names.filter(|_| !self.typographic) {
-            self.aliases.entry(n1.to_ascii_lowercase()).or_insert(fi);
-            if let Some(t) = typo {
-                self.aliases.entry(t.to_ascii_lowercase()).or_insert(fi);
+        if let Some((n1, typo)) = names {
+            for n in std::iter::once(n1).chain(typo) {
+                self.gdi_names.entry(n.to_ascii_lowercase()).or_insert(fi);
             }
         }
     }
@@ -620,13 +619,18 @@ impl SystemFonts {
 
     /// The family index that owns `entry` (its canonical family name's group).
     fn family_of(&self, entry: usize) -> Option<usize> {
-        self.find_family(&self.entries[entry].family)
+        self.families.iter().position(|f| f.faces.contains(&entry))
+    }
+
+    /// A family by its model name or a face's GDI/typographic name.
+    fn find_family_or_gdi(&self, name: &str) -> Option<usize> {
+        self.find_family(name).or_else(|| self.gdi_names.get(&name.to_ascii_lowercase()).copied())
     }
 
     /// The entry a family name + weight/italic resolves to (`CreateFontFromLOGFONT`/GDI interop).
     #[cfg(windows)] // only the Windows-only GDI interop (`win::gdi`) resolves fonts this way.
     pub(crate) fn find_match(&self, family: &str, weight: u16, italic: bool) -> Option<usize> {
-        self.match_entry(self.find_family(family)?, weight, 5, if italic { 2 } else { 0 })
+        self.match_entry(self.find_family_or_gdi(family)?, weight, 5, if italic { 2 } else { 0 })
     }
 }
 
@@ -672,6 +676,12 @@ pub fn resolve_face_sims_typographic(files: &[PathBuf], family: &str, weight: u3
 /// none does (fallback then moves on to the next family).
 pub fn resolve_face_sims_covering(dir: &std::path::Path, family: &str, weight: u32, style: u32, stretch: u32, ch: char) -> Option<(PathBuf, u32, u16)> {
     covering_in_model(&dir_files(dir), false, family, weight, style, stretch, ch)
+}
+
+/// [`resolve_face_sims_covering`] over exactly `files`, in their order and the weight-stretch-style family model: the
+/// format's own family in a cold capture's collection, as the system fallback's family match reads it.
+pub fn resolve_face_sims_covering_files(files: &[PathBuf], family: &str, weight: u32, style: u32, stretch: u32, ch: char) -> Option<(PathBuf, u32, u16)> {
+    covering_in_model(files, false, family, weight, style, stretch, ch)
 }
 
 /// [`resolve_face_sims_covering`] over exactly `files` grouped by typographic family, as
@@ -797,6 +807,7 @@ fn recommend(font_data: &[u8], face_index: u32, em_px: f32, measuring: u32, aa: 
         no_snap: false,
         simulations: 0,
         coords: &[],
+        coords_fixed: &[],
     };
     let params = RenderingParams { rendering_mode: params_mode, dpi, ..Default::default() };
     // dt = identity since `em_px` is already device pixels.
@@ -1213,7 +1224,7 @@ impl IDWriteFontCollection_Impl for CollectionObj_Impl {
     fn GetFontFromFontFace(&self, fontface: Ref<IDWriteFontFace>) -> WResult<IDWriteFont> {
         // Our own faces carry their canonical family + face index; map back to the owning entry.
         let fo = fontface.as_ref().ok_or(E_INVALIDARG)?.cast_object_ref::<FaceObj>().map_err(|_| windows_core::Error::from(E_INVALIDARG))?;
-        let fam = self.fonts.find_family(&fo.family).ok_or(E_INVALIDARG)?;
+        let fam = self.fonts.find_family_or_gdi(&fo.family).ok_or(E_INVALIDARG)?;
         let entry = *self.fonts.families[fam].faces.iter().find(|&&e| self.fonts.entries[e].face == fo.index).ok_or(E_INVALIDARG)?;
         Ok(font3(self.fonts.clone(), entry).cast()?)
     }
@@ -1637,20 +1648,12 @@ impl IDWriteFontFace_Impl for FaceObj_Impl {
     fn GetGlyphCount(&self) -> u16 {
         self.font().map(|f| f.metrics(Size::unscaled(), LocationRef::default()).glyph_count).unwrap_or(0)
     }
-    fn GetDesignGlyphMetrics(&self, glyphindices: *const u16, glyphcount: u32, glyphmetrics: *mut DWRITE_GLYPH_METRICS, _issideways: BOOL) -> WResult<()> {
+    fn GetDesignGlyphMetrics(&self, glyphindices: *const u16, glyphcount: u32, glyphmetrics: *mut DWRITE_GLYPH_METRICS, issideways: BOOL) -> WResult<()> {
         let Some(font) = self.font() else { return Err(E_NOTIMPL.into()) };
-        let gm = font.glyph_metrics(Size::unscaled(), LocationRef::default());
-        // Bold simulation widens each outline, so native's GetDesignGlyphMetrics adds a constant
-        // design-unit advance delta = round(upem/50) (0.02 em: 41 @2048, 82 @4096, VM-verified) to
-        // every glyph that HAS an outline; an empty glyph (e.g. the space) keeps its advance.
-        let bold_delta = if self.sims & DWRITE_FONT_SIMULATIONS_BOLD.0 as u16 != 0 { (design_metrics(&font).designUnitsPerEm as f32 / 50.0).round() as i64 } else { 0 };
         let ids = unsafe { slice::from_raw_parts(glyphindices, glyphcount as usize) };
         let dst = unsafe { slice::from_raw_parts_mut(glyphmetrics, glyphcount as usize) };
         for (d, &g) in dst.iter_mut().zip(ids) {
-            let gid = GlyphId::new(g as u32);
-            let aw = gm.advance_width(gid).unwrap_or(0.0).round() as i64;
-            let delta = if bold_delta != 0 && gm.bounds(gid).is_some() { bold_delta } else { 0 };
-            *d = DWRITE_GLYPH_METRICS { advanceWidth: (aw + delta).max(0) as u32, ..Default::default() };
+            *d = design_glyph_metrics(&font, g, self.sims, issideways.as_bool());
         }
         Ok(())
     }
@@ -1711,23 +1714,73 @@ impl IDWriteFontFace_Impl for FaceObj_Impl {
         unsafe { *fontfacemetrics = gdi_compat_metrics(&font, emsize, pixelsperdip, transform) };
         Ok(())
     }
-    fn GetGdiCompatibleGlyphMetrics(&self, emsize: f32, pixelsperdip: f32, transform: *const DWRITE_MATRIX, usegdinatural: BOOL, glyphindices: *const u16, glyphcount: u32, glyphmetrics: *mut DWRITE_GLYPH_METRICS, _issideways: BOOL) -> WResult<()> {
-        // Hinted whole-pixel advance (design units) per glyph. ponytail: only advanceWidth is filled
-        // (what any scene reads), like GetDesignGlyphMetrics; the hinted bounding-box fields stay 0.
+    fn GetGdiCompatibleGlyphMetrics(&self, emsize: f32, pixelsperdip: f32, transform: *const DWRITE_MATRIX, usegdinatural: BOOL, glyphindices: *const u16, glyphcount: u32, glyphmetrics: *mut DWRITE_GLYPH_METRICS, issideways: BOOL) -> WResult<()> {
         let Some(font) = self.font() else { return Err(E_INVALIDARG.into()) };
-        let upem = design_metrics(&font).designUnitsPerEm;
-        let classic = !usegdinatural.as_bool();
-        let xf = unsafe { transform.as_ref() }.map(|t| [t.m11, t.m12, t.m21, t.m22]);
-        let bold = self.sims & DWRITE_FONT_SIMULATIONS_BOLD.0 as u16 != 0;
         let ids = unsafe { slice::from_raw_parts(glyphindices, glyphcount as usize) };
         let dst = unsafe { slice::from_raw_parts_mut(glyphmetrics, glyphcount as usize) };
-        for (d, &g) in dst.iter_mut().zip(ids) {
-            // GDI bold +1px applies to every nonzero-advance glyph (the space included); the gate is in gdi_compat_advance_du.
-            let aw = d2d::text::gdi::gdi_compat_advance_du(&font, g, emsize, pixelsperdip, classic, xf, upem, bold).unwrap_or(0);
-            *d = DWRITE_GLYPH_METRICS { advanceWidth: aw as u32, ..Default::default() };
-        }
+        dst.copy_from_slice(&gdi_glyph_metrics(&font, self.sims, emsize, pixelsperdip, unsafe { transform.as_ref() }, usegdinatural.as_bool(), issideways.as_bool(), ids));
         Ok(())
     }
+}
+
+/// `GetGdiCompatibleGlyphMetrics` of `ids` ([`d2d::text::gdi::gdi_compat_glyph_metrics_du`]); by design under a
+/// transform the scaler takes as having no zero entry.
+#[allow(clippy::too_many_arguments)]
+fn gdi_glyph_metrics(font: &FontRef, sims: u16, em: f32, ppd: f32, transform: Option<&DWRITE_MATRIX>, natural: bool, sideways: bool, ids: &[u16]) -> Vec<DWRITE_GLYPH_METRICS> {
+    let xf = transform.map(|t| [t.m11, t.m12, t.m21, t.m22]);
+    let flag = |f: DWRITE_FONT_SIMULATIONS| sims & f.0 as u16 != 0;
+    let glyphs: Vec<(u16, [i32; 7])> = ids
+        .iter()
+        .map(|&g| {
+            let d = design_glyph_metrics(font, g, 0, false);
+            (g, [d.leftSideBearing, d.advanceWidth as i32, d.rightSideBearing, d.topSideBearing, d.advanceHeight as i32, d.bottomSideBearing, d.verticalOriginY])
+        })
+        .collect();
+    match d2d::text::gdi::gdi_compat_glyph_metrics_du(font, &glyphs, em, ppd, !natural, xf, flag(DWRITE_FONT_SIMULATIONS_BOLD), flag(DWRITE_FONT_SIMULATIONS_OBLIQUE), sideways) {
+        Some(v) => v
+            .into_iter()
+            .map(|v| DWRITE_GLYPH_METRICS { leftSideBearing: v[0], advanceWidth: v[1].max(0) as u32, rightSideBearing: v[2], topSideBearing: v[3], advanceHeight: v[4].max(0) as u32, bottomSideBearing: v[5], verticalOriginY: v[6] })
+            .collect(),
+        None => ids.iter().map(|&g| design_glyph_metrics(font, g, sims, sideways)).collect(),
+    }
+}
+
+/// `GetDesignGlyphMetrics` of `gid`: the side bearings from the glyph's box, the vertical advance and top bearing from
+/// vmtx, or else the typographic ascent plus descent hung from the typographic ascent, which is the vertical origin's
+/// height. A glyph with no outline keeps its plain metrics under any simulation. Bold widens the advance, the vertical
+/// advance and the origin's height by upem/50, and the box right and up by as much. Oblique shears the box by
+/// 22272/65536 per unit: horizontally, its corners' least and greatest x floored; sideways, vertically, its corners'
+/// least and greatest y raised to whole units and the vertical origin lowered by the shear of half the advance, floored
+/// (VM `GetDesignGlyphMetrics` over 9 faces, every simulation, sideways and not: 4554 of 4554).
+fn design_glyph_metrics(font: &FontRef, gid: u16, sims: u16, sideways: bool) -> DWRITE_GLYPH_METRICS {
+    let g = GlyphId::new(gid as u32);
+    let gm = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+    let mut adv = gm.advance_width(g).unwrap_or(0.0).round() as i32;
+    let vmtx = font.vmtx().ok();
+    // An empty glyph's box comes back as all zeros.
+    let box_ = gm.bounds(g).map(|b| [b.x_min.round() as i32, b.y_min.round() as i32, b.x_max.round() as i32, b.y_max.round() as i32]).filter(|b| *b != [0; 4]);
+    let (mut advh, mut vy) = match (&vmtx, font.os2()) {
+        (Some(v), _) => (v.advance(g).unwrap_or(0) as i32, v.side_bearing(g).unwrap_or(0) as i32 + box_.map_or(0, |b| b[3])),
+        (None, Ok(os2)) => (os2.s_typo_ascender() as i32 - os2.s_typo_descender() as i32, os2.s_typo_ascender() as i32),
+        (None, Err(_)) => font.hhea().map_or((0, 0), |h| (h.ascender().to_i16() as i32 - h.descender().to_i16() as i32, h.ascender().to_i16() as i32)),
+    };
+    let Some([x0, y0, mut x1, mut y1]) = box_ else {
+        return DWRITE_GLYPH_METRICS { leftSideBearing: 0, advanceWidth: adv.max(0) as u32, rightSideBearing: adv, topSideBearing: vy, advanceHeight: advh.max(0) as u32, bottomSideBearing: advh - vy, verticalOriginY: vy };
+    };
+    if sims & DWRITE_FONT_SIMULATIONS_BOLD.0 as u16 != 0 {
+        let d = (font.head().map_or(2048, |h| h.units_per_em()) as f32 / 50.0).round() as i32;
+        (adv, x1, y1, advh, vy) = (adv + d, x1 + d, y1 + d, advh + d, vy + d);
+    }
+    let shear = |v: i32| (v as i64 * 22272).div_euclid(65536) as i32;
+    let (mut l, mut r, mut t, mut b) = (x0, x1, y1, y0);
+    if sims & DWRITE_FONT_SIMULATIONS_OBLIQUE.0 as u16 != 0 {
+        if sideways {
+            (t, b, vy) = (y1 - shear(x0), y0 - shear(x1), vy - shear(adv.div_euclid(2)));
+        } else {
+            (l, r) = (x0 + shear(y0), x1 + shear(y1));
+        }
+    }
+    DWRITE_GLYPH_METRICS { leftSideBearing: l, advanceWidth: adv.max(0) as u32, rightSideBearing: adv - r, topSideBearing: vy - t, advanceHeight: advh.max(0) as u32, bottomSideBearing: advh - (vy - b), verticalOriginY: vy }
 }
 
 /// `GetGdiCompatibleMetrics`: design metrics with ascent/descent replaced by whole device pixels at the
@@ -1773,28 +1826,32 @@ impl IDWriteFontFace1_Impl for FaceObj_Impl {
     fn IsMonospacedFont(&self) -> BOOL {
         self.font().map(|f| f.metrics(Size::unscaled(), LocationRef::default()).is_monospace).unwrap_or(false).into()
     }
-    fn GetDesignGlyphAdvances(&self, glyphcount: u32, glyphindices: *const u16, glyphadvances: *mut i32, _issideways: BOOL) -> WResult<()> {
+    fn GetDesignGlyphAdvances(&self, glyphcount: u32, glyphindices: *const u16, glyphadvances: *mut i32, issideways: BOOL) -> WResult<()> {
+        // The design metrics' advance, the vertical one sideways (VM GetDesignGlyphAdvances against
+        // GetDesignGlyphMetrics: Arial, Yu Gothic UI and Malgun Gothic under each simulation, sideways and not).
         let Some(font) = self.font() else { return Err(E_INVALIDARG.into()) };
-        let gm = font.glyph_metrics(Size::unscaled(), LocationRef::default());
-        let bold_delta = if self.sims & DWRITE_FONT_SIMULATIONS_BOLD.0 as u16 != 0 { (design_metrics(&font).designUnitsPerEm as f32 / 50.0).round() as i32 } else { 0 };
         let ids = unsafe { slice::from_raw_parts(glyphindices, glyphcount as usize) };
         let dst = unsafe { slice::from_raw_parts_mut(glyphadvances, glyphcount as usize) };
         for (d, &g) in dst.iter_mut().zip(ids) {
-            let gid = GlyphId::new(g as u32);
-            let delta = if bold_delta != 0 && gm.bounds(gid).is_some() { bold_delta } else { 0 };
-            *d = gm.advance_width(gid).unwrap_or(0.0).round() as i32 + delta;
+            let m = design_glyph_metrics(&font, g, self.sims, issideways.as_bool());
+            *d = if issideways.as_bool() { m.advanceHeight } else { m.advanceWidth } as i32;
         }
         Ok(())
     }
-    fn GetGdiCompatibleGlyphAdvances(&self, emsize: f32, pixelsperdip: f32, transform: *const DWRITE_MATRIX, usegdinatural: BOOL, _issideways: BOOL, glyphcount: u32, glyphindices: *const u16, glyphadvances: *mut i32) -> WResult<()> {
-        // Hinted whole-pixel advance per glyph, in design units (the core hinter, via gdi).
+    fn GetGdiCompatibleGlyphAdvances(&self, emsize: f32, pixelsperdip: f32, transform: *const DWRITE_MATRIX, usegdinatural: BOOL, issideways: BOOL, glyphcount: u32, glyphindices: *const u16, glyphadvances: *mut i32) -> WResult<()> {
+        // GetGdiCompatibleGlyphMetrics' advance, the vertical one sideways (VM, as GetDesignGlyphAdvances).
         let Some(font) = self.font() else { return Err(E_INVALIDARG.into()) };
-        let upem = design_metrics(&font).designUnitsPerEm;
-        let classic = !usegdinatural.as_bool();
-        let xf = unsafe { transform.as_ref() }.map(|t| [t.m11, t.m12, t.m21, t.m22]);
-        let bold = self.sims & DWRITE_FONT_SIMULATIONS_BOLD.0 as u16 != 0;
         let ids = unsafe { slice::from_raw_parts(glyphindices, glyphcount as usize) };
         let dst = unsafe { slice::from_raw_parts_mut(glyphadvances, glyphcount as usize) };
+        if issideways.as_bool() {
+            for (d, m) in dst.iter_mut().zip(gdi_glyph_metrics(&font, self.sims, emsize, pixelsperdip, unsafe { transform.as_ref() }, usegdinatural.as_bool(), true, ids)) {
+                *d = m.advanceHeight as i32;
+            }
+            return Ok(());
+        }
+        let (upem, classic) = (design_metrics(&font).designUnitsPerEm, !usegdinatural.as_bool());
+        let xf = unsafe { transform.as_ref() }.map(|t| [t.m11, t.m12, t.m21, t.m22]);
+        let bold = self.sims & DWRITE_FONT_SIMULATIONS_BOLD.0 as u16 != 0;
         for (d, &g) in dst.iter_mut().zip(ids) {
             // GDI bold +1px applies to every nonzero-advance glyph (the space included); the gate is in gdi_compat_advance_du.
             *d = d2d::text::gdi::gdi_compat_advance_du(&font, g, emsize, pixelsperdip, classic, xf, upem, bold).unwrap_or(0);
@@ -2201,7 +2258,7 @@ fn face_image_formats(font: &FontRef) -> DWRITE_GLYPH_IMAGE_FORMATS {
 /// native returns 0 for them here (VM-verified: segoeui 'A', SegUIVar, and
 /// seguiemj's COLR glyphs all report 0 at every ppem range incl. `[0,…]`, while GetGlyphImageFormats
 /// *2* — the font-wide set — still reports TRUETYPE/COLR). The font-wide set is [`face_image_formats`].
-fn glyph_image_formats(font: &FontRef, gid: u16, ppem_first: u32, ppem_last: u32) -> DWRITE_GLYPH_IMAGE_FORMATS {
+pub(crate) fn glyph_image_formats(font: &FontRef, gid: u16, ppem_first: u32, ppem_last: u32) -> DWRITE_GLYPH_IMAGE_FORMATS {
     let mut f = DWRITE_GLYPH_IMAGE_FORMATS_NONE;
     let g = GlyphId::new(gid as u32);
     if svg_document(font, gid).is_some() {
@@ -2551,6 +2608,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn own_family_fallback_in_a_cold_set_matches_weight_stretch_style_families() {
+        // A Segoe UI Semibold Italic range's Hebrew takes Segoe UI Bold with a simulated oblique, not Semibold, in a cold
+        // collection of every Segoe UI face in its order (VM: r43 43894's full-face capture, the alef glyph 2920 at Bold's
+        // advances 12, 10 and 8). The family's match is order-dependent: Segoe UI's eight lighter and heavier faces alone
+        // give Semibold.
+        let names = ["segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf", "seguiemj.ttf", "segoeuil.ttf", "segoeuisl.ttf", "seguibl.ttf", "seguibli.ttf", "seguihis.ttf", "seguili.ttf", "seguisb.ttf", "seguisbi.ttf", "seguisli.ttf", "seguisym.ttf"];
+        let files: Vec<PathBuf> = names.iter().map(|n| fonts_dir().join(n)).collect();
+        if !files.iter().all(|f| f.is_file()) {
+            return;
+        }
+        let (path, _, sims) = resolve_face_sims_covering_files(&files, "Segoe UI", 600, 2, 5, '\u{5D0}').unwrap();
+        assert_eq!((path.file_name().unwrap().to_str().unwrap(), sims), ("segoeuib.ttf", 2));
+    }
+
+    #[test]
     fn font_source_selects_native_rasterizer_for_faces_and_formats() {
         // A path in the system font directory selects the font-cache rasterizer, so this needs Arial
         // there (D2D_FONTS, or Windows' own); skip without it, as the gate's workspace run has none.
@@ -2644,5 +2716,122 @@ mod tests {
         assert_eq!(face_attrs(&f), (400, 5, 0));
         assert_eq!(unsafe { panose(&f).values }, [2, 11, 6, 4, 2, 2, 2, 2, 2, 4]);
     }
-}
+    /// The design face of `family` (regular) under `sims`, made through `IDWriteFactory::CreateFontFace` from its files.
+    fn system_face(factory: &IDWriteFactory, family: &str, sims: i32) -> Option<IDWriteFontFace> {
+        unsafe {
+            let mut coll = None;
+            factory.GetSystemFontCollection(&mut coll, false).ok()?;
+            let coll = coll?;
+            let name: Vec<u16> = family.encode_utf16().chain([0]).collect();
+            let (mut idx, mut exists) = (0u32, BOOL(0));
+            coll.FindFamilyName(PCWSTR(name.as_ptr()), &mut idx, &mut exists).ok()?;
+            if !exists.as_bool() {
+                return None;
+            }
+            let base = coll.GetFontFamily(idx).ok()?.GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL).ok()?.CreateFontFace().ok()?;
+            let mut n = 0u32;
+            base.GetFiles(&mut n, None).ok()?;
+            let mut files: Vec<Option<IDWriteFontFile>> = vec![None; n as usize];
+            base.GetFiles(&mut n, Some(files.as_mut_ptr())).ok()?;
+            factory.CreateFontFace(base.GetType(), &files, base.GetIndex(), DWRITE_FONT_SIMULATIONS(sims)).ok()
+        }
+    }
 
+    /// VM `GetDesignGlyphMetrics` (`testdata/design_glyph_metrics_native.jsonl`): Latin, an accent, punctuation, Han,
+    /// kana, Hangul, Mongolian and an em dash, notdef where a face lacks them, in nine faces (vmtx and none, a COLR
+    /// face) under each simulation, sideways and not. Gated on `D2D_FONTS`.
+    #[test]
+    fn design_glyph_metrics_match_native() {
+        let Some(_) = std::env::var_os("D2D_FONTS") else { return };
+        let factory: IDWriteFactory = unsafe {
+            let mut raw = core::ptr::null_mut();
+            super::super::DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IDWriteFactory::IID, &mut raw).ok().unwrap();
+            IDWriteFactory::from_raw(raw)
+        };
+        let (mut bad, mut ran) = (Vec::new(), 0);
+        for line in include_str!("../../testdata/design_glyph_metrics_native.jsonl").lines() {
+            let case: serde_json::Value = serde_json::from_str(line).unwrap();
+            let Some(face) = system_face(&factory, case["font"].as_str().unwrap(), case["sims"].as_i64().unwrap() as i32) else { continue };
+            let ids: Vec<u16> = serde_json::from_value(case["ids"].clone()).unwrap();
+            let mut gm = vec![DWRITE_GLYPH_METRICS::default(); ids.len()];
+            unsafe { face.GetDesignGlyphMetrics(ids.as_ptr(), ids.len() as u32, gm.as_mut_ptr(), case["sideways"].as_bool().unwrap()) }.unwrap();
+            let got: Vec<[i64; 7]> = gm.iter().map(|g| [g.leftSideBearing as i64, g.advanceWidth as i64, g.rightSideBearing as i64, g.topSideBearing as i64, g.advanceHeight as i64, g.bottomSideBearing as i64, g.verticalOriginY as i64]).collect();
+            let want: Vec<[i64; 7]> = serde_json::from_value(case["design"].clone()).unwrap();
+            ran += 1;
+            if got != want {
+                bad.push(format!("{} sims {} sideways {}: got {got:?} want {want:?}", case["font"], case["sims"], case["sideways"]));
+            }
+        }
+        assert!(ran > 0 && bad.is_empty(), "{} of {ran} cases differ:\n{}", bad.len(), bad.join("\n"));
+    }
+    /// VM `GetGdiCompatibleGlyphMetrics` (`testdata/gdi_glyph_metrics_native.jsonl`): the faces and glyphs of
+    /// [`design_glyph_metrics_match_native`] at em 9 to 37, 1 and 1.25 pixels per DIP, GDI classic and natural, under a
+    /// scale, a turn and a shear, under each simulation, upright and sideways. Gated on `D2D_FONTS`.
+    #[test]
+    fn gdi_glyph_metrics_match_native() {
+        let Some(_) = std::env::var_os("D2D_FONTS") else { return };
+        let factory: IDWriteFactory = unsafe {
+            let mut raw = core::ptr::null_mut();
+            super::super::DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IDWriteFactory::IID, &mut raw).ok().unwrap();
+            IDWriteFactory::from_raw(raw)
+        };
+        let (mut bad, mut ran, mut fields) = (Vec::new(), 0, [0usize; 7]);
+        for line in include_str!("../../testdata/gdi_glyph_metrics_native.jsonl").lines() {
+            let case: serde_json::Value = serde_json::from_str(line).unwrap();
+            let Some(face) = system_face(&factory, case["font"].as_str().unwrap(), case["sims"].as_i64().unwrap() as i32) else { continue };
+            let ids: Vec<u16> = serde_json::from_value(case["ids"].clone()).unwrap();
+            let xf = case["xf"].as_array().map(|a| {
+                let v: Vec<f32> = a.iter().map(|x| x.as_f64().unwrap() as f32).collect();
+                DWRITE_MATRIX { m11: v[0], m12: v[1], m21: v[2], m22: v[3], dx: v[4], dy: v[5] }
+            });
+            let mut gm = vec![DWRITE_GLYPH_METRICS::default(); ids.len()];
+            unsafe {
+                face.GetGdiCompatibleGlyphMetrics(case["em"].as_f64().unwrap() as f32, case["ppd"].as_f64().unwrap() as f32, xf.as_ref().map(|x| x as *const _), case["natural"].as_bool().unwrap(), ids.as_ptr(), ids.len() as u32, gm.as_mut_ptr(), case["sideways"].as_bool().unwrap())
+            }
+            .unwrap();
+            let got: Vec<[i64; 7]> = gm.iter().map(|g| [g.leftSideBearing as i64, g.advanceWidth as i64, g.rightSideBearing as i64, g.topSideBearing as i64, g.advanceHeight as i64, g.bottomSideBearing as i64, g.verticalOriginY as i64]).collect();
+            let want: Vec<[i64; 7]> = serde_json::from_value(case["gdi"].clone()).unwrap();
+            ran += 1;
+            for (g, w) in got.iter().zip(&want) {
+                for k in 0..7 {
+                    fields[k] += (g[k] != w[k]) as usize;
+                }
+            }
+            if got != want {
+                bad.push(format!("{} em {} ppd {} natural {} sideways {} sims {} xf {}: got {got:?} want {want:?}", case["font"], case["em"], case["ppd"], case["natural"], case["sideways"], case["sims"], case["xf"]));
+            }
+        }
+        assert!(ran > 0 && bad.is_empty(), "{} of {ran} cases differ, per field {fields:?}:\n{}", bad.len(), bad.join("\n"));
+    }
+    /// VM `GetDesignGlyphAdvances` and `GetGdiCompatibleGlyphAdvances` (`testdata/glyph_advances_native.jsonl`): Arial,
+    /// Yu Gothic UI and Malgun Gothic at em 12, GDI classic and natural, under each simulation, sideways and not, where
+    /// the advance is the metrics' vertical one. Gated on `D2D_FONTS`.
+    #[test]
+    fn glyph_advances_match_native() {
+        let Some(_) = std::env::var_os("D2D_FONTS") else { return };
+        let factory: IDWriteFactory = unsafe {
+            let mut raw = core::ptr::null_mut();
+            super::super::DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IDWriteFactory::IID, &mut raw).ok().unwrap();
+            IDWriteFactory::from_raw(raw)
+        };
+        let (mut bad, mut ran) = (Vec::new(), 0);
+        for line in include_str!("../../testdata/glyph_advances_native.jsonl").lines() {
+            let case: serde_json::Value = serde_json::from_str(line).unwrap();
+            let Some(face) = system_face(&factory, case["font"].as_str().unwrap(), case["sims"].as_i64().unwrap() as i32) else { continue };
+            let face: IDWriteFontFace1 = face.cast().unwrap();
+            let ids: Vec<u16> = serde_json::from_value(case["ids"].clone()).unwrap();
+            let (sideways, natural) = (case["sideways"].as_bool().unwrap(), case["natural"].as_bool().unwrap());
+            let (mut da, mut ga) = (vec![0i32; ids.len()], vec![0i32; ids.len()]);
+            unsafe {
+                face.GetDesignGlyphAdvances(ids.len() as u32, ids.as_ptr(), da.as_mut_ptr(), sideways).unwrap();
+                face.GetGdiCompatibleGlyphAdvances(12.0, 1.0, None, natural, sideways, ids.len() as u32, ids.as_ptr(), ga.as_mut_ptr()).unwrap();
+            }
+            let (wd, wg): (Vec<i32>, Vec<i32>) = (serde_json::from_value(case["design_adv"].clone()).unwrap(), serde_json::from_value(case["gdi_adv"].clone()).unwrap());
+            ran += 1;
+            if da != wd || ga != wg {
+                bad.push(format!("{} sims {} sideways {sideways} natural {natural}: design {da:?} want {wd:?}, gdi {ga:?} want {wg:?}", case["font"], case["sims"]));
+            }
+        }
+        assert!(ran > 0 && bad.is_empty(), "{} of {ran} cases differ:\n{}", bad.len(), bad.join("\n"));
+    }
+}

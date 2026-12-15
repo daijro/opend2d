@@ -102,17 +102,43 @@ pub(crate) fn anisotropic_f32(uv: [f32; 2], dims: [f32; 2], direction: [f32; 2],
     taps[0]
 }
 
+/// A Q8 texel address from its scaled float, floored: an address past i32 (or infinite) converts to i32::MIN as the
+/// x86 float-to-int conversion does, which every extend folds onto the origin texel with no blend (VM probes of a
+/// 1e-6-scale WRAP brush on CUBIC and LINEAR geometry fills, r22 27012: native reads texel 0 from the pixel where
+/// `(u·n − ½)·256` passes 2^31). A NaN keeps address 0.
+pub(crate) fn q8_floor(v: f32) -> i32 {
+    let f = v.floor();
+    if f.abs() < 2147483648.0 { f as i32 } else if f.is_nan() { 0 } else { i32::MIN }
+}
+
 /// WARP's Q8 texel address (texel, weight) of the normalized coordinate `u` on an axis of `n` texels
 /// off its power-of-two path (an axis that is not a power of two, or v unless both are): WRAP folds
 /// `u − ⌊u⌋` and MIRROR `frac(u·½)` over `2n` in normalized space, CLAMP holds `u` to ±10, then
 /// `·256n` rounds to nearest, less half a texel (the LINEAR and CUBIC shader JITs).
 pub(crate) fn q8_address_npow2(u: f32, n: f32, e: Extend) -> (i32, i32) {
-    let q = (match e {
+    let q = npow2_fold(u, n, e).round_ties_even() as i32 - 128;
+    (q >> 8, q & 255)
+}
+
+/// [`q8_address_npow2`] as the geometry and mesh bitmap kernels take it: they zero a NaN lane after
+/// taking the half texel off, so a NaN address (a NaN texcoord, or an infinite one under WRAP/MIRROR)
+/// reads texel 0 unblended (VM probes: 21261's brush on a mesh, an ellipse and a path; the JIT of its
+/// mesh kernel). An axis-aligned rect fill blends there instead.
+pub(crate) fn q8_address_npow2_geom(u: f32, n: f32, e: Extend) -> (i32, i32) {
+    let v = npow2_fold(u, n, e);
+    if v.is_nan() {
+        return (0, 0);
+    }
+    let q = v.round_ties_even() as i32 - 128;
+    (q >> 8, q & 255)
+}
+
+fn npow2_fold(u: f32, n: f32, e: Extend) -> f32 {
+    match e {
         Extend::Wrap => (u - u.floor()) * (256.0 * n),
         Extend::Mirror => { let m = u * 0.5; (m - m.floor()) * (512.0 * n) }
         _ => u.clamp(-10.0, 10.0) * (256.0 * n),
-    }).round_ties_even() as i32 - 128;
-    (q >> 8, q & 255)
+    }
 }
 
 /// WARP's nine float bilinear windows, combined in shader X-then-Y order.
@@ -323,6 +349,12 @@ impl Texture<'_> {
     }
 
     pub(crate) fn sample_hqcubic_unclamped_in(&self, ex: [Extend; 2], uv: [f32; 2], phase: [f32; 2], dims: [u32; 2]) -> [f32; 4] {
+        self.sample_hqcubic_unclamped_at(ex, uv, phase, dims, [0; 2], &|_, _| None)
+    }
+
+    /// [`Self::sample_hqcubic_unclamped_in`] for a texture of `dims` that holds this one at texel `at` (an image brush's
+    /// border cells in the frame atlas), unclamped.
+    pub(crate) fn sample_hqcubic_unclamped_at(&self, ex: [Extend; 2], uv: [f32; 2], phase: [f32; 2], dims: [u32; 2], at: [i32; 2], past: &dyn Fn(i32, i32) -> Option<[i32; 4]>) -> [f32; 4] {
         // WARP's power-of-two address path: u when the width is a power of two, v only when both are.
         let pow2 = [dims[0].is_power_of_two(), dims[0].is_power_of_two() && dims[1].is_power_of_two()];
         let axis = |u: f32, t: f32, dim: f32, e: Extend, pow2: bool| {
@@ -332,20 +364,15 @@ impl Texture<'_> {
             let step = 1.0 / dim;
             let base = u - f * step;
             // WARP's Q8 address, as the LINEAR unit-triangle draw's (cub-i5-7x5-* probes). On the
-            // power-of-two path it floors `(c·dim − ½)·256` of the raw `c` (native's clamp to ±10 is a
-            // no-op passthrough in range, and the integer texel fold in `texel` applies the period); only
-            // a far WRAP/MIRROR tile (dozens of periods out) outruns the ±10 guard, so it folds into its
-            // period first. Any other axis folds WRAP (`frac c`) or MIRROR (`frac(c·½)` over 2·dim) in
+            // power-of-two path it floors `(c·dim − ½)·256` of the raw `c` (a CLAMP axis clamped to ±10 first),
+            // the integer texel fold in `texel` applying a WRAP/MIRROR period; an address past i32 reads the
+            // origin texel ([`q8_floor`]). Any other axis folds WRAP (`frac c`) or MIRROR (`frac(c·½)` over 2·dim) in
             // normalized space and rounds `·256·dim` to nearest, less half a texel: a rotated 15×9
             // WRAP/MIRROR brush sampled `c·dim` unfolded was a step off at scattered pixels (r27 32539).
             let q = [base - step, base + (w[2] / g) * step, base + 2.0 * step].map(|c| {
                 let q = if pow2 {
-                    let c = match e {
-                        Extend::Wrap if !(-10.0..=10.0).contains(&c) => c - c.floor(),
-                        Extend::Mirror if !(-10.0..=10.0).contains(&c) => { let m = c * 0.5; (m - m.floor()) * 2.0 }
-                        _ => c.clamp(-10.0, 10.0),
-                    };
-                    ((c * dim - 0.5) * 256.0).floor() as i32
+                    let c = if matches!(e, Extend::Wrap | Extend::Mirror) { c } else { c.clamp(-10.0, 10.0) };
+                    q8_floor((c * dim - 0.5) * 256.0)
                 } else {
                     return q8_address_npow2(c, dim, e);
                 };
@@ -355,7 +382,55 @@ impl Texture<'_> {
         };
         let (xs, wx) = axis(uv[0], phase[0], dims[0] as f32, ex[0], pow2[0]);
         let (ys, wy) = axis(uv[1], phase[1], dims[1] as f32, ex[1], pow2[1]);
-        hqcubic_windows_unclamped(xs, ys, wx, wy, |x, y| self.texel(x, y, ex))
+        let (w, h) = (self.width as i32, self.height as i32);
+        hqcubic_windows_unclamped(xs, ys, wx, wy, |x, y| {
+            if let Some(v) = past(x, y) { return v; }
+            let (lx, ly) = (x.wrapping_sub(at[0]), y.wrapping_sub(at[1]));
+            if !(0..w).contains(&lx) || !(0..h).contains(&ly) {
+                CELL_TAPS.with(|c| if let Some(v) = c.borrow_mut().as_mut() { v.push((x, y)); });
+            }
+            self.texel(lx, ly, ex)
+        })
+    }
+
+    /// HIGH_QUALITY_CUBIC as d2d1's scale-only DrawBitmap pixel shader forms it (DXBC captured with its draw): per axis
+    /// the phase `t = pos/scale + off` (a division), `f` the fraction of `t − ½` taken through the absolute value as the
+    /// shader's `frc` does, and the windows' base address `((t − f) − pos)·step + v2`, where `v2` is the vertex attribute
+    /// `pos·step` interpolated at the pixel; the weights, the three addresses and the combine as
+    /// [`Self::sample_hqcubic_unclamped_at`]'s, which they match op for op. Clamped to [0, 1].
+    pub(crate) fn sample_hqcubic_shader(&self, ex: [Extend; 2], pos: [f32; 2], scale: [f32; 2], off: [f32; 2], v2: [f32; 2]) -> [f32; 4] {
+        let t = [0, 1].map(|c| pos[c] / scale[c] + off[c]);
+        self.sample_cubic_ps(ex, t, |c, f, step| ((t[c] - f) - pos[c]) * step + v2[c])
+    }
+
+    /// The cubic pixel shaders' nine windows for the texel-space phase `t` (the fraction of `t − ½` taken as the shaders'
+    /// `frc` does) and the windows' base address `base(axis, f, step)`. Clamped to [0, 1].
+    pub(crate) fn sample_cubic_ps(&self, ex: [Extend; 2], t: [f32; 2], base: impl Fn(usize, f32, f32) -> f32) -> [f32; 4] {
+        let dims = [self.width, self.height];
+        let pow2 = [dims[0].is_power_of_two(), dims[0].is_power_of_two() && dims[1].is_power_of_two()];
+        let axis = |c: usize| {
+            let a = t[c] - 0.5;
+            let frc = |v: f32| v - v.floor();
+            let s = if a >= -a { frc(a.abs()) } else { -frc(a.abs()) };
+            let f = if s + 1.0 >= -(s + 1.0) { frc(s) } else { -frc(s) };
+            let w = cubic_weights(f, 0.0);
+            let g = w[2] + w[1];
+            let dim = dims[c] as f32;
+            let step = 1.0 / dim;
+            let base = base(c, f, step);
+            let q = [step * -1.0 + base, (w[2] / g) * step + base, step * 2.0 + base].map(|u| {
+                if pow2[c] {
+                    let u = if matches!(ex[c], Extend::Wrap | Extend::Mirror) { u } else { u.clamp(-10.0, 10.0) };
+                    let q = q8_floor((u * dim - 0.5) * 256.0);
+                    (q >> 8, q & 0xff)
+                } else {
+                    q8_address_npow2(u, dim, ex[c])
+                }
+            });
+            (q, [w[0], g, w[3]])
+        };
+        let ((xs, wx), (ys, wy)) = (axis(0), axis(1));
+        hqcubic_windows_unclamped(xs, ys, wx, wy, |x, y| self.texel(x, y, ex)).map(|v| v.clamp(0.0, 1.0))
     }
 
     fn sample_cubic_impl(&self, ex: [Extend; 2], tx: f32, ty: f32, hq: bool) -> [f32; 4] {
@@ -369,6 +444,11 @@ impl Texture<'_> {
     /// texcoord is rounded per pixel. (Nearest keeps its own coordinate convention via [`sample`].)
     pub fn sample_fixed(&self, ex: [Extend; 2], ux: i32, uy: i32) -> [f32; 4] {
         self.filtered(ex, ux >> 16, (ux >> 8) & 0xff, uy >> 16, (uy >> 8) & 0xff)
+    }
+
+    /// [`Self::sample_fixed`] at Q8 addresses (texel `q >> 8`, weight `q & 0xff`).
+    pub(crate) fn sample_q8(&self, ex: [Extend; 2], qx: i32, qy: i32) -> [f32; 4] {
+        self.filtered(ex, qx >> 8, qx & 0xff, qy >> 8, qy & 0xff)
     }
 
     /// NEAREST from WARP's rasterized 16.16 texcoord DDA (`base + px·step`, same [`axis_fixed`] as
@@ -396,6 +476,16 @@ impl Texture<'_> {
         core::array::from_fn(|ch| lerp8(lerp8(c00[ch], c10[ch], fx), lerp8(c01[ch], c11[ch], fx), fy))
     }
 
+    /// [`Self::sample_alphablt_q8`] lerping each column first, then across: WARP's alpha blit of an axis-aligned scaled
+    /// draw (VM DDI of r30 42568's Crop drawn LINEAR under a 0.68 x 0.80 scale: every pixel of the blit this way, 13 off
+    /// across first; a rotated draw's blit and the brush fills lerp across first).
+    pub fn sample_alphablt_q8_columns(&self, ex: [Extend; 2], qx: i32, qy: i32) -> [i32; 4] {
+        let ((x0, fx), (y0, fy)) = ((qx >> 8, qx & 0xff), (qy >> 8, qy & 0xff));
+        let (x1, y1) = (x0.wrapping_add(1), y0.wrapping_add(1));
+        let (c00, c10, c01, c11) = (self.texel(x0, y0, ex), self.texel(x1, y0, ex), self.texel(x0, y1, ex), self.texel(x1, y1, ex));
+        core::array::from_fn(|ch| lerp8(lerp8(c00[ch], c01[ch], fy), lerp8(c10[ch], c11[ch], fy), fx))
+    }
+
     /// The 2×2 bilinear of WARP's emitted sampler: vertical lerp of each column, then horizontal.
     /// `x0`/`y0` are the lower texel indices, `fx8`/`fy8` the 8-bit sub-texel weights.
     fn filtered(&self, ex: [Extend; 2], x0: i32, fx8: i32, y0: i32, fy8: i32) -> [f32; 4] {
@@ -411,15 +501,48 @@ impl Texture<'_> {
     }
 }
 
+/// The height of the row bands WARP's rasterizer hands a blit on a render target `height` rows tall: that height over 32
+/// to the nearest even row, ties up, and at least 8 (VM: a rotated LINEAR Border's blit onto targets 24 to 2048 rows tall,
+/// each exact at one band only: 8 up to 257 rows, 10 at 288 and 320, 16 from 480 to 513, 24 at 768, 64 at 2048).
+pub(crate) fn alphablt_band(height: u32) -> usize {
+    (2 * ((height as usize + 32) / 64)).max(8)
+}
+
+/// [`alphablt_float_iter_ex`] for a LINEAR draw whose extend never folds (CLAMP or a transparent border).
+pub(crate) fn alphablt_float_iter(ts: &[f32; 6], size: [u32; 2], rect: [usize; 4], target_h: u32, put: impl FnMut(usize, usize, i32, i32)) {
+    alphablt_float_iter_ex(ts, size, size, rect, rect, [Extend::Clamp; 2], false, target_h, put)
+}
+
+/// [`alphablt_float_iter`] for the blit of a float texture, which floors the Q8 address instead of rounding it
+/// (VM probes of a float bitmap's exact scale drawn LINEAR at (0.3, 0.7) and (10.6, 3.2) onto a float target).
+pub(crate) fn alphablt_float_iter_floor(ts: &[f32; 6], size: [u32; 2], rect: [usize; 4], target_h: u32, put: impl FnMut(usize, usize, i32, i32)) {
+    alphablt_iter(ts, size, size, rect, rect, [Extend::Clamp; 2], false, true, target_h, put)
+}
+
 /// WARP's float alpha-blit iterator over the device rect `[x0, y0, x1, y1]`, calling `put(x, y, qx, qy)`
 /// with each pixel's Q8 texel address (−½-texel bias in). `ts` is the device→texel matrix and `size` the
 /// texture's (traced on imgbrush-01's fill). WARP's blit attribute setup evaluates `ts` at the rect's first
 /// pixel centre and normalizes the plane by the texture size; the kernel scales it back by size·256,
 /// starts each row at `row·size·256 + (k·step − 128)` for SIMD lane k, adds `4·step` per four pixels
 /// (`step` per leftover pixel), advances the row by `dY` and rounds the address to nearest-even. The
-/// rasterizer hands it 8-row tiles (absolute rows, full width), each restarting its row from
-/// `dY·(tile top − rect top)` (traced band rects).
-pub(crate) fn alphablt_float_iter(ts: &[f32; 6], size: [u32; 2], [x0, y0, x1, y1]: [usize; 4], mut put: impl FnMut(usize, usize, i32, i32)) {
+/// rasterizer hands it row bands ([`alphablt_band`] of the render target's height: 8 rows on one up to 257 tall;
+/// absolute rows, full width), each restarting its row from `dY·(band top − rect top)` (traced band rects). An axis whose texture dimension is not a power of two
+/// (each axis by its own, unlike the geometry kernels) under WRAP or MIRROR is interpolated NORMALIZED instead and
+/// folded before it is scaled: WRAP `frac(v)·n`, MIRROR `frac(v·½)·2n`; LINEAR rounds that ×256 less half a
+/// texel ([`q8_address_npow2`]), NEAREST truncates it to the texel (the VM JIT of a 16×10 brush's rect fill:
+/// a texcoord ~1e8 texels out keeps its period there, where the scaled address overflows).
+/// `period` is the sampled bitmap's own size, which an image brush's power-of-two atlas `size` is not.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn alphablt_float_iter_ex(ts: &[f32; 6], size: [u32; 2], period: [u32; 2], rect: [usize; 4], inner: [usize; 4], ex: [Extend; 2], nearest: bool, target_h: u32, put: impl FnMut(usize, usize, i32, i32)) {
+    alphablt_iter(ts, size, period, rect, inner, ex, nearest, false, target_h, put)
+}
+
+/// [`alphablt_float_iter_ex`], its scaled Q8 address floored (`floor`) or rounded to nearest-even.
+#[allow(clippy::too_many_arguments)]
+fn alphablt_iter(ts: &[f32; 6], size: [u32; 2], period: [u32; 2], [x0, y0, x1, y1]: [usize; 4], inner: [usize; 4], ex: [Extend; 2], nearest: bool, floor: bool, target_h: u32, mut put: impl FnMut(usize, usize, i32, i32)) {
+    let band = alphablt_band(target_h);
+    let pow2 = size.map(|v| v.is_power_of_two());
+    let fold: [bool; 2] = core::array::from_fn(|a| !pow2[a] && matches!(ex[a], Extend::Wrap | Extend::Mirror));
     let size = size.map(|v| v as f32);
     let inv = size.map(|v| 1.0 / v);
     let (fx, fy) = (x0 as f32 + 0.5, y0 as f32 + 0.5);
@@ -427,29 +550,73 @@ pub(crate) fn alphablt_float_iter(ts: &[f32; 6], size: [u32; 2], [x0, y0, x1, y1
     let (dx, dy, o) = ([inv[0] * ts[0], inv[1] * ts[1]], [inv[0] * ts[2], inv[1] * ts[3]], [inv[0] * o[0], inv[1] * o[1]]);
     let scale = size.map(|v| v * 256.0);
     let step = [dx[0] * scale[0], dx[1] * scale[1]];
+    let tstep = [dx[0] * size[0], dx[1] * size[1]];
     let lanes: [[f32; 4]; 2] = core::array::from_fn(|a| core::array::from_fn(|k| k as f32 * step[a] - 128.0));
-    let cvt = |v: f32| if v.is_nan() { 0 } else if v.abs() < 2147483648.0 { v.round_ties_even() as i32 } else { i32::MIN };
-    let mut top = y0;
-    while top < y1 {
-        let bottom = ((top / 8 + 1) * 8).min(y1);
-        let yr = (top - y0) as f32;
-        let mut row = [(dx[0] * 0.0 + dy[0] * yr) + o[0], (dx[1] * 0.0 + dy[1] * yr) + o[1]];
-        for y in top..bottom {
-            let mut u: [f32; 4] = core::array::from_fn(|k| row[0] * scale[0] + lanes[0][k]);
-            let mut v: [f32; 4] = core::array::from_fn(|k| row[1] * scale[1] + lanes[1][k]);
-            let mut x = x0;
-            while x + 4 <= x1 {
-                for k in 0..4 { put(x + k, y, cvt(u[k]), cvt(v[k])); }
-                (u, v) = (u.map(|a| a + 4.0 * step[0]), v.map(|a| a + 4.0 * step[1]));
-                x += 4;
-            }
-            for x in x..x1 {
-                put(x, y, cvt(u[0]), cvt(v[0]));
-                (u[0], v[0]) = (u[0] + step[0], v[0] + step[1]);
-            }
-            row = [row[0] + dy[0], row[1] + dy[1]];
+    let cvt = |v: f32| if v.is_nan() { 0 } else if v.abs() < 2147483648.0 { (if floor { v.floor() } else { v.round_ties_even() }) as i32 } else { i32::MIN };
+    // The address of axis `a` from its value scaled to Q8 (`s`), normalized (`n`) and in texels (`t`).
+    let addr = |a: usize, s: f32, n: f32, t: f32| -> i32 {
+        if !fold[a] && nearest {
+            // NEAREST floors the coordinate in texels, then masks or clamps it; reduce the texel to its
+            // period here so a far one survives the Q8 encoding (every rotated NEAREST probe picked a
+            // texel-edge pixel one texel off with the rounded Q8 address). The period is the bitmap's, not
+            // an image brush's atlas: the sampler wraps over the bitmap (VM probes of rotated NEAREST image
+            // brushes on 14×11, 6×23, 10×6 and 13×8 bitmaps, r27 32702 and 32326).
+            let i = cvt(t.floor());
+            let len = period[a] as i32;
+            return match ex[a] { Extend::Wrap => i.rem_euclid(len), Extend::Mirror => i.rem_euclid(2 * len), _ => i.clamp(-1, len) } << 8;
         }
-        top = bottom;
+        if !fold[a] {
+            return cvt(s);
+        }
+        if nearest {
+            let t = match ex[a] { Extend::Wrap => (n - n.floor()) * size[a], _ => { let m = n * 0.5; (m - m.floor()) * (2.0 * size[a]) } };
+            return (t as i32) << 8; // truncates; a NaN lane reads 0
+        }
+        let (t, w) = q8_address_npow2(n, size[a], ex[a]);
+        (t << 8) | w
+    };
+    // An antialiased rect's partial edge columns and top row are spans of their own, each starting its lanes
+    // and its row at its own first pixel from the rect's plane, `(dX·x + dY·y) + c` (the INT3 trace of a
+    // rotated 16×16 brush's rect: a pixel of the interior span is one LSB off with lanes from the edge column).
+    let ix = [inner[0].clamp(x0, x1), inner[2].clamp(x0, x1).max(inner[0].clamp(x0, x1))];
+    let iy = inner[1].clamp(y0, y1);
+    for (ra, rb) in [(y0, iy), (iy, y1)] {
+        for (ca, cb) in [(x0, ix[0]), (ix[0], ix[1]), (ix[1], x1)] {
+            if ca >= cb || ra >= rb {
+                continue;
+            }
+            let xr = (ca - x0) as f32;
+            let mut top = ra;
+            while top < rb {
+                let bottom = ((top / band + 1) * band).min(rb);
+                let yr = (top - y0) as f32;
+                let mut row = [(dx[0] * xr + dy[0] * yr) + o[0], (dx[1] * xr + dy[1] * yr) + o[1]];
+                for y in top..bottom {
+                    let mut u: [f32; 4] = core::array::from_fn(|k| row[0] * scale[0] + lanes[0][k]);
+                    let mut v: [f32; 4] = core::array::from_fn(|k| row[1] * scale[1] + lanes[1][k]);
+                    let mut un: [f32; 4] = core::array::from_fn(|k| row[0] + k as f32 * dx[0]);
+                    let mut vn: [f32; 4] = core::array::from_fn(|k| row[1] + k as f32 * dx[1]);
+                    let mut ut: [f32; 4] = core::array::from_fn(|k| row[0] * size[0] + k as f32 * tstep[0]);
+                    let mut vt: [f32; 4] = core::array::from_fn(|k| row[1] * size[1] + k as f32 * tstep[1]);
+                    let mut x = ca;
+                    while x + 4 <= cb {
+                        for k in 0..4 { put(x + k, y, addr(0, u[k], un[k], ut[k]), addr(1, v[k], vn[k], vt[k])); }
+                        (u, v) = (u.map(|a| a + 4.0 * step[0]), v.map(|a| a + 4.0 * step[1]));
+                        (un, vn) = (un.map(|a| a + 4.0 * dx[0]), vn.map(|a| a + 4.0 * dx[1]));
+                        (ut, vt) = (ut.map(|a| a + 4.0 * tstep[0]), vt.map(|a| a + 4.0 * tstep[1]));
+                        x += 4;
+                    }
+                    for x in x..cb {
+                        put(x, y, addr(0, u[0], un[0], ut[0]), addr(1, v[0], vn[0], vt[0]));
+                        (u[0], v[0]) = (u[0] + step[0], v[0] + step[1]);
+                        (un[0], vn[0]) = (un[0] + dx[0], vn[0] + dx[1]);
+                        (ut[0], vt[0]) = (ut[0] + tstep[0], vt[0] + tstep[1]);
+                    }
+                    row = [row[0] + dy[0], row[1] + dy[1]];
+                }
+                top = bottom;
+            }
+        }
     }
 }
 
@@ -505,7 +672,13 @@ impl Texture<'_> {
     /// WARP's anisotropic probe line at one mip: 1, 2, or 16 bilinear samples, reduced by
     /// pairwise shifts before addition. The direction is the longer screen-space derivative.
     pub(crate) fn anisotropic_v128_extend(&self, uv: [f32; 2], direction: [f32; 2], ratio: f32, extend: [Extend; 2]) -> [i32; 4] {
-        let pow2 = [(self.width as u32).is_power_of_two(), (self.height as u32).is_power_of_two()];
+        // WARP's one texture-unit rule: the x address floors iff the width is a power of two; the y address
+        // floors iff BOTH dimensions are (same as the cubic sampler, sprites and the bitmap brush). A
+        // non-power-of-two width therefore rounds the y address too — the aniso path had keyed y on the
+        // height alone, so a one-texel-tall non-pow2-wide source (r27 32667, 11x1) floored y where native
+        // rounds it, a ±1 that surfaces once every pixel sits on that border step.
+        let (w2, h2) = ((self.width as u32).is_power_of_two(), (self.height as u32).is_power_of_two());
+        let pow2 = [w2, w2 && h2];
         self.anisotropic_v128_size(uv, direction, ratio, extend, [self.width as f32, self.height as f32], pow2)
     }
 
@@ -516,6 +689,13 @@ impl Texture<'_> {
     // the content size — one rule for every filter, 54a90d61). The extra clamped border texels the mip chain
     // stores hold the odd-column/row content the fractional `dims` addresses.
     pub(crate) fn anisotropic_v128_size(&self, uv: [f32; 2], direction: [f32; 2], ratio: f32, extend: [Extend; 2], dims: [f32; 2], pow2: [bool; 2]) -> [i32; 4] {
+        self.anisotropic_v128_shifted(uv, direction, ratio, extend, dims, pow2, [0, 0])
+    }
+
+    /// [`Self::anisotropic_v128_size`] over a texture placed at texel `shift` of the one `uv` addresses (a brush's border
+    /// cells in a frame atlas: `uv` is normalized over the atlas, the taps land on the brush's own texels).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn anisotropic_v128_shifted(&self, uv: [f32; 2], direction: [f32; 2], ratio: f32, extend: [Extend; 2], dims: [f32; 2], pow2: [bool; 2], shift: [i32; 2]) -> [i32; 4] {
         let (mut count, start, step) = if ratio <= 1.0 {
             (1, 0.0, 0.0)
         } else if ratio <= 2.0 {
@@ -530,11 +710,13 @@ impl Texture<'_> {
         let delta = [axis[0] * step, axis[1] * step];
         let mut taps = [[0; 4]; 16];
         for tap in &mut taps[..count] {
-            // WARP's Q8 address floors a power-of-two (mip) dimension and rounds any other (dimg-sc-*-i4-*).
+            // WARP's Q8 address floors a power-of-two (mip) dimension and rounds any other (dimg-sc-*-i4-*). On the other
+            // axis it folds WRAP or MIRROR in normalized space first, `frac u · 256n` rounded less half a texel, as the
+            // CUBIC and LINEAR kernels do (the anisotropic JIT's address: roundps floor, subps, mulps by 256n, cvtps2dq,
+            // psubd 128; a CLAMP axis is the same value as before).
             let q: [(i32, i32); 2] = core::array::from_fn(|i| {
-                let a = (pos[i] * dims[i] - 0.5) * 256.0;
-                let q = if pow2[i] { a.floor() } else { a.round_ties_even() } as i32;
-                (q >> 8, q & 0xff)
+                let q = if pow2[i] { ((pos[i] * dims[i] - 0.5) * 256.0).floor() as i32 } else { npow2_fold(pos[i], dims[i], extend[i]).round_ties_even() as i32 - 128 };
+                ((q >> 8) - shift[i], q & 0xff)
             });
             *tap = core::array::from_fn(|ch| self.bilinear_v128(extend, ch, q[0], q[1]));
             if count == 2 { pos = [uv[0] - pair[0], uv[1] - pair[1]]; }
@@ -578,6 +760,7 @@ impl Texture<'_> {
             lerp_h(cl, cr, wx)
         })
     }
+
 }
 
 /// Split a texel coordinate into the lower texel index and the 8-bit sub-texel weight, exactly as
@@ -689,6 +872,11 @@ pub(crate) fn hqcubic_windows(
     fetch: impl Fn(i32, i32) -> [i32; 4],
 ) -> [f32; 4] {
     hqcubic_windows_unclamped(xs, ys, wx, wy, fetch).map(|v| v.clamp(0.0, 1.0))
+}
+
+thread_local! {
+    /// Debug: the atlas texels a cell cubic's taps read past its cells ([`crate::effects::plan::future_debug`]).
+    pub(crate) static CELL_TAPS: core::cell::RefCell<Option<Vec<(i32, i32)>>> = const { core::cell::RefCell::new(None) };
 }
 
 pub(crate) fn hqcubic_windows_unclamped(

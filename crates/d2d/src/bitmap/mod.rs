@@ -377,6 +377,43 @@ pub enum Composite {
 
 /// Select the basic point, linear, or cubic filter. Callers dispatch MSL, anisotropic and
 /// high-quality cubic to their multi-tap kernels before using this helper.
+/// How d2d1 draws an image brush over a bitmap (`TryCreateFastPathBitmapBrush`): as a plain bitmap brush over the whole
+/// bitmap, as one sampling a sub-rect of it, or not as a bitmap brush at all (the image brush's effect graph).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FastPathBitmap {
+    None,
+    /// The source rect is the whole bitmap: the brush keeps its extend modes and interpolation.
+    Copy,
+    /// A whole-pixel sub-rect `[l, t, r, b]` (pixels), sampled CLAMPed to its texel centres.
+    Scaled([f32; 4]),
+}
+
+/// d2d1's test for drawing an image brush over a bitmap as a plain bitmap brush. `source_px` is the brush's (sorted)
+/// source rect in the bitmap's pixels, `size` the bitmap's, `extend` the D2D extend modes (0 = CLAMP). `masked`: the
+/// fill also takes an opacity mask; `sub_rect`: the caller accepts a sub-rect brush (a FillRectangle does).
+/// - The source rect, rounded with halves down, must stay within 1/64 of itself on every edge, be non-empty, and lie
+///   inside the bitmap.
+/// - The whole bitmap converts at NEAREST or LINEAR with any extend, and at CUBIC or MULTI_SAMPLE_LINEAR unless masked
+///   (WARP's device allows their WRAP and MIRROR: a full-source CUBIC WRAP fill draws no atlas cells).
+/// - A sub-rect converts only at NEAREST or LINEAR with both extends CLAMP.
+pub(crate) fn fast_path_bitmap(source_px: [f32; 4], size: [u32; 2], extend: [u32; 2], interpolation: u32, masked: bool, sub_rect: bool) -> FastPathBitmap {
+    if !source_px.iter().all(|v| v.is_finite()) {
+        return FastPathBitmap::None;
+    }
+    let r = source_px.map(|v| (v - 0.5).ceil());
+    if !(r[2] > r[0] && r[3] > r[1]) || (0..4).any(|k| (r[k] - source_px[k]).abs() >= 1.0 / 64.0) {
+        return FastPathBitmap::None;
+    }
+    let (w, h) = (size[0] as f32, size[1] as f32);
+    if r[0] < 0.0 || r[1] < 0.0 || w < r[2] || h < r[3] {
+        return FastPathBitmap::None;
+    }
+    if r == [0.0, 0.0, w, h] {
+        return if interpolation <= 1 || (matches!(interpolation, 2 | 3) && !masked) { FastPathBitmap::Copy } else { FastPathBitmap::None };
+    }
+    if sub_rect && extend == [0, 0] && interpolation <= 1 { FastPathBitmap::Scaled(r) } else { FastPathBitmap::None }
+}
+
 pub fn filter_of(interpolation: u32) -> Filter {
     match interpolation {
         0 => Filter::Nearest,
@@ -396,7 +433,7 @@ pub(crate) fn unorm_mul(v: i32, m: i32) -> i32 {
 /// Composite one UNORM8 premultiplied source (`sc`, already opacity- and coverage-scaled) onto a
 /// UNORM8 destination, in the integer fixed point WARP uses for a UNORM8 target:
 /// copy replaces; additive saturates; source-over is `sc + round(dst·(255−sc.a)/255)`, saturating.
-fn composite(sc: [i32; 4], dst: [u8; 4], mode: Composite) -> [u8; 4] {
+pub(crate) fn composite(sc: [i32; 4], dst: [u8; 4], mode: Composite) -> [u8; 4] {
     let out: [i32; 4] = match mode {
         Composite::SourceCopy => sc,
         Composite::Plus => core::array::from_fn(|i| sc[i] + dst[i] as i32),
@@ -420,7 +457,7 @@ pub fn draw_bitmap(
     opacity: f32,
     interpolation: u32,
 ) {
-    draw_bitmap_with(target, bitmap, dest, source, opacity, interpolation, crate::pixels::Blend::SourceOver, crate::pixels::Aa::PerPrimitive);
+    draw_bitmap_with(target, bitmap, dest, source, opacity, interpolation, crate::pixels::Blend::SourceOver, crate::pixels::Aa::PerPrimitive, None);
 }
 
 /// [`draw_bitmap`] under a primitive blend and antialias mode.
@@ -434,13 +471,14 @@ pub(crate) fn draw_bitmap_with(
     interpolation: u32,
     blend: crate::pixels::Blend,
     aa: crate::pixels::Aa,
+    brush_plane: Option<[f32; 6]>,
 ) {
     // The sampled modes map the source as native's DrawBitmap affine does: per axis [min, max], the min held
     // at >= 0 and the max at <= the bitmap's size, so a source wholly past an edge keeps a reversed span and
     // samples the clamped edge backwards (r24 29713: rows (3.81, 1) of a 1-high bitmap).
+    let (w, h) = (bitmap.width as f32, bitmap.height as f32);
+    let half = [source[0].min(source[2]).max(0.0), source[1].min(source[3]).max(0.0), source[0].max(source[2]).min(w), source[1].max(source[3]).min(h)];
     if matches!(interpolation, 2..=5) {
-        let (w, h) = (bitmap.width as f32, bitmap.height as f32);
-        let half = [source[0].min(source[2]).max(0.0), source[1].min(source[3]).max(0.0), source[0].max(source[2]).min(w), source[1].max(source[3]).min(h)];
         crate::float::draw_sampled_bitmap(target, bitmap, dest, half, opacity, interpolation, blend, aa);
         return;
     }
@@ -449,7 +487,10 @@ pub(crate) fn draw_bitmap_with(
         crate::float::draw_sampled_bitmap(target, bitmap, dest, source, opacity, interpolation, blend, aa);
         return;
     }
-    blit(target, bitmap, dest, source, opacity, filter_of(interpolation), Composite::SourceOver, Extend::Clamp, false, blend, aa);
+    // NEAREST and LINEAR iterate the same mapping: a source wholly past an edge runs its reversed span backwards across
+    // the dest, reading the clamped edge until it crosses the bitmap (VM: rows [1e9, 1600] of a 12-row bitmap read the
+    // last row, then the first on the dest's bottom row).
+    blit(target, bitmap, dest, half, opacity, filter_of(interpolation), Composite::SourceOver, Extend::Clamp, false, blend, aa, Some(half), brush_plane);
 }
 
 /// Realize a DrawImage source sub-rect into `target` with SOURCE_OVER, using DrawImage's NEAREST
@@ -461,7 +502,7 @@ pub(crate) fn draw_image_rect(target: &mut PixelBuffer, bitmap: &Bitmap, dest: [
         crate::float::draw_sampled_bitmap(target, bitmap, dest, source, 1.0, interpolation, crate::pixels::Blend::SourceOver, crate::pixels::Aa::PerPrimitive);
         return;
     }
-    blit(target, bitmap, dest, source, 1.0, filter_of(interpolation), Composite::SourceOver, Extend::Clamp, true, crate::pixels::Blend::SourceOver, crate::pixels::Aa::PerPrimitive);
+    blit(target, bitmap, dest, source, 1.0, filter_of(interpolation), Composite::SourceOver, Extend::Clamp, true, crate::pixels::Blend::SourceOver, crate::pixels::Aa::PerPrimitive, None, None);
 }
 
 /// Native normalizes the `DrawBitmap` source rectangle — per axis `[min, max]` — and clamps it to the
@@ -534,6 +575,16 @@ pub(crate) fn float_mip_chain_precision(bitmap: &Bitmap, padded: bool, precision
     float_mip_levels(w, h, padded, precision, base)
 }
 
+/// The alpha of an sRGB8 mip level texel from its four parent texels' (each a byte over 255, as the sampler reads it):
+/// WARP's GenerateMips reads each byte as times f32(1/255), adds left to right in f32 and rounds the quarter to the
+/// nearest byte (VM: a 0.5× WRAP minify fill at precision 2 reading level 1 straight, 144 of 144 texels exact; the byte
+/// over 255 put two of its 55 exact-half means a step off).
+fn srgb8_alpha_mean(p: [f32; 4]) -> f32 {
+    let r = 1.0f32 / 255.0;
+    let [a, b, c, d] = p.map(|v| (v * 255.0).round_ties_even() * r);
+    ((((a + b) + c) + d) * 0.25 * 255.0).round_ties_even().clamp(0.0, 255.0) / 255.0
+}
+
 pub(crate) fn float_mip_levels(mut w: u32, mut h: u32, padded: bool, precision: u32, base: Vec<[f32; 4]>) -> Vec<(u32, u32, Vec<[f32; 4]>)> {
     let p = u32::from(padded);
     let mut levels = vec![(w + p, h + p, base)];
@@ -555,7 +606,11 @@ pub(crate) fn float_mip_levels(mut w: u32, mut h: u32, padded: bool, precision: 
                 }
                 // WARP's float GenerateMips shader adds these four samples left to right.
                 let avg = core::array::from_fn(|ch| (((a[ch] + b[ch]) + c[ch]) + d[ch]) * 0.25);
-                data.push(crate::effects::quantize_to(precision, avg));
+                let mut level = crate::effects::quantize_to(precision, avg);
+                if precision == 2 {
+                    level[3] = srgb8_alpha_mean([a[3], b[3], c[3], d[3]]);
+                }
+                data.push(level);
             }
         }
         levels.push((nw + p, nh + p, data));
@@ -614,15 +669,16 @@ pub fn draw_bitmap_affine(
     opacity: f32,
     interpolation: u32,
 ) {
-    draw_bitmap_affine_precision(target, bitmap, corners, source, opacity, interpolation, 0, None, crate::pixels::Aa::PerPrimitive);
+    draw_bitmap_affine_precision(target, bitmap, corners, source, opacity, interpolation, 0, None, crate::pixels::Aa::PerPrimitive, crate::pixels::Blend::SourceOver, None);
 }
 
 pub(crate) fn draw_bitmap_affine_precision(
     target: &mut PixelBuffer, bitmap: &Bitmap, corners: [[f32; 2]; 4], source: [f32; 4],
     opacity: f32, interpolation: u32, precision: u32, source_transform: Option<[f32; 6]>, aa: crate::pixels::Aa,
+    blend: crate::pixels::Blend, vs_row: Option<[f32; 6]>,
 ) {
     let source = norm_source(source, bitmap.width as f32, bitmap.height as f32);
-    draw_sampled_bitmap_affine(target, bitmap, corners, source, opacity, interpolation, precision, source_transform, aa);
+    draw_sampled_bitmap_affine(target, bitmap, corners, source, opacity, interpolation, precision, source_transform, aa, blend, vs_row);
 }
 
 fn realize_hq_axis(bitmap: &Bitmap, origin: [i32; 2], atlas: bool, axis: usize, scale: f32, out: [i32; 4], precision: u32) -> Bitmap {
@@ -655,6 +711,25 @@ fn realize_hq_axis(bitmap: &Bitmap, origin: [i32; 2], atlas: bool, axis: usize, 
 }
 
 // Native DrawBitmap HQ DDI: unit-axis footprint, Y then X prefilter, then residual affine cubic.
+/// The scene position the HQ pass's pixel shader reads at device point `p`: the attribute interpolated over the slot rect
+/// `visible` drawn as d2d1's two triangles (W,0),(0,0),(W,H) and (0,H),(0,0),(W,H), each plane fitted by WARP at its
+/// left-most vertex, which lands an ulp off the pixel centre (VM: the HQ kernel's phase at a skewed DrawBitmap's pixel).
+fn slot_scene(visible: [f32; 4], p: [f32; 2], at: [f32; 2]) -> [f32; 2] {
+    let (w, h) = (visible[2] - visible[0], visible[3] - visible[1]);
+    let q = [p[0] - visible[0], p[1] - visible[1]];
+    let mut tri: [[f32; 2]; 3] = if q[0] * h >= q[1] * w { [[w, 0.0], [0.0, 0.0], [w, h]] } else { [[0.0, h], [0.0, 0.0], [w, h]] };
+    // Fitted at its left-most vertex (the first on a tie), the winding kept, as WARP's setup does.
+    let first = (0..3).min_by(|&i, &j| tri[i][0].total_cmp(&tri[j][0])).unwrap_or(0);
+    tri.rotate_left(first);
+    // Its vertices sit at its slot `at` of the atlas.
+    let sx = tri.map(|v| ((v[0] + at[0]) * 256.0).round_ties_even() as i64);
+    let sy = tri.map(|v| ((v[1] + at[1]) * 256.0).round_ties_even() as i64);
+    let ax = crate::warp::plane::setup_triangle_attr(sx, sy, tri.map(|v| v[0] + visible[0]));
+    let ay = crate::warp::plane::setup_triangle_attr(sx, sy, tri.map(|v| v[1] + visible[1]));
+    let q = [q[0] + at[0], q[1] + at[1]];
+    [ax[0] * q[0] + (ax[1] * q[1] + ax[2]), ay[0] * q[0] + (ay[1] * q[1] + ay[2])]
+}
+
 fn prepare_rotated_hq(bitmap: &Bitmap, matrix: [f32; 6], bounds: [f32; 4], precision: u32) -> Option<(Bitmap, [i32; 2], [f32; 6])> {
     let scales: [f32; 2] = core::array::from_fn(|i| {
         let dx = (matrix[2*i] + matrix[4]) - matrix[4];
@@ -701,6 +776,7 @@ fn prepare_rotated_hq(bitmap: &Bitmap, matrix: [f32; 6], bounds: [f32; 4], preci
 fn draw_sampled_bitmap_affine(
     target: &mut PixelBuffer, bitmap: &Bitmap, corners: [[f32; 2]; 4], source: [f32; 4],
     opacity: f32, interpolation: u32, precision: u32, source_transform: Option<[f32; 6]>, aa: crate::pixels::Aa,
+    blend: crate::pixels::Blend, vs_row: Option<[f32; 6]>,
 ) {
     let a = (corners[1][0] - corners[0][0]) / (source[2] - source[0]);
     let b = (corners[1][1] - corners[0][1]) / (source[2] - source[0]);
@@ -720,13 +796,23 @@ fn draw_sampled_bitmap_affine(
     let visible = [bounds[0].max(0.0), bounds[1].max(0.0), bounds[2].min(target.desc.width as f32), bounds[3].min(target.desc.height as f32)];
     if visible[2] <= visible[0] || visible[3] <= visible[1] { return; }
     let mut brush = crate::brush::Brush::bitmap_source(bitmap.clone(), &matrix, [0; 2], interpolation, opacity);
+    if let Some(row) = vs_row { brush.set_vs_row(row); }
+    // A rotated ANISOTROPIC DrawBitmap draws through the image-brush graph's CLAMP BorderRect over the whole bitmap.
+    if interpolation == 4 && vs_row.is_some() { brush.set_bordered(); }
     brush.set_intermediate_precision(precision);
     if interpolation <= 1 && !crate::float::is_highp(bitmap.format) {
         if let crate::brush::Brush::Bitmap { to_source, .. } = &mut brush { *to_source = crate::warp::plane::warp_fit_affine(to_source); }
     }
-    let prepared = brush.prepare_rect(bounds);
-    let brush = prepared.as_ref().unwrap_or(&brush);
+    // Under a COPY primitive blend the quad is a COPY textured mesh from the edge walk, as a cropped DrawImage under
+    // COPY is, and the target lerps toward the sample by the walk's coverage (VM probes of rotated and sheared
+    // DrawBitmaps, every interpolation mode; the fill kernel rounds the opacity-scaled sample once, then lerps). A
+    // NEAREST/LINEAR triangle samples through its own texcoord plane.
+    let copy = blend == crate::pixels::Blend::Copy && aa == crate::pixels::Aa::PerPrimitive;
+    let per_triangle = (copy && interpolation <= 3 && !crate::float::is_highp(bitmap.format)).then(|| brush.clone());
     let hq = (interpolation == 5).then(|| prepare_rotated_hq(bitmap, matrix, visible, precision)).flatten();
+    // A shrinking HIGH_QUALITY_CUBIC draw samples its own prefilter (above), so the brush realizes nothing, and books no slot.
+    let prepared = if hq.is_some() { None } else { brush.prepare_rect(bounds) };
+    let brush = prepared.as_ref().unwrap_or(&brush);
     let hq_input = hq.as_ref().map(|(bitmap, origin, _)| {
         let input = crate::effects::builtin::transform::Input::new(bitmap, origin[0], origin[1]).in_atlas();
         if crate::float::is_highp(target.desc.format) { input.with_float_output() } else { input }
@@ -737,35 +823,105 @@ fn draw_sampled_bitmap_affine(
         // The aliased quad's vertices snap to 28.4 (`ceil(16·v − 8)`) before the centre test (r5 5608).
         for p in &mut polygon { *p = p.map(|v| ((16.0 * v - 8.0).ceil() + 8.0) / 16.0); }
     }
-    let edges = crate::pixels::figure_edges(&[polygon]);
-    crate::pixels::rasterize_edges(&edges, crate::pixels::FillMode::Winding, aa, w, h, |x, y, cov| {
+    let float_target = crate::float::is_highp(target.desc.format);
+    // A magnified HIGH_QUALITY_CUBIC quad covers the visible rect at the frame atlas's next slot, rasterized there
+    // ([`crate::brush::hq_slot`]; VM DDI of r30 42527's rotated DrawBitmap: its 64x48 quad at (64, 0), after a crop fill's).
+    let hq_quad = (interpolation == 5 && hq.is_none()).then(|| {
+        let at = crate::brush::hq_slot((visible[2] - visible[0]) as i32, (visible[3] - visible[1]) as i32);
+        (visible, [visible[0] - at[0] as f32, visible[1] - at[1] as f32])
+    });
+    // A shrinking one's placement takes that slot too, its planes set up there (VM DDI of r30 42549's skewed DrawBitmap: its
+    // 21x46 placement at x 33 of the frame atlas, after two ANISOTROPIC brush fills' quads).
+    // ponytail: its prefilter pass keeps the origin of its own atlas; book it when a capture shows one after another's.
+    let hq_at = hq.as_ref().map_or([0.0; 2], |_| crate::brush::hq_slot((visible[2] - visible[0]) as i32, (visible[3] - visible[1]) as i32).map(|v| v as f32));
+    // A magnifying ANISOTROPIC quad takes the frame atlas's next slot too, as a rotated ANISOTROPIC rect fill's does (VM DDI
+    // of r30 42333: a rotated DrawBitmap's 22x20 quad at (22, 0), after an HIGH_QUALITY_CUBIC DrawImage's 22-wide placement);
+    // a minifying one draws at its own surface's origin.
+    let aniso_at = if interpolation == 4 && !brush.aniso_minifies() {
+        crate::brush::hq_slot((visible[2] - visible[0]) as i32, (visible[3] - visible[1]) as i32).map(|v| v as f32)
+    } else { [0.0; 2] };
+    // The premultiplied BGRA sample (0..1) at pixel (`x`, `y`).
+    let sample_at = |x: usize, y: usize| -> [f32; 4] {
         let p = [x as f32 + 0.5, y as f32 + 0.5];
-        // Native HQ/ANISO intermediate triangles start at physical atlas (0,0), retaining world UVs.
-        let origin = if hq.is_some() { [visible[0], visible[1]] } else if interpolation >= 4 { [bounds[0], bounds[1]] } else { [0.0; 2] };
-        let sample = if let (Some((bitmap, texture_origin, m)), Some(input)) = (&hq, &hq_input) {
+        // Native HQ/ANISO intermediate triangles start at their physical atlas slot, retaining world UVs. An ANISOTROPIC quad
+        // is the bounds clipped to the target (VM DDI of r30 42025's rotated DrawBitmap: device bounds (31, -8) to (101, 49)
+        // on a 96x32 target drawn as the quad (31, 0) to (96, 32) at atlas (0, 0)).
+        // ponytail: a pushed clip does not cut the quad (unprobed for a rotated DrawBitmap).
+        let origin = if hq.is_some() { [visible[0] - hq_at[0], visible[1] - hq_at[1]] } else if interpolation >= 4 { [visible[0] - aniso_at[0], visible[1] - aniso_at[1]] } else { [0.0; 2] };
+        let (bounds, origin) = hq_quad.unwrap_or((if interpolation == 4 { visible } else { bounds }, origin));
+        if let (Some((bitmap, texture_origin, m)), Some(input)) = (&hq, &hq_input) {
             let dims = [bitmap.width,bitmap.height].map(|v| v.next_power_of_two().max(512));
             let planes = crate::brush::bitmap_quad_at(m,dims,*texture_origin,visible,p[0],p[1],origin);
             let uv = planes.map(|a| a[0]*(p[0]-origin[0])+(a[1]*(p[1]-origin[1])+a[2]));
             let det = m[0]*m[3]-m[1]*m[2];
-            let phase = [((m[3]*p[0]-m[2]*p[1])+(m[2]*m[5]-m[3]*m[4]))/det,
-                ((-m[1]*p[0]+m[0]*p[1])+(m[1]*m[4]-m[0]*m[5]))/det];
+            let q = slot_scene(visible, p, hq_at);
+            let phase = [((m[3]*q[0]-m[2]*q[1])+(m[2]*m[5]-m[3]*m[4]))/det,
+                ((-m[1]*q[0]+m[0]*q[1])+(m[1]*m[4]-m[0]*m[5]))/det];
             let s = input.cubic(phase,uv,crate::effects::builtin::transform::Border::Hard);
-            [s[2],s[1],s[0],s[3]].map(|v| v*opacity)
-        } else if crate::float::is_highp(bitmap.format) || crate::float::is_highp(target.desc.format) { brush.source_at_f_rect_origin(p[0], p[1], bounds, origin) }
-            else { brush.source_at_rect_origin(p[0], p[1], bounds, origin).map(|v| v / 255.0) };
-        if crate::float::is_highp(target.desc.format) {
-            crate::float::FloatTarget::new(target).blend_px(x, y, [sample[2], sample[1], sample[0], sample[3]], cov, crate::pixels::Blend::SourceOver);
+            // An 8-bit cubic pass renders into its own atlas at full opacity, and that stored texel is filled onto the
+            // target scaled by the float opacity and rounded (VM DDI captures and atlas readbacks of r27 32522's sheared
+            // magnification: the atlas is byte-exact, the opacity applied in float before the store is ±2).
+            if float_target || crate::float::is_highp(bitmap.format) { [s[2],s[1],s[0],s[3]].map(|v| v*opacity) }
+            else { [s[2],s[1],s[0],s[3]].map(|v| ((v.clamp(0.0,1.0)*255.0).round_ties_even()*opacity).round_ties_even()/255.0) }
+        } else if crate::float::is_highp(bitmap.format) || float_target { brush.source_at_f_rect_origin(p[0], p[1], bounds, origin) }
+            else { brush.source_at_rect_origin(p[0], p[1], bounds, origin).map(|v| v / 255.0) }
+    };
+    // The stored sample (0..255): an opacity below 1 multiplies the LINEAR sample in float and the store rounds; at full
+    // opacity it truncates (r5 5608).
+    let store = |v: f32| if interpolation == 1 && opacity >= 1.0 && !crate::float::is_highp(bitmap.format) { v.floor() } else { v.round_ties_even() };
+    if copy && float_target {
+        // A float target lerps in float by the walk's coverage, unquantized.
+        let vp = [0.0, 0.0, w as f32, h as f32];
+        let mut ft = crate::float::FloatTarget::new(target);
+        crate::pixels::copy_tess::fill_copy(&[polygon.as_slice()], false, w, h, true, |x, y, cov, tri| {
+            let c = match cov { crate::pixels::copy_tess::Cov::Area(n) => n.min(64) as f32 / 64.0, crate::pixels::copy_tess::Cov::Trapezoid(c) => c.clamp(0.0, 1.0) };
+            let s = match &per_triangle {
+                Some(raw) => crate::brush::triangle_brush_sampler(tri, raw, false, vp)(x, y).map(|v| v / 255.0),
+                None => sample_at(x, y),
+            };
+            let d = ft.load_px(x, y);
+            let src = [s[2], s[1], s[0], s[3]];
+            ft.store_px(x, y, core::array::from_fn(|i| src[i] * c + d[i] * (1.0 - c)));
+        });
+        return;
+    }
+    if copy {
+        let (stride, vp) = (target.stride, [0.0, 0.0, w as f32, h as f32]);
+        crate::pixels::copy_tess::fill_copy(&[polygon.as_slice()], false, w, h, true, |x, y, cov, tri| {
+            let s = match &per_triangle {
+                Some(raw) => crate::brush::triangle_brush_sampler(tri, raw, false, vp)(x, y),
+                None => sample_at(x, y).map(|v| v.clamp(0.0, 1.0) * 255.0),
+            };
+            let src = s.map(|v| store(v).clamp(0.0, 255.0) as u8);
+            let i = y * stride + x * 4;
+            let out = cov.lerp(target.data[i..i + 4].try_into().unwrap(), src);
+            target.data[i..i + 4].copy_from_slice(&out);
+        });
+        return;
+    }
+    let edges = crate::pixels::figure_edges(&[polygon]);
+    crate::pixels::rasterize_edges(&edges, crate::pixels::FillMode::Winding, aa, w, h, |x, y, cov| {
+        let sample = sample_at(x, y);
+        if float_target {
+            crate::float::FloatTarget::new(target).blend_px(x, y, [sample[2], sample[1], sample[0], sample[3]], cov, blend);
         } else {
             let i = y * target.stride + x * 4;
             let cov8 = (cov.min(64) as f32 * 255.0 / 64.0).round_ties_even() as i32;
-            let sc = sample.map(|v| {
-                let v = v.clamp(0.0, 1.0) * 255.0;
-                // An opacity below 1 multiplies the LINEAR sample in float and the store rounds (r5 5608).
-                let v = if interpolation == 1 && opacity >= 1.0 && !crate::float::is_highp(bitmap.format) { v.floor() } else { v.round_ties_even() } as i32 * cov8;
-                (v + (v >> 8) + 128) >> 8
-            });
+            let so = sample.map(|v| store(v.clamp(0.0, 1.0) * 255.0));
             let dst = [target.data[i], target.data[i + 1], target.data[i + 2], target.data[i + 3]];
-            target.data[i..i + 4].copy_from_slice(&composite(sc, dst, Composite::SourceOver));
+            let out = if matches!(blend, crate::pixels::Blend::Min | crate::pixels::Blend::Add | crate::pixels::Blend::Max) {
+                // MIN/ADD/MAX take the geometry brush fill's blend of the stored sample under the scan's coverage.
+                crate::brush::blend_src(dst, so, cov8 as f32 / 255.0, blend)
+            } else {
+                // The quad's sample is filled onto the target scaled by the coverage and source-overed by the output merger,
+                // `dst·(255 − sα)` as `t + (t >> 8) + 128 >> 8`. For a HIGH_QUALITY_CUBIC quad these are its atlas texels at the
+                // opacity (VM: r30 42527's rotated DrawBitmap at opacity 0.27 over a translucent crop fill, its texels read back
+                // at opacity 511/512 over a transparent target; 6 px to 0 so, every pixel over the plain clear either way).
+                // A NEAREST one rounds there too (r30 42225: a skewed NEAREST DrawBitmap at opacity 0.52, alpha 43 over a
+                // backdrop G of 169 keeps 140, where the exact product's 140.502 rounds to 141).
+                crate::brush::over_om(dst, so.map(|v| { let v = v as i32 * cov8; ((v + (v >> 8) + 128) >> 8) as f32 }))
+            };
+            target.data[i..i + 4].copy_from_slice(&out);
         }
     });
 }
@@ -778,6 +934,16 @@ pub(crate) fn over_premul_f(target: &mut PixelBuffer, i: usize, s: [f32; 4], m: 
     for c in 0..4 {
         let t = target.data[i + c] as i32 * ia;
         target.data[i + c] = (((src[c] << 8) + t + (t >> 8) + 128) >> 8).min(255) as u8;
+    }
+}
+
+/// [`over_premul_f`] for a sample blitted from an atlas slot: the slot stores it as bytes, and the blit adds the backdrop's
+/// product rounded on its own, `s + round(d·(255 − sa)/255)` (VM: r30 42996's HQ placement of a blur at alpha 14 over 173
+/// lands on 178, where the combined rounding gives 177).
+pub(crate) fn over_premul_blit_f(target: &mut PixelBuffer, i: usize, s: [f32; 4]) {
+    let src: [i32; 4] = core::array::from_fn(|c| (s[c].clamp(0.0, 1.0) * 255.0).round_ties_even() as i32);
+    for c in 0..4 {
+        target.data[i + c] = (src[c] + unorm_mul(target.data[i + c] as i32, 255 - src[3])).min(255) as u8;
     }
 }
 
@@ -805,7 +971,7 @@ pub fn draw_image(target: &mut PixelBuffer, bitmap: &Bitmap, offset: [f32; 2], i
     }
     let dest = [offset[0], offset[1], offset[0] + bitmap.width as f32, offset[1] + bitmap.height as f32];
     let source = [0.0, 0.0, bitmap.width as f32, bitmap.height as f32];
-    blit(target, bitmap, dest, source, 1.0, filter_of(interpolation), composite, Extend::Clamp, true, crate::pixels::Blend::SourceOver, crate::pixels::Aa::PerPrimitive);
+    blit(target, bitmap, dest, source, 1.0, filter_of(interpolation), composite, Extend::Clamp, true, crate::pixels::Blend::SourceOver, crate::pixels::Aa::PerPrimitive, None, None);
 }
 
 /// LINEAR magnify blit with a TRANSPARENT border (OOB texels = 0) — the SOFT effect-output magnify
@@ -813,7 +979,7 @@ pub fn draw_image(target: &mut PixelBuffer, bitmap: &Bitmap, offset: [f32; 2], i
 /// bitmap by the resample reach so the edge ramps to transparent, matching native's DrawImage of a
 /// blur/effect output). SOURCE_OVER, opacity 1.
 pub fn draw_bitmap_transparent(target: &mut PixelBuffer, bitmap: &Bitmap, dest: [f32; 4], source: [f32; 4]) {
-    blit(target, bitmap, dest, source, 1.0, Filter::Linear, Composite::SourceOver, Extend::Transparent, false, crate::pixels::Blend::SourceOver, crate::pixels::Aa::PerPrimitive);
+    blit(target, bitmap, dest, source, 1.0, Filter::Linear, Composite::SourceOver, Extend::Transparent, false, crate::pixels::Blend::SourceOver, crate::pixels::Aa::PerPrimitive, None, None);
 }
 
 // DrawBitmap/DrawImage sample the source rect with clamp addressing; the brush extend modes
@@ -821,6 +987,11 @@ pub fn draw_bitmap_transparent(target: &mut PixelBuffer, bitmap: &Bitmap, dest: 
 // axis-aligned AA-rectangle coverage: each pixel's premultiplied source is scaled by the fraction
 // of the pixel the rect covers on each axis (their product). The texcoord is still evaluated at the
 // pixel centre, matching WARP's attribute interpolation; integer-aligned rects get coverage 1.
+thread_local! {
+    /// The device pixel rect of the clips a DrawBitmap draws under, which anchors its blit's DDA.
+    pub(crate) static BLIT_CLIP: core::cell::Cell<Option<[i32; 4]>> = const { core::cell::Cell::new(None) };
+}
+
 #[allow(clippy::too_many_arguments)]
 fn blit(
     target: &mut PixelBuffer,
@@ -843,6 +1014,12 @@ fn blit(
     // `[l, r) × [t, b)` (r5 5672; 21 aliased probes, ties and 1/10000-px edges included; the C API
     // fuzz's 10.5123/63.5214 edges, which 28.4 rounds onto the pixel centres).
     aa: crate::pixels::Aa,
+    // DrawBitmap's own source mapping, each axis's low edge held at >= 0 and high edge at <= the size apart (a source
+    // wholly past an edge keeps its reversed span): what decides the NEAREST plane below. `None`: `source` itself.
+    native_source: Option<[f32; 4]>,
+    // The device→normalized-texcoord plane (`[du/dx, dv/dx, du/dy, dv/dy, u0, v0]`) of the bitmap brush a LINEAR
+    // DrawBitmap fills its dest with off this alpha-blit path; `None` keeps the float iterator.
+    brush_plane: Option<[f32; 6]>,
 ) {
     let [dl, dt, dr, db] = dest;
     let snap = |v: f32| (256.0 * v + 0.5).floor() / 256.0;
@@ -898,14 +1075,18 @@ fn blit(
     // A dest that starts off the target anchors the DDA at the first visible pixel (the clipped
     // draw's left/top), so the rounded step accumulates from there (18-gaussian-blur's ×6 magnify
     // of a blur output whose bounds start further left).
-    let clip_axis = |s0: f32, s1: f32, d0: f32, d1: f32| {
-        if d0 < 0.0 {
+    // Under a clip (an axis-aligned clip or a layer's pixel rect) the first visible pixel is the clip's (VM: r30 42526's
+    // LINEAR DrawBitmap in a layer at dpi 120, its column at the layer's left edge one LSB off when anchored at the
+    // target's edge).
+    let lo = BLIT_CLIP.with(|c| c.get()).map_or([0.0; 2], |c| [c[0].max(0) as f32, c[1].max(0) as f32]);
+    let clip_axis = |s0: f32, s1: f32, d0: f32, d1: f32, lo: f32| {
+        if d0 < lo {
             let r = (s1 - s0) / (d1 - d0);
-            crate::sampling::axis_fixed(s0 + (0.0 - d0) * r, s1, 0.0, d1)
+            crate::sampling::axis_fixed(s0 + (lo - d0) * r, s1, lo, d1)
         } else { crate::sampling::axis_fixed(s0, s1, d0, d1) }
     };
-    let (base_x, step_x) = clip_axis(source[0], source[2], dl, dr);
-    let (base_y, step_y) = clip_axis(source[1], source[3], dt, db);
+    let (base_x, step_x) = clip_axis(source[0], source[2], dl, dr, lo[0]);
+    let (base_y, step_y) = clip_axis(source[1], source[3], dt, db, lo[1]);
     // Native's texcoord realization collapses to the extend origin only when the dest span PRODUCT
     // (dr−dl)·(db−dt) overflows f32 to non-finite: that product is the scale in its 2×2 source→dest
     // matrix, so once it is ±inf the inverse determinant takes BOTH axes to the origin texel (coupled —
@@ -918,22 +1099,65 @@ fn blit(
         ((crate::brush::texel_index(f32::INFINITY, ex, tex.width as i32)) << 16,
          (crate::brush::texel_index(f32::INFINITY, ex, tex.height as i32)) << 16)
     });
+    // WARP iterates the texcoord on its 16.16 DDA only while each axis's start, at the first pixel centre, fits an
+    // i32; past that the draw runs on a float plane, whose NEAREST address converts floor(u) with cvtps2dq, so a
+    // texcoord out of the i32 range (or NaN) reads INT_MIN, clamped to the first texel (VM probes and the kernel's
+    // values at its address: the kernel switches between a source edge of 33280 and 33290, starts 2146962432 and
+    // 2147607552; a texcoord near 6e36 reads the first row, one near 5e6 the clamped last row).
+    let plane_axis = |s0: f32, s1: f32, d0: f32, d1: f32| {
+        let (s0, d0) = if d0 < 0.0 { (s0 + (0.0 - d0) * ((s1 - s0) / (d1 - d0)), 0.0) } else { (s0, d0) };
+        let ratio = (s1 as f64 - s0 as f64) / (d1 as f64 - d0 as f64);
+        let start = s0 as f64 + (d0.floor() as f64 + 0.5 - d0 as f64) * ratio;
+        let fits = (start * 65536.0).abs() < 2147483648.0;
+        let du = (s1 - s0) / (d1 - d0);
+        (fits, du, s0 - d0 * du)
+    };
+    let ps = native_source.unwrap_or(source);
+    let (px_plane, py_plane) = (plane_axis(ps[0], ps[2], dl, dr), plane_axis(ps[1], ps[3], dt, db));
+    let on_plane = huge_origin.is_none() && !(px_plane.0 && py_plane.0);
+    let nearest_plane = filter == Filter::Nearest && on_plane;
+    // LINEAR's plane carries the Q8 address `u·256 − 128`, rounded to nearest by cvtps2dq, INT_MIN out of range.
+    let linear_plane = filter == Filter::Linear && on_plane;
+    let plane_q8 = |(_, du, c): (bool, f32, f32), p: f32| -> i32 {
+        let q = ((p * du + c) * 256.0 - 128.0).round_ties_even();
+        if q >= -2147483648.0 && q < 2147483648.0 { q as i32 } else { i32::MIN }
+    };
+    let plane_texel = |(_, du, c): (bool, f32, f32), p: f32, n: u32| -> i32 {
+        let t = (p * du + c).floor();
+        if t >= -2147483648.0 && t < 2147483648.0 { (t as i64).clamp(0, n as i64 - 1) as i32 } else { 0 }
+    };
     let (x0, x1, y0, y1) = match huge {
         Some(_) => (0, w, 0, h),
         None => ((dl.floor() as i32).clamp(0, w), (dr.ceil() as i32).clamp(0, w), (dt.floor() as i32).clamp(0, h), (db.ceil() as i32).clamp(0, h)),
     };
     // Native leaves this alpha-blit path for a dest past |524287| or a MIN/ADD/MAX primitive blend and fills
     // the rect with the bitmap brush. Its LINEAR sampler keeps the bilinear in value·128 and scales by the
-    // float opacity (r22 27610: all 840 pixels), through the float texcoord plane (`alphablt_float_iter`)
-    // rather than the 16.16 DDA (r22 27261's ADD draw).
-    let brush_path = filter == Filter::Linear && opacity < 1.0
+    // float opacity (r22 27610: all 840 pixels), addressed on the brush's texcoord plane (`brush_plane`; the
+    // float iterator without one) rather than the 16.16 DDA (r22 27261's ADD draw). At full opacity the fill
+    // kernel has no opacity multiply and stores the bilinear truncated, `>> 7` (JIT dump).
+    let brush_path = filter == Filter::Linear && (opacity < 1.0 || brush_plane.is_some())
         && (huge.is_some() || matches!(blend, crate::pixels::Blend::Min | crate::pixels::Blend::Add | crate::pixels::Blend::Max));
-    let float_q: Option<Vec<(i32, i32)>> = (brush_path && huge.is_none() && x1 > x0 && y1 > y0).then(|| {
+    // A NEAREST draw takes the same brush fill there, its texel still the iterator's (VM: a dest past |524287| on
+    // either axis, or an ADD primitive blend, at opacities 0.22, 0.37 and 0.61).
+    let nearest_brush = filter == Filter::Nearest && opacity < 1.0
+        && (huge.is_some() || matches!(blend, crate::pixels::Blend::Min | crate::pixels::Blend::Add | crate::pixels::Blend::Max));
+    // Under MIN the brush fill takes the geometry walk's coverage, as a MIN geometry fill does, kept as the kernel's float.
+    let min_cov: Option<Vec<f32>> = (brush_path && brush_plane.is_some() && blend == crate::pixels::Blend::Min).then(|| {
+        let mut c = vec![0.0f32; (w * h) as usize];
+        let rect = [vec![[dl, dt], [dr, dt], [dr, db], [dl, db]]];
+        let Some(figures) = crate::pixels::clip_huge(&rect) else { return c };
+        let slices: Vec<&[[f32; 2]]> = figures.iter().map(|f| f.as_slice()).collect();
+        crate::pixels::copy_tess::fill_copy(&slices, false, w as usize, h as usize, true, |x, y, v, _| {
+            c[y * w as usize + x] = match v { crate::pixels::copy_tess::Cov::Area(n) => n.min(64) as f32 / 64.0, crate::pixels::copy_tess::Cov::Trapezoid(t) => t.clamp(0.0, 1.0) };
+        });
+        c
+    });
+    let float_q: Option<Vec<(i32, i32)>> = (brush_path && brush_plane.is_none() && huge.is_none() && x1 > x0 && y1 > y0).then(|| {
         let (sw, sh) = (source[2] - source[0], source[3] - source[1]);
         let ts = [sw / dw, 0.0, 0.0, sh / dh, source[0] - dl * (sw / dw), source[1] - dt * (sh / dh)];
         let n = (x1 - x0) as usize;
         let mut q = vec![(0, 0); n * (y1 - y0) as usize];
-        crate::sampling::alphablt_float_iter(&ts, [bitmap.width, bitmap.height], [x0 as usize, y0 as usize, x1 as usize, y1 as usize], |x, y, qx, qy| {
+        crate::sampling::alphablt_float_iter(&ts, [bitmap.width, bitmap.height], [x0 as usize, y0 as usize, x1 as usize, y1 as usize], h as u32, |x, y, qx, qy| {
             q[(y - y0 as usize) * n + (x - x0 as usize)] = (qx, qy);
         });
         q
@@ -992,7 +1216,12 @@ fn blit(
             // picked a neighbouring texel at a texel boundary under dpi 120 = ×1.25); cubic samples from
             // the float texel-space centre (it re-quantises to its own 8-bit fraction).
             let sample = match filter {
+                Filter::Linear if linear_plane => tex.sample_q8([ex; 2], plane_q8(px_plane, cx), plane_q8(py_plane, cy)),
                 Filter::Linear => tex.sample_fixed([ex; 2], ux, uy),
+                Filter::Nearest if nearest_plane => {
+                    let (ix, iy) = (plane_texel(px_plane, cx, tex.width), plane_texel(py_plane, cy, tex.height));
+                    tex.sample_fixed_nearest([ex; 2], (ix << 16) - 0x7f80, (iy << 16) - 0x7f80)
+                }
                 Filter::Nearest => tex.sample_fixed_nearest([ex; 2], ux, uy),
                 _ => {
                     let tx = source[0] + (cx - dl) / dw * (source[2] - source[0]);
@@ -1000,16 +1229,34 @@ fn blit(
                 }
             };
             let s = sample.map(|v| (v * 255.0).round_ties_even() as i32);
+            // The brush fill's normalized sample (opacity in), which its MIN kernel composites over white in float.
+            let mut fill_f: Option<[f32; 4]> = None;
             let so: [i32; 4] = if brush_path {
-                let (qx, qy) = match &float_q {
-                    Some(q) => {
+                let (qx, qy) = match (&float_q, brush_plane) {
+                    // WARP's brush fill kernel evaluates the plane at the pixel centre, `x·du/dx + (y·du/dy + u0)`
+                    // (JIT dump), and addresses it as the bitmap brush does.
+                    (_, Some(p)) => {
+                        let pow2 = [tex.width.is_power_of_two(), tex.width.is_power_of_two() && tex.height.is_power_of_two()];
+                        let u = [p[0] * cx + (p[2] * cy + p[4]), p[1] * cx + (p[3] * cy + p[5])];
+                        (crate::brush::bitmap_brush_q8(u[0], tex.width as f32, ex, pow2[0]), crate::brush::bitmap_brush_q8(u[1], tex.height as f32, ex, pow2[1]))
+                    }
+                    (Some(q), None) => {
                         let (qx, qy) = q[(py - y0) as usize * (x1 - x0) as usize + (px - x0) as usize];
                         ((qx >> 8, qx & 0xff), (qy >> 8, qy & 0xff))
                     }
                     _ => ((ux >> 16, (ux >> 8) & 0xff), (uy >> 16, (uy >> 8) & 0xff)),
                 };
                 let v = tex.bilinear_v128_all([ex; 2], qx, qy);
-                v.map(|v| ((crate::sampling::norm_v128(v) * 255.0) * opacity.max(0.0)).round_ties_even() as i32)
+                // The fill kernel scales the normalized sample by the opacity before ×255 (JIT dump).
+                if brush_plane.is_some() {
+                    fill_f = Some(v.map(|v| if opacity >= 1.0 { crate::sampling::norm_v128(v) } else { crate::sampling::norm_v128(v) * opacity }));
+                }
+                if brush_plane.is_some() && opacity >= 1.0 { v.map(|v| v >> 7) }
+                else if brush_plane.is_some() { v.map(|v| ((crate::sampling::norm_v128(v) * opacity).clamp(0.0, 1.0) * 255.0).round_ties_even() as i32) }
+                else { v.map(|v| ((crate::sampling::norm_v128(v) * 255.0) * opacity.max(0.0)).round_ties_even() as i32) }
+            } else if nearest_brush {
+                // The bitmap-brush fill scales the NEAREST texel by the float opacity and rounds.
+                s.map(|v| (v as f32 * opacity.max(0.0)).round_ties_even() as i32)
             } else {
                 s.map(|v| unorm_mul(v, op8))
             };
@@ -1023,6 +1270,11 @@ fn blit(
                     } else {
                         core::array::from_fn(|c| (unorm_mul(so[c] as i32, cov8) + unorm_mul(dst[c] as i32, 255 - cov8)).clamp(0, 255) as u8)
                     }
+                } else if let (crate::pixels::Blend::Min, Some(n)) = (blend, fill_f) {
+                    // MIN: `n·c + (1 − nα·c)` in [0, 1], ×255 rounded once, then the minimum (JIT dumps at opacity 1 and 0.55).
+                    let c = min_cov.as_ref().map_or(cov8 as f32 / 255.0, |m| m[(py * w + px) as usize]);
+                    let white = 1.0 - n[3] * c;
+                    core::array::from_fn(|k| (((n[k] * c + white).clamp(0.0, 1.0) * 255.0).round_ties_even() as u8).min(dst[k]))
                 } else {
                     crate::pixels::blend_cov(dst, so, cov8 as f32 / 255.0, blend)
                 };
@@ -1136,5 +1388,26 @@ mod tests {
         assert_eq!(norm_source([1.0, 2.0, 3.0, 4.0], 4.0, 6.0), [1.0, 2.0, 3.0, 4.0]); // forward in-bounds: unchanged
         assert_eq!(norm_source([3.0, 4.0, 1.0, 2.0], 4.0, 6.0), [1.0, 2.0, 3.0, 4.0]); // flipped both axes
         assert_eq!(norm_source([6.0, 0.0, -2.0, 1.0], 4.0, 6.0), [0.0, 0.0, 4.0, 1.0]); // clamp x to [0,4]
+    }
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::{fast_path_bitmap, FastPathBitmap};
+
+    #[test]
+    fn fast_path_bitmap_gate() {
+        let f = |src: [f32; 4], ex: [u32; 2], ip: u32| fast_path_bitmap(src, [6, 7], ex, ip, false, true);
+        assert_eq!(f([0.0, 0.0, 6.0, 7.0], [1, 2], 1), FastPathBitmap::Copy);
+        assert_eq!(f([0.0, 0.0, 6.0, 7.0], [1, 2], 2), FastPathBitmap::Copy);
+        assert_eq!(f([0.0, 0.0, 6.0, 7.0], [0, 0], 4), FastPathBitmap::None);
+        assert_eq!(f([1.0, 2.0, 5.0, 6.0], [0, 0], 1), FastPathBitmap::Scaled([1.0, 2.0, 5.0, 6.0]));
+        assert_eq!(f([1.01, 2.0, 5.0, 6.0], [0, 0], 0), FastPathBitmap::Scaled([1.0, 2.0, 5.0, 6.0]));
+        assert_eq!(f([1.1, 2.0, 5.0, 6.0], [0, 0], 1), FastPathBitmap::None);
+        assert_eq!(f([1.0, 2.0, 5.0, 6.0], [1, 1], 1), FastPathBitmap::None);
+        assert_eq!(f([1.0, 2.0, 5.0, 6.0], [0, 0], 2), FastPathBitmap::None);
+        assert_eq!(f([-1.0, 2.0, 5.0, 6.0], [0, 0], 1), FastPathBitmap::None);
+        assert_eq!(f([1.5, 2.0, 5.0, 6.0], [0, 0], 1), FastPathBitmap::None);
+        assert_eq!(fast_path_bitmap([0.0, 0.0, 6.0, 7.0], [6, 7], [0, 0], 2, true, true), FastPathBitmap::None);
     }
 }

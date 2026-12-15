@@ -31,6 +31,40 @@ pub fn normalized_coords(font: &FontRef, user: &[(Tag, f32)]) -> Vec<F2Dot14> {
     out
 }
 
+/// The same normalized coordinates as [`normalized_coords`] before their rounding to 2.14, at 16.16, or `None` where an
+/// avar 2 mapping moves them past the segment maps (those runs take their 2.14 values). DirectWrite instances a face at
+/// these: a COLR paint's deltas (VM probes of a variable COLR font at TEST 30 of 0..100: an alpha delta of −8192 came to
+/// −2457.625 and rounded to −2458, where 2.14's 4915/16384 gives the tie −2457.5) and its outline's interpolated points.
+pub fn normalized_fixed(font: &FontRef, user: &[(Tag, f32)]) -> Option<Vec<Fixed>> {
+    let fvar = font.fvar().ok()?;
+    let axes = fvar.axes().unwrap_or_default();
+    let mut fixed = vec![Fixed::ZERO; fvar.axis_count() as usize];
+    for &(t, v) in user {
+        for (axis, c) in axes.iter().zip(fixed.iter_mut()).filter(|(a, _)| a.axis_tag() == t) {
+            *c = axis.normalize(Fixed::from_f64(v as f64));
+        }
+    }
+    if let Ok(avar) = font.avar() {
+        for (c, map) in fixed.iter_mut().zip(avar.axis_segment_maps().iter()) {
+            if let Ok(map) = map {
+                *c = map.apply(*c);
+            }
+        }
+    }
+    let rounded = normalized_coords(font, user);
+    fixed.iter().zip(&rounded).all(|(f, o)| f.to_f2dot14() == *o).then_some(fixed)
+}
+
+/// A run's coordinates at 16.16: `fixed` when it carries them for `coords` (each rounding to its 2.14 value), else
+/// `coords` widened.
+pub fn run_fixed(coords: &[F2Dot14], fixed: &[Fixed]) -> Vec<Fixed> {
+    if fixed.len() == coords.len() && fixed.iter().zip(coords).all(|(f, c)| f.to_f2dot14() == *c) {
+        fixed.to_vec()
+    } else {
+        coords.iter().map(|c| c.to_fixed()).collect()
+    }
+}
+
 /// Normalized coords for a glyph run whose font face reports DWRITE axis values — `(packed_tag,
 /// value)` with `packed_tag` DWRITE's little-endian 4-char tag — building the `FontRef` from the
 /// run's bytes. Empty when the font is not variable or the values are the default (no instancing).
@@ -40,6 +74,17 @@ pub fn normalized_from_dwrite(font_bytes: &[u8], face_index: u32, axes: &[(u32, 
     let user: Vec<(Tag, f32)> = axes.iter().map(|&(t, v)| (Tag::new(&t.to_le_bytes()), v)).collect();
     let n = normalized_coords(&font, &user);
     if n.iter().all(|c| *c == F2Dot14::ZERO) { Vec::new() } else { n }
+}
+
+/// [`normalized_from_dwrite`]'s coordinates at 16.16 ([`normalized_fixed`]); empty where those are empty or an avar 2
+/// mapping applies.
+pub fn normalized_from_dwrite_fixed(font_bytes: &[u8], face_index: u32, axes: &[(u32, f32)]) -> Vec<Fixed> {
+    let Ok(font) = FontRef::from_index(font_bytes, face_index) else { return Vec::new() };
+    let user: Vec<(Tag, f32)> = axes.iter().map(|&(t, v)| (Tag::new(&t.to_le_bytes()), v)).collect();
+    if normalized_coords(&font, &user).iter().all(|c| *c == F2Dot14::ZERO) {
+        return Vec::new();
+    }
+    normalized_fixed(&font, &user).unwrap_or_default()
 }
 
 /// A simple glyph's contour **and** phantom points `gvar`-interpolated at the normalized `coords`, as
@@ -61,7 +106,7 @@ pub fn instanced_phantoms_fu(font: &FontRef, gid: GlyphId, coords: &[F2Dot14], p
     for tuple in gvd.tuples() {
         let scalar = tuple_scalar_f32(&tuple, &cf);
         if scalar > 0.0 {
-            accumulate_tuple_f32(&mut dx, &mut dy, &tuple, scalar, &bx, &by, &[], PHANTOM_POINT_COUNT);
+            accumulate_tuple_f32(&mut dx, &mut dy, &tuple, scalar, &bx, &by, &[], PHANTOM_POINT_COUNT, false);
         }
     }
     Some(std::array::from_fn(|i| [phantom[i][0] + round_dw(dx[i]), phantom[i][1] + round_dw(dy[i])]))
@@ -71,6 +116,37 @@ pub fn instanced_points_fu(font: &FontRef, gid: GlyphId, coords: &[F2Dot14], s: 
     if coords.iter().all(|c| *c == F2Dot14::ZERO) {
         return None; // the default instance is the base outline
     }
+    // DirectWrite accumulates the gvar deltas in f32 (see the module note); match it bit-for-bit.
+    let cf: Vec<f32> = coords.iter().map(|c| c.to_f32()).collect();
+    instance_points(font, gid, &cf, s, phantom, false)
+}
+
+/// [`instanced_points_fu`] at the 16.16 normalized `coords`, as a scanned colour leaf instances (VM: a box glyph whose
+/// two corners interpolate, rotated about a varying centre at em 40 and TEST 40 of 0..100, exact only so).
+pub fn instanced_points_fixed(font: &FontRef, gid: GlyphId, coords: &[Fixed], s: &SimpleGlyph, phantom: [[i32; 2]; 4]) -> Option<Vec<[i32; 2]>> {
+    if coords.iter().all(|c| *c == Fixed::ZERO) {
+        return None;
+    }
+    let cf: Vec<f32> = coords.iter().map(|c| c.to_f32()).collect();
+    instance_points(font, gid, &cf, s, phantom, false)
+}
+
+/// A simple glyph's contour points as `GetGlyphRunOutline` instances them, at the 16.16 normalized `coords`: each
+/// referenced point's delta rounded to the nearest unit per tuple, an interpolated one truncated as the rasterizer's
+/// (VM: a box whose corners 1 and 3 carry deltas ±100/±50 and 0 and 2 interpolate, at TEST 30, 40, 55, 70 and 85 of
+/// 0..100: at 70 the scalar 45875/65536 gives −69.9997, the referenced corner −70 and the interpolated one −69; at 55
+/// −27.5002 gives −28 and −27). `None` for no `gvar` data or the default instance.
+pub fn outline_points_fu(font: &FontRef, gid: GlyphId, coords: &[Fixed], s: &SimpleGlyph) -> Option<Vec<[i32; 2]>> {
+    if coords.iter().all(|c| *c == Fixed::ZERO) {
+        return None;
+    }
+    let cf: Vec<f32> = coords.iter().map(|c| c.to_f32()).collect();
+    let pts = instance_points(font, gid, &cf, s, [[0; 2]; 4], true)?;
+    Some(pts[..s.num_points()].to_vec())
+}
+
+/// [`instanced_points_fu`]'s body at the f32 normalized `cf`; `round` rounds each referenced point's delta per tuple.
+fn instance_points(font: &FontRef, gid: GlyphId, cf: &[f32], s: &SimpleGlyph, phantom: [[i32; 2]; 4], round: bool) -> Option<Vec<[i32; 2]>> {
     let gvar = font.gvar().ok()?;
     let gvd = gvar.glyph_variation_data(gid).ok().flatten()?;
     let npts = s.num_points();
@@ -89,25 +165,27 @@ pub fn instanced_points_fu(font: &FontRef, gid: GlyphId, coords: &[F2Dot14], s: 
         by[npts + i] = p[1] as f32;
     }
     let contours: Vec<u16> = s.end_pts_of_contours().iter().map(|e| e.get()).collect();
-    // DirectWrite accumulates the gvar deltas in f32 (see the module note); match it bit-for-bit.
-    let cf: Vec<f32> = coords.iter().map(|c| c.to_f32()).collect();
     let mut dx = vec![0f32; count];
     let mut dy = vec![0f32; count];
     let mut any = false;
+    // An active sparse tuple in an intermediate region selects nearest-unit final deltas.
+    // Full-region tuples retain the signed truncation path, even when their points are sparse.
+    let mut intermediate_sparse = false;
     for tuple in gvd.tuples() {
-        let scalar = tuple_scalar_f32(&tuple, &cf);
+        let scalar = tuple_scalar_f32(&tuple, cf);
         if scalar <= 0.0 {
             continue; // native keeps only strictly-positive region scalars
         }
         any = true;
-        accumulate_tuple_f32(&mut dx, &mut dy, &tuple, scalar, &bx, &by, &contours, count);
+        intermediate_sparse |= tuple.intermediate_start().is_some() && !tuple.has_deltas_for_all_points();
+        accumulate_tuple_f32(&mut dx, &mut dy, &tuple, scalar, &bx, &by, &contours, count, round);
     }
     if !any {
         return None;
     }
-    // Final round of the accumulated f32 delta onto the integer outline (native `ApplyVariation`):
-    // truncate toward zero, and only the exact +0.5 fractional case rounds up.
-    Some((0..count).map(|i| [bx[i] as i32 + round_dw(dx[i]), by[i] as i32 + round_dw(dy[i])]).collect())
+    // Convert the accumulated float deltas to font units after every active tuple contributes.
+    let conv = |v: f32| if intermediate_sparse && !round { v.round() as i32 } else { round_dw(v) };
+    Some((0..count).map(|i| [bx[i] as i32 + conv(dx[i]), by[i] as i32 + conv(dy[i])]).collect())
 }
 
 /// A composite glyph's per-component offset deltas plus the four phantom-point deltas,
@@ -208,13 +286,14 @@ fn tuple_scalar_f32(tuple: &TupleVariation<GlyphDelta>, coords: &[f32]) -> f32 {
 /// scalar` product; a sparse tuple's *omitted* points are IUP-interpolated and their contribution is
 /// truncated to an integer per tuple (native `AccumulateInterpolatedTupleDeltas[Internal]`).
 #[allow(clippy::too_many_arguments)]
-fn accumulate_tuple_f32(dx: &mut [f32], dy: &mut [f32], tuple: &TupleVariation<GlyphDelta>, scalar: f32, bx: &[f32], by: &[f32], contours: &[u16], n: usize) {
+fn accumulate_tuple_f32(dx: &mut [f32], dy: &mut [f32], tuple: &TupleVariation<GlyphDelta>, scalar: f32, bx: &[f32], by: &[f32], contours: &[u16], n: usize, round: bool) {
+    let r = |v: f32| if round { v.round() } else { v };
     if tuple.has_deltas_for_all_points() {
         for d in tuple.deltas() {
             let i = d.position as usize;
             if i < n {
-                dx[i] += d.x_delta as f32 * scalar;
-                dy[i] += d.y_delta as f32 * scalar;
+                dx[i] += r(d.x_delta as f32 * scalar);
+                dy[i] += r(d.y_delta as f32 * scalar);
             }
         }
         return;
@@ -226,12 +305,12 @@ fn accumulate_tuple_f32(dx: &mut [f32], dy: &mut [f32], tuple: &TupleVariation<G
     // IUP: fill the points this tuple does not reference, per contour (truncated per tuple).
     iup_f32(dx, bx, &refs, |d| d.x_delta as f32, contours, n, scalar);
     iup_f32(dy, by, &refs, |d| d.y_delta as f32, contours, n, scalar);
-    // The referenced points take their explicit delta * scalar (no per-tuple truncation).
+    // The referenced points take their explicit delta * scalar (no per-tuple truncation; rounded on the outline path).
     for d in &refs {
         let p = d.position as usize;
         if p < n {
-            dx[p] += d.x_delta as f32 * scalar;
-            dy[p] += d.y_delta as f32 * scalar;
+            dx[p] += r(d.x_delta as f32 * scalar);
+            dy[p] += r(d.y_delta as f32 * scalar);
         }
     }
 }

@@ -29,3 +29,7 @@ windows-numerics = "0.3.1"
 # the raw-brotli stream of a WOFF2 container (decompress only).
 flate2 = "1"
 brotli-decompressor = "5"
+
+[dev-dependencies]
+# Native analysis fixtures (testdata/*.jsonl) read in the unit tests.
+serde_json = "1.0.149"

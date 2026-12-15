@@ -48,6 +48,9 @@ pub enum Format {
     Prgba32,
     Rgb48,
     Rgba64,
+    Prgba64,
+    RgbaFloat128,
+    PrgbaFloat128,
 }
 
 impl Format {
@@ -62,7 +65,8 @@ impl Format {
             Bgr24 | Rgb24 => 24,
             Bgr32 | Bgra32 | Rgba32 | Pbgra32 | Prgba32 => 32,
             Rgb48 => 48,
-            Rgba64 => 64,
+            Rgba64 | Prgba64 => 64,
+            RgbaFloat128 | PrgbaFloat128 => 128,
         }
     }
 
@@ -90,6 +94,9 @@ impl Format {
             Prgba32 => "3cc4a650-a527-4d37-a916-3142c7ebedba",
             Rgb48 => "6fddc324-4e03-4bfe-b185-3d77768dc915",
             Rgba64 => "6fddc324-4e03-4bfe-b185-3d77768dc916",
+            Prgba64 => "6fddc324-4e03-4bfe-b185-3d77768dc917",
+            RgbaFloat128 => "6fddc324-4e03-4bfe-b185-3d77768dc919",
+            PrgbaFloat128 => "6fddc324-4e03-4bfe-b185-3d77768dc91a",
         }
     }
 
@@ -99,6 +106,7 @@ impl Format {
         [
             BlackWhite, Gray2, Gray4, Gray8, Gray16, Bgr555, Bgr565, Indexed1, Indexed2, Indexed4,
             Indexed8, Bgr24, Rgb24, Bgr32, Bgra32, Rgba32, Pbgra32, Prgba32, Rgb48, Rgba64,
+            Prgba64, RgbaFloat128, PrgbaFloat128,
         ]
         .into_iter()
         .find(|f| f.guid().eq_ignore_ascii_case(s))
@@ -133,6 +141,17 @@ fn unpremul8(c: u8, a: u8) -> u8 {
     } else {
         let recip = (255u32 << 16) / a as u32;
         ((c as u32 * recip) >> 16).min(255) as u8
+    }
+}
+
+/// 16-bit un-premultiply, the 16-bit analogue of `unpremul8`: a 16.16 reciprocal of the 16-bit
+/// alpha (floored), multiplied and shifted back with truncation, clamped to `0xFFFF`; `a==0 ⇒ 0`.
+fn unpremul16(c: u16, a: u16) -> u16 {
+    if a == 0 {
+        0
+    } else {
+        let recip = (0xFFFFu32 << 16) / a as u32;
+        ((c as u32 * recip) >> 16).min(0xFFFF) as u16
     }
 }
 
@@ -375,6 +394,46 @@ fn unpack(src: Format, px: &[u8], w: u32, h: u32, palette: &[u32]) -> Result<Vec
                     out.push([unpremul8(p[0], a), unpremul8(p[1], a), unpremul8(p[2], a), a]);
                 }
             }
+            // 64bppPRGBA source: un-premultiply each 16-bit channel (gamma-ignorant, the inverse of the
+            // `pack16` premultiply), then reduce to 8-bit by truncation. VM-derived byte-exact.
+            Prgba64 => {
+                for x in 0..w {
+                    let p = &row[8 * x..];
+                    let r16 = |o: usize| u16::from_le_bytes([p[o], p[o + 1]]);
+                    let a16 = r16(6);
+                    out.push([
+                        (unpremul16(r16(0), a16) >> 8) as u8,
+                        (unpremul16(r16(2), a16) >> 8) as u8,
+                        (unpremul16(r16(4), a16) >> 8) as u8,
+                        (a16 >> 8) as u8,
+                    ]);
+                }
+            }
+            // 128bppRGBAFloat source (straight linear scRGB, R,G,B,A f32): encode each colour channel
+            // back to its 8-bit sRGB byte; alpha scales from [0,1]. VM-derived byte-exact.
+            RgbaFloat128 => {
+                for x in 0..w {
+                    let p = &row[16 * x..];
+                    let rf = |o: usize| f32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]]);
+                    out.push([
+                        scrgb_to_srgb8(rf(0)),
+                        scrgb_to_srgb8(rf(4)),
+                        scrgb_to_srgb8(rf(8)),
+                        (rf(12).clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ]);
+                }
+            }
+            // 128bppPRGBAFloat source: divide out alpha in float (premultiplied in linear space), then
+            // encode to 8-bit sRGB. VM-derived byte-exact.
+            PrgbaFloat128 => {
+                for x in 0..w {
+                    let p = &row[16 * x..];
+                    let rf = |o: usize| f32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]]);
+                    let a = rf(12);
+                    let un = |c: f32| if a > 0.0 { scrgb_to_srgb8(c / a) } else { 0 };
+                    out.push([un(rf(0)), un(rf(4)), un(rf(8)), (a.clamp(0.0, 1.0) * 255.0).round() as u8]);
+                }
+            }
         }
     }
     Ok(out)
@@ -432,6 +491,27 @@ fn pack(dst: Format, pix: &[Rgba8], w: u32) -> Result<Vec<u8>, WicError> {
             }
             Prgba32 => {
                 o[4 * x..4 * x + 4].copy_from_slice(&[premul8(r, a), premul8(g, a), premul8(b, a), a])
+            }
+            // 128bppRGBAFloat: each colour channel decoded to its linear scRGB value (the sRGB→linear
+            // LUT scaled by 1/255), straight alpha scaled to [0,1]; R,G,B,A f32. VM-derived byte-exact.
+            RgbaFloat128 => {
+                let q = &mut o[16 * x..16 * x + 16];
+                let af = a as f32 / 255.0;
+                for (k, &c) in [r, g, b].iter().enumerate() {
+                    let lin = f32::from_bits(SRGB16_TO_SCRGB_BITS[c as usize]) / 255.0;
+                    q[4 * k..4 * k + 4].copy_from_slice(&lin.to_le_bytes());
+                }
+                q[12..16].copy_from_slice(&af.to_le_bytes());
+            }
+            // 128bppPRGBAFloat: the linear colour premultiplied by straight alpha, in float. Byte-exact.
+            PrgbaFloat128 => {
+                let q = &mut o[16 * x..16 * x + 16];
+                let af = a as f32 / 255.0;
+                for (k, &c) in [r, g, b].iter().enumerate() {
+                    let lin = f32::from_bits(SRGB16_TO_SCRGB_BITS[c as usize]) / 255.0;
+                    q[4 * k..4 * k + 4].copy_from_slice(&(lin * af).to_le_bytes());
+                }
+                q[12..16].copy_from_slice(&af.to_le_bytes());
             }
             // 48/64-bit destinations are out of D2D's load-path scope.
             _ => return Err(WicError::Unsupported),
@@ -520,6 +600,24 @@ fn pack16(dst: Format, pix: &[Rgba16], w: u32) -> Result<Vec<u8>, WicError> {
                     + 0.072_2 * srgb16_to_scrgb(b);
                 o[2 * x..2 * x + 2].copy_from_slice(&scrgb_to_srgb16(y).to_le_bytes());
             }
+            // 64bppPRGBA: premultiply each 16-bit sRGB channel by the 16-bit alpha, gamma-ignorant
+            // (`(c·a)>>16`); a fully-opaque alpha (`0xFFFF`) passes straight through (native's opaque
+            // fast path, exact where `(c·a)>>16` would lose the last ULP). Alpha stored unchanged.
+            // RGBA order. VM-derived byte-exact for 8-bit sources.
+            Prgba64 => {
+                let p = &mut o[8 * x..8 * x + 8];
+                let pm = |c: u16| -> u16 {
+                    if a == 0xFFFF {
+                        c
+                    } else {
+                        ((c as u32 * a as u32) >> 16) as u16
+                    }
+                };
+                p[0..2].copy_from_slice(&pm(r).to_le_bytes());
+                p[2..4].copy_from_slice(&pm(g).to_le_bytes());
+                p[4..6].copy_from_slice(&pm(b).to_le_bytes());
+                p[6..8].copy_from_slice(&a.to_le_bytes());
+            }
             _ => return Err(WicError::Unsupported),
         }
     }
@@ -548,7 +646,7 @@ pub fn convert(
         return Ok(pixels[..n].to_vec());
     }
     // 16-bpc-channel destinations unpack to the destination's channel depth (native's model).
-    if matches!(dst, Format::Gray16 | Format::Rgb48 | Format::Rgba64) {
+    if matches!(dst, Format::Gray16 | Format::Rgb48 | Format::Rgba64 | Format::Prgba64) {
         let pix = unpack16(src, pixels, w, h, palette)?;
         return pack16(dst, &pix, w);
     }

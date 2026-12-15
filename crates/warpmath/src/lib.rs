@@ -257,7 +257,7 @@ mod tests {
         assert_eq!(sincos(0.0), (0.0, 1.0));
         assert_eq!(sincos(-0.0).0.to_bits(), (-0.0f32).to_bits()); // sin(-0) keeps the sign
         // Close to libm (WARP's segmented minimax, not correctly rounded) across several periods.
-        for &x in &[0.3f32, 1.5, -2.0, 3.14159, 6.0, -12.5, 20.0] {
+        for &x in &[0.3f32, 1.5, -2.0, std::f32::consts::PI, 6.0, -12.5, 20.0] {
             let (s, c) = sincos(x);
             assert!((s - x.sin()).abs() <= 1e-5, "sin({x})={s} vs {}", x.sin());
             assert!((c - x.cos()).abs() <= 1e-5, "cos({x})={c} vs {}", x.cos());

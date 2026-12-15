@@ -44,6 +44,23 @@ pub fn mul_div(a: i32, b: i32, c: i32) -> i32 {
     if sign < 0 { r.wrapping_neg() } else { r }
 }
 
+/// The interpreter's MUL: `(a·b + 32) >> 6`, an exact half rounding up, while both fit ±46340; past that the
+/// magnitudes' product plus 32, shifted to its low 32 bits (its cross terms' sum wrapping at 2^32), and signed.
+pub fn tt_mul(a: i32, b: i32) -> i32 {
+    const M: i32 = 46340;
+    if (-M..=M).contains(&a) && (-M..=M).contains(&b) {
+        return (a * b + 32) >> 6;
+    }
+    let (x, y) = (a.unsigned_abs(), b.unsigned_abs());
+    let (xl, xh, yl, yh) = (x & 0xFFFF, x >> 16, y & 0xFFFF, y >> 16);
+    let mid = yl.wrapping_mul(xh).wrapping_add(xl.wrapping_mul(yh));
+    let base = (mid << 16).wrapping_add(32);
+    let lo = base.wrapping_add(yl * xl);
+    let hi = ((lo < base) as u32).wrapping_add(mid >> 16).wrapping_add(xh.wrapping_mul(yh));
+    let r = ((lo >> 6) | (hi << 26)) as i32;
+    if (a < 0) ^ (b < 0) { r.wrapping_neg() } else { r }
+}
+
 /// `a * b / c` in fixed point, truncated (`FT_MulDiv_NoRound`).
 pub fn mul_div_no_round(a: i32, b: i32, c: i32) -> i32 {
     let mut sign = 1i32;
@@ -61,6 +78,61 @@ pub fn mul14(a: i32, b: i32) -> i32 {
     let mut v = a as i64 * b as i64;
     v += 0x2000 + (v >> 63);
     (v >> 14) as i32
+}
+
+/// The scaler's font-unit → F26Dot6 factor for a 16.16 transform entry `num` over `den` (`upem << 16`): both reduced by
+/// their common power of two, then either a power-of-two shift (`num·fu` rounded half up and shifted), a rounded signed
+/// division, or, past 0x7FFF, the 16.16 factor `a0` (rounded half away from zero).
+#[derive(Clone, Copy)]
+pub struct Scaling {
+    pub a0: i32,
+    num: i32,
+    den: i32,
+    shift: i32,
+    kind: u8,
+}
+
+impl Scaling {
+    pub fn new(num: i32, den: i32) -> Self {
+        let tz = ((num | den) as u32).trailing_zeros().min(31) as i32 - 1;
+        let (mut n, mut d) = if tz > 0 { (num >> tz, den >> tz) } else { (num, den) };
+        if n >= 0x200_0000 { d >>= 6 } else { n <<= 6 }
+        let wide = (n as i64) << 16;
+        let half = (d / 2) as i64;
+        let biased = if (d < 0) == (n < 0) { wide + half } else { wide - half };
+        let a0 = if d != 0 { (biased / d as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32 } else { i32::MAX };
+        let (kind, shift) = if n > 0x7FFF { (2, 0) } else if d > 0 && d & (d - 1) == 0 { (0, d.trailing_zeros() as i32) } else { (1, 0) };
+        Scaling { a0, num: n, den: d, shift, kind }
+    }
+
+    /// A font-unit coordinate to F26Dot6.
+    pub fn scale(&self, fu: i32) -> i32 {
+        match self.kind {
+            0 => ((self.den >> 1).wrapping_add(self.num.wrapping_mul(fu))) >> self.shift,
+            1 => {
+                let v = self.num.wrapping_mul(fu);
+                if fu < 0 { -(((self.den >> 1) - v) / self.den) } else { (v + (self.den >> 1)) / self.den }
+            }
+            _ => fixmul(fu, self.a0),
+        }
+    }
+
+    /// A 26.6 font-unit coordinate (font units × 64) to F26Dot6.
+    pub fn scale_fixed(&self, fu26: i32) -> i32 {
+        match self.kind {
+            0 if self.num < 511 => ((self.den >> 1).wrapping_add(self.num.wrapping_mul(fu26))) >> (self.shift + 6),
+            1 => {
+                let v = fu26.wrapping_mul(self.num >> 6);
+                if fu26 < 0 { -(((self.den >> 1) - v) / self.den) } else { (v + (self.den >> 1)) / self.den }
+            }
+            _ => fixmul(fu26, self.a0 >> 6),
+        }
+    }
+
+    /// An F26Dot6 coordinate back to 26.6 font units.
+    pub fn scale_back(&self, x26: i32) -> i32 {
+        fixdiv(x26, self.a0 >> 6)
+    }
 }
 
 
@@ -338,5 +410,27 @@ mod tests {
         // S45ROUND periods are the odd sqrt(2)/2 grid, rounded (not 90/22).
         rs.set_super(0x80, true);
         assert_eq!(rs.period, 91);
+    }
+
+    #[test]
+    fn component_scaling_round_trip() {
+        // Segoe UI Emoji's eye component under its 0.75 swap at ppem 10 (upem 2048): the scaler's own factor, then the
+        // F26Dot6 point scaled back to 26.6 font units, as native's merge receives them (VM, U+1F600).
+        let k = Scaling::new(fixmul(49152, 10 << 16), 2048 << 16);
+        assert_eq!(k.a0, 15360);
+        assert_eq!([1154, 721, 1479].map(|fu| k.scale_back(k.scale(fu))), [73728, 46148, 94754]);
+        // The root's factor at ppem 10 takes the 16.16 multiply for a 26.6 input: 1152 font units → 5.625 px.
+        assert_eq!(Scaling::new(10 << 16, 2048 << 16).scale_fixed(73728), 360);
+    }
+}
+
+#[cfg(test)]
+mod tt_mul_tests {
+    #[test]
+    fn half_rounds_up_and_wide_path_matches_magnitudes() {
+        assert_eq!(super::tt_mul(16, -138), -34);
+        assert_eq!(super::tt_mul(16, 138), 35);
+        assert_eq!(super::tt_mul(100_000, -96), -150_000);
+        assert_eq!(super::tt_mul(100_000, -97), -151_563);
     }
 }

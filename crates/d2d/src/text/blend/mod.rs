@@ -364,8 +364,16 @@ fn composite_cov_px(target: &mut PixelBuffer, x: i32, y: i32, src_full: [u8; 4],
     let out: [u8; 4] = match (blend, src_f.map(|f| f.map(|v| v * c))) {
         (Blend::Copy, _) => crate::pixels::copy_tess::lerp8(dst, src_full, cov as i32),
         (Blend::Max, Some(cs)) => core::array::from_fn(|k| re(cs[k]).max(dst[k])),
-        (Blend::Add, Some(cs)) => core::array::from_fn(|k| re(cs[k] + dst[k] as f32)),
-        (Blend::Min, Some(cs)) => core::array::from_fn(|k| re(cs[k] + (255.0 - cs[3])).min(dst[k])),
+        // The kernel stores its float output as a byte, to nearest with ties to even, before the output merger adds it
+        // (r25 30473: a full-coverage gradient sample of 72.5 over 135 adds to 207).
+        (Blend::Add, Some(cs)) => core::array::from_fn(|k| (re(cs[k]) as u16 + dst[k] as u16).min(255) as u8),
+        (Blend::Min, Some(cs)) => core::array::from_fn(|k| {
+            // The source and inverse-alpha terms reach the blend in normalized float space.
+            // Their sum can land just below a byte-domain half after separate conversions.
+            let src = cs[k] / 255.0;
+            let inv_alpha = 1.0 - cs[3] / 255.0;
+            re((src + inv_alpha) * 255.0).min(dst[k])
+        }),
         _ => crate::pixels::blend_cov(dst, src_full, c, blend),
     };
     d.copy_from_slice(&out);
@@ -384,8 +392,8 @@ fn composite_cov_px(target: &mut PixelBuffer, x: i32, y: i32, src_full: [u8; 4],
 /// worse) was wrong because it kept the three independent weights instead of collapsing to vg.
 fn composite_ct_px(target: &mut PixelBuffer, x: i32, y: i32, fg_bgr: [i32; 3], w_bgr: [u8; 3], blend: crate::pixels::Blend) {
     if crate::float::is_highp(target.desc.format) {
-        // ponytail: ClearType on a float target lerps each channel by its byte weight in f32; native's float-target
-        // ClearType (atlasplan sc29 scene 6) is per channel too but its exact weights are not ported yet.
+        // ponytail: ClearType on a float target under a primitive blend other than SOURCE_OVER lerps each channel by its byte
+        // weight in f32 (SOURCE_OVER takes the float shader, `blend_cleartype_f`); no float oracle under such a blend yet.
         let mut ft = crate::float::FloatTarget::new(target);
         let mut d = ft.load_px(x as usize, y as usize);
         for (c, k) in [(0, 2), (1, 1), (2, 0)] {
@@ -498,10 +506,13 @@ fn blend_cleartype_f(target: &mut PixelBuffer, alpha: AlphaTexture, fg: [f32; 4]
                 continue;
             }
             let mut d = ft.load_px(x as usize, y as usize);
+            // The premultiplied ink times the shaded coverage over the destination less that coverage times the ink's alpha
+            // (VM: ClearType at alpha 0.6 on an f32 target, every channel bit-exact; ink times the alpha-scaled coverage
+            // lands an ulp off on 115 channels).
             for c in 0..3 {
                 let a = ec[cov[c] as usize] as f32 / 255.0;
-                let v = (a + a * (1.0 - a) * ((g0 * fg[c] + g1) * a + (g2 * fg[c] + g3))) * fg[3];
-                d[c] = fg[c] * v + d[c] * (1.0 - v);
+                let shaded = a + a * (1.0 - a) * ((g0 * fg[c] + g1) * a + (g2 * fg[c] + g3));
+                d[c] = (fg[c] * fg[3]) * shaded + d[c] * (1.0 - shaded * fg[3]);
             }
             ft.store_px(x as usize, y as usize, d);
         }
@@ -529,19 +540,29 @@ pub fn blend_grayscale(
         return blend_grayscale_f(target, alpha, fg, bp, aa_mode, blend);
     }
     if aa_mode == AA_ALIASED {
+        // The solid colour converts to UNORM8 for the ordinary blend paths. MIN uses the
+        // premultiplied float source through its white composite and rounds the result once.
+        // A 144-DPI vertical layout with a 0.936-opacity source has a full-coverage green of 52;
+        // quantising green and alpha first gives 51 over its whole aliased glyph.
         let premul = {
             let a = fg[3];
-            [
-                rhu(fg[2] * a * 255.0).clamp(0, 255) as u8,
-                rhu(fg[1] * a * 255.0).clamp(0, 255) as u8,
-                rhu(fg[0] * a * 255.0).clamp(0, 255) as u8,
-                rhu(a * 255.0).clamp(0, 255) as u8,
-            ]
+            let u = |v: f32| (v * 255.0).round_ties_even().clamp(0.0, 255.0) as u8;
+            [u(fg[2] * a), u(fg[1] * a), u(fg[0] * a), u(a)]
+        };
+        let src_f = if blend == crate::pixels::Blend::Min {
+            let a = fg[3];
+            Some([fg[2] * a * 255.0, fg[1] * a * 255.0, fg[0] * a * 255.0, a * 255.0])
+        } else {
+            None
         };
         for row in 0..h {
             for col in 0..w {
                 if alpha.bytes[(row * w + col) as usize] != 0 {
-                    composite_px(target, alpha.bounds[0] + col, alpha.bounds[1] + row, premul, blend);
+                    if let Some(src_f) = src_f {
+                        composite_cov_px(target, alpha.bounds[0] + col, alpha.bounds[1] + row, premul, Some(src_f), 255, blend);
+                    } else {
+                        composite_px(target, alpha.bounds[0] + col, alpha.bounds[1] + row, premul, blend);
+                    }
                 }
             }
         }
@@ -663,6 +684,13 @@ pub fn blend_cleartype(target: &mut PixelBuffer, alpha: AlphaTexture, fg: [f32; 
     }
 }
 
+/// The device rect a bitmap brush's text intermediate is drawn within: the target, within the pushed clips by the
+/// pixel-centre rule.
+fn intermediate_limit(target: &PixelBuffer, clip_px: Option<[i32; 4]>) -> [f32; 4] {
+    let t = [0.0, 0.0, target.desc.width as f32, target.desc.height as f32];
+    clip_px.map_or(t, |c| [t[0].max(c[0] as f32), t[1].max(c[1] as f32), t[2].min(c[2] as f32), t[3].min(c[3] as f32)])
+}
+
 /// Grayscale / aliased text blend (R3 / R5) with a gradient/bitmap/image **brush**: the per-colour
 /// LUT [`TextLut::grayscale`] computes, evaluated per pixel against the brush's sampled colour (so
 /// the gamma/enhanced-contrast correction follows the gradient), then premultiplied source-over.
@@ -677,13 +705,14 @@ pub fn blend_grayscale_brush(
     enhanced_contrast: f32,
     aa_mode: u32,
     blend: crate::pixels::Blend,
+    clip_px: Option<[i32; 4]>,
 ) {
     let (w, h) = (alpha.width(), alpha.height());
     if w <= 0 || h <= 0 || alpha.bytes.len() < (w * h) as usize {
         return;
     }
     let [a1,b1,a2,b2] = GAMMA_INCORRECT_TARGET_RATIOS[gamma_row.min(12) as usize];
-    let texels = brush.text_texels();
+    let texels = brush.text_texels([alpha.bounds[0] as f32, alpha.bounds[1] as f32, alpha.bounds[2] as f32, alpha.bounds[3] as f32], intermediate_limit(target, clip_px));
     for row in 0..h {
         for col in 0..w {
             let cov = alpha.bytes[(row * w + col) as usize];
@@ -698,28 +727,56 @@ pub fn blend_grayscale_brush(
             };
             let put = |target: &mut PixelBuffer, premul: [u8; 4]| if matches!(blend, crate::pixels::Blend::SourceOver) { over_om(target, x, y, premul) } else { composite_px(target, x, y, premul, blend) };
             if aa_mode == AA_ALIASED {
-                let premul = core::array::from_fn(|c| rhu(s[c]).clamp(0, 255) as u8);
+                // The kernel converts the sample to bytes to nearest, ties to even (a gradient's 8.7 ramp lerp lands on
+                // .5: r25 30808's [18.5, 18, 10.5, 22.5] stores [18, 18, 10, 22]).
+                let opaque_linear = matches!(brush, crate::brush::Brush::Linear { opacity, .. } if *opacity == 1.0)
+                    && matches!(blend, crate::pixels::Blend::Copy);
+                let premul = core::array::from_fn(|c| {
+                    let v = if opaque_linear { s[c].floor() } else { s[c].round_ties_even() };
+                    (v as i32).clamp(0, 255) as u8
+                });
+                // MIN, ADD and MAX take the float sample to the output merger, as an antialiased run's do (r49 49087: an
+                // aliased layout under MIN, its sample's 14.58 + (255 − 182.28) giving 87 where the stored bytes gave 88).
+                if matches!(blend, crate::pixels::Blend::Min | crate::pixels::Blend::Add | crate::pixels::Blend::Max) {
+                    composite_cov_px(target, x, y, premul, Some(s), 255, blend);
+                    continue;
+                }
                 put(target, premul);
                 continue;
             }
             if !matches!(blend, crate::pixels::Blend::SourceOver) {
                 // A non-over primitive blend lerps the full-coverage brush sample toward the dest by
-                // the enhanced-contrast coverage alone, as the solid run does ([`blend_grayscale`]).
-                let src_full = core::array::from_fn(|c| rhu(s[c]).clamp(0, 255) as u8);
+                // the enhanced-contrast coverage alone, as the solid run does ([`blend_grayscale`]). A radial brush's sample
+                // there is the geometry kernel's whole bytes (r49 49399: a radial-brush layout under COPY stores 157, 97 and
+                // 194 where the text kernel's 157.86, 97.71 and 194.56 round up); a linear or bitmap brush keeps the text
+                // kernel's (r12 17453: a linear ramp's 75.498 under COPY stores 75, the geometry sample's 75.53 rounding up).
+                let src = if matches!(brush, crate::brush::Brush::Radial { .. }) { brush.source_at(x as f32 + 0.5, y as f32 + 0.5, true) } else { s };
+                // An opaque linear brush's full-coverage COPY source takes the lower byte at this
+                // stage; with brush opacity below one the scaled sample rounds to nearest.
+                let opaque_linear = matches!(brush, crate::brush::Brush::Linear { opacity, .. } if *opacity == 1.0);
+                let src_full = core::array::from_fn(|c| {
+                    let v = if opaque_linear { src[c].floor() as i32 } else { rhu(src[c]) };
+                    v.clamp(0, 255) as u8
+                });
                 composite_cov_px(target, x, y, src_full, Some(s), contrast_at(enhanced_contrast, cov), blend);
                 continue;
             }
-            let a = s[3] / 255.0;
+            // The kernel reads each value as a unorm (`v·(1/256) + v·(1/65280)`), the brush sample and the contrast-mapped
+            // coverage alike, unpremultiplies by the alpha where it is positive, and stores the corrected sample clamped to
+            // [0, 1] ×255 to nearest (JIT of r45 45301's radial text kernel: a 1/255 form put one blue byte a step high).
+            let unorm = |v: f32| v * 0.003_906_25 + v * f32::from_bits(0x3780_8081);
+            let su = s.map(unorm);
+            let a = su[3];
             // Straight RGB (the gamma/contrast ramps are on the straight foreground colour).
-            let (r, g, b) = if a > 0.0 { (s[2] / 255.0 / a, s[1] / 255.0 / a, s[0] / 255.0 / a) } else { (0.0, 0.0, 0.0) };
-            // Native d2d1.dll gradient-text PS (captured ps3.dxbc): fixed-contrast mask,
+            let (r, g, b) = if a > 0.0 { (su[2] / a, su[1] / a, su[0] / a) } else { (su[2], su[1], su[0]) };
+            // Native gradient-text PS (captured ps3.dxbc): fixed-contrast mask,
             // then a float gamma polynomial; the solid-text byte LUT is not used here.
-            let c = contrast_at(enhanced_contrast,cov) as f32 * (1.0/255.0);
-            let intensity = (r*0.25+b*0.25)+g*0.5;
+            let c = unorm(contrast_at(enhanced_contrast, cov) as f32);
+            let intensity = (b*0.25+r*0.25)+g*0.5;
             let av = a1*intensity+b1;
             let bv = a2*intensity+b2;
-            let corrected = ((av*c+bv)*((1.0-c)*c))*4.0+c;
-            let premul = core::array::from_fn(|i| (s[i]*corrected).round_ties_even().clamp(0.0,255.0) as u8);
+            let corrected = (((av*c+bv)*c)*(1.0-c))*4.0+c;
+            let premul = core::array::from_fn(|i| ((su[i]*corrected).clamp(0.0, 1.0) * 255.0).round_ties_even() as u8);
             put(target, premul);
         }
     }
@@ -733,14 +790,14 @@ pub fn blend_grayscale_brush(
 /// `c·(1/256) + c·(1/65280)`, `a' = ((P·a + Q)·((1−a)·a))·4 + a` with `P = L·g0 + g1`,
 /// `Q = L·g2 + g3`, the 8.7 ramp sample is scaled by `a'·opacity`, stored ×255 to nearest and
 /// source-over'd as `s + ((d·ia + (d·ia >> 8) + 128) >> 8)`.
-pub fn blend_cleartype_brush(target: &mut PixelBuffer, alpha: AlphaTexture, brush: &crate::brush::Brush, gamma_row: u32, enhanced_contrast: f32, blend: crate::pixels::Blend) {
+pub fn blend_cleartype_brush(target: &mut PixelBuffer, alpha: AlphaTexture, brush: &crate::brush::Brush, gamma_row: u32, enhanced_contrast: f32, blend: crate::pixels::Blend, clip_px: Option<[i32; 4]>) {
     let (w, h) = (alpha.width(), alpha.height());
     if w <= 0 || h <= 0 || alpha.bytes.len() < (w * h * 3) as usize {
         return;
     }
     let [g0, g1, g2, g3] = GAMMA_INCORRECT_TARGET_RATIOS[gamma_row.min(12) as usize];
     let unorm = |c: f32| c * 0.003_906_25 + c * f32::from_bits(0x3780_8081);
-    let texels = brush.text_texels();
+    let texels = brush.text_texels([alpha.bounds[0] as f32, alpha.bounds[1] as f32, alpha.bounds[2] as f32, alpha.bounds[3] as f32], intermediate_limit(target, clip_px));
     for row in 0..h {
         for col in 0..w {
             let base_i = ((row * w + col) * 3) as usize;

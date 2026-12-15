@@ -72,6 +72,7 @@ fn run_of<'a>(fx: &Fixture, glyphs: &'a [Glyph]) -> GlyphRun<'a> {
         no_snap: true,
         simulations: 0,
         coords: &[],
+        coords_fixed: &[],
     }
 }
 
@@ -174,7 +175,7 @@ fn aliased_x_on_center() {
     let glyphs = [Glyph { id: gid, advance: 0.0, offset: [0.0, 0.0] }];
     let run = GlyphRun {
         font_data: &[], face_index: 0, em_size: 20.0, glyphs: &glyphs,
-        baseline_origin: [6.0, 24.0], measuring_mode: 0, is_sideways: false, bidi_level: 0, no_snap: false, simulations: 0, coords: &[],
+        baseline_origin: [6.0, 24.0], measuring_mode: 0, is_sideways: false, bidi_level: 0, no_snap: false, simulations: 0, coords: &[], coords_fixed: &[],
     };
     let tex = raster::aliased(&[1.0, 0.0, 0.0, 1.0, 0.0, 0.0], &run, &font, raster::DEFAULT_DROPOUT);
     assert_eq!([tex.left, tex.top, tex.right, tex.bottom], [8, 10, 19, 24], "H aliased bounds");
@@ -201,7 +202,7 @@ fn hinted_contours(name: &str, mode: d2d::text::hinting::Mode) -> (Vec<(Vec<[f64
     let fbx = bx.floor();
     let px = fbx + ((bx - fbx) * 4.0).round() / 4.0;
     let py = by.round();
-    let cfg = Config { rasterizer: Default::default(), mode, symmetric: true, bgr: false, is_rotated: false, is_stretched: false, axes_swapped: false, em_y: None, version: 42, gdi_render: false, cleartype: false, subpixel_advance: false, grid_fit: true };
+    let cfg = Config { rasterizer: Default::default(), mode, symmetric: true, bgr: false, is_rotated: false, is_stretched: false, axes_swapped: false, rotation_kind: 0, em_y: None, version: 42, gdi_render: false, cleartype: false, subpixel_advance: false, grid_fit: true, bold_fu: 0 };
     let inst = Instance::new(&font, fx.em_size as f64, cfg).unwrap();
     let drop = { let (en, st) = inst.scan_control(); raster::dropout_mode(en, st) };
     let h = inst.hint(g.id).unwrap();

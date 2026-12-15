@@ -41,6 +41,7 @@ fn main() {
         no_snap: false,
         simulations: sims,
         coords: &[],
+        coords_fixed: &[],
     };
     let dt = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let tex = d2d::text::unhinted_glyph_coverage(&dt, &run, &font, aa, mode, d2d::text::hinting::Rasterizer::DirectWrite, false, None);

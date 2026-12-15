@@ -73,12 +73,13 @@ impl Default for StrokeStyle {
 
 impl StrokeStyle {
     /// The dash lengths the pen dashes with: each length's absolute value, or `None` (a solid stroke)
-    /// when their f32 sum is not positive. Native builds this when it sets up the pen; the style keeps
-    /// the dashes as given (r15 20168: `[-1e9, -1e-20, 5.72]` dashes as `[1e9, 1e-20, 5.72]`).
+    /// when their f32 sum is not positive, NaN included (VM: GetWidenedBounds of a stroke dashed `[3.73, NaN]` is the
+    /// solid stroke's). Native builds this when it sets up the pen; the style keeps the dashes as given (r15 20168:
+    /// `[-1e9, -1e-20, 5.72]` dashes as `[1e9, 1e-20, 5.72]`).
     pub(crate) fn pen_dashes(&self) -> Option<Vec<f32>> {
         let d: Vec<f32> = self.dashes.iter().map(|v| v.abs()).collect();
         let sum = d.iter().fold(0.0f32, |s, &v| s + v);
-        if sum <= 0.0 {
+        if sum.is_nan() || sum <= 0.0 {
             None
         } else {
             Some(d)
@@ -752,9 +753,12 @@ impl Pen {
             self.hit = hit;
             return;
         }
-        if self.split_start_cap && self.raw.is_some() && cap != Cap::Flat {
+        if self.split_start_cap && cap != Cap::Flat {
             // The cap on scratch rails as its own figure: right offset, the cap, back to the right offset
             // (r23 28061, widen probes: a round cap streams `bezier bezier line`, a square one four lines).
+            // A draw fills it so too, after the flat-started outline: the shared chord's two edges keep a COPY
+            // walk's cap rows on the complex scan (VM InitializeEdges trace of r46 46502's round start cap
+            // under an elliptical pen: the outline's 32-point chunks, then the cap's own 17).
             let (rails, cur) = (std::mem::take(&mut self.rail), self.cur);
             self.rail = [Rail::start(cur[RIGHT]), Rail::start(cur[RIGHT])];
             self.base_cap(RAIL_START, pt, cap);
@@ -1347,10 +1351,15 @@ impl Pen {
             return Vec::new();
         }
         self.emit(&self.rail[LEFT]);
-        if let Some(cap) = self.start_cap_fig.take() {
+        if self.raw.is_some() && let Some(cap) = self.start_cap_fig.take() {
             self.emit(&cap);
         }
         self.rail[LEFT].flatten_closed(self.rail_tol, self.target)
+    }
+
+    /// The figure's split start cap ([`Self::start_figure`]) as a device polygon, after [`Self::finish`].
+    fn take_start_cap(&mut self) -> Option<Vec<Point>> {
+        self.start_cap_fig.take().map(|f| f.flatten_closed(self.rail_tol, self.target)).filter(|p| p.len() >= 2)
     }
 }
 
@@ -1589,7 +1598,7 @@ pub(super) fn widen_one_flags(pts: &[V], closed: bool, pen: &PenShape, style: &S
     }
     *errored |= s.errored;
     let poly = s.finish();
-    if poly.len() >= 2 { vec![poly] } else { Vec::new() }
+    if poly.len() >= 2 { std::iter::once(poly).chain(s.take_start_cap()).collect() } else { Vec::new() }
 }
 
 /// Native's fast axis-aligned-rectangle widen: the `DrawRectangle`/`DrawGeometry`
@@ -1789,7 +1798,7 @@ pub(super) fn widen_prims_flags(start: Point, prims: &[Prim], ends64: Option<&su
     }
     *errored |= sp.errored;
     let poly = sp.finish();
-    if poly.len() >= 2 { vec![poly] } else { Vec::new() }
+    if poly.len() >= 2 { std::iter::once(poly).chain(sp.take_start_cap()).collect() } else { Vec::new() }
 }
 
 fn v(p: Point) -> V {

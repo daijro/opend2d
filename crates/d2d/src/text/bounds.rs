@@ -34,13 +34,18 @@ fn kind_of(aa: u32) -> raster::Kind {
 fn analyzer_texture(dt: &[f64; 6], run: &GlyphRun, font: &FontRef, params: &RenderingParams, mode: u32, aa: u32) -> AlphaTexture {
     let dt = &raster::scaler_matrix(dt);
     let kind = kind_of(aa);
-    let rotated = super::hint_scale(dt).is_none();
+    let rotated = super::hint_scale(dt, run).is_none() && params.grid_fit != 2;
     if params.grid_fit == 1 || rotated {
         let mut snapped = *run;
         snapped.baseline_origin = snap_baseline(run.baseline_origin, dt, run.no_snap);
         raster::unhinted(dt, &snapped, font, kind, super::horizontal_only(mode), matches!(mode, super::MODE_GDI_CLASSIC | super::MODE_GDI_NATURAL), raster::DEFAULT_DROPOUT)
     } else {
         match hinted_contours_using(dt, run, font, mode, aa, params.rasterizer, params.grid_fit == 2) {
+            // The horizontal-only modes (GDI classic, GDI natural, natural) scan grayscale on 8×1 and ClearType on 6×1, as
+            // drawing does: native's glyph-run bounds are its cached glyph bitmaps' boxes on that grid (round 47 47245's
+            // print page: Times New Roman Bold 'x' at x 0.48, natural, takes pixel 0 on 8×1 and not on 4×4).
+            Some((c, drop)) if super::horizontal_only(mode) && matches!(kind, raster::Kind::Grayscale) => raster::coverage_box(&c, drop, 8, 1, (0, 0), false),
+            Some((c, drop)) if super::horizontal_only(mode) && matches!(kind, raster::Kind::ClearType) => raster::coverage_outline(&c, drop, raster::Kind::ClearTypeH, (0, 0)),
             Some((c, drop)) => raster::coverage_outline(&c, drop, kind, (0, 0)),
             None => AlphaTexture { left: 0, top: 0, right: 0, bottom: 0, data: Vec::new() },
         }

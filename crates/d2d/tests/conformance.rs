@@ -109,9 +109,19 @@ fn family_faces(family: &str) -> Option<&'static [(&'static str, u32, u32, bool)
         "comic sans ms" => &[("comic.ttf", 0, 400, false), ("comicbd.ttf", 0, 700, false), ("comici.ttf", 0, 400, true), ("comicz.ttf", 0, 700, true)],
         // Font-fallback families: each collection's second face is Yu Gothic UI (YuGothB's third its Semibold).
         "yu gothic ui" => &[("YuGothB.ttc", 1, 700, false), ("YuGothB.ttc", 2, 600, false), ("YuGothL.ttc", 1, 300, false), ("YuGothM.ttc", 1, 400, false), ("YuGothR.ttc", 1, 350, false)],
+        "yu gothic" => &[("YuGothB.ttc", 0, 700, false), ("YuGothL.ttc", 0, 300, false), ("YuGothM.ttc", 0, 500, false), ("YuGothR.ttc", 0, 400, false)],
         "malgun gothic" => &[("malgun.ttf", 0, 400, false), ("malgunbd.ttf", 0, 700, false), ("malgunsl.ttf", 0, 300, false)],
         "leelawadee ui" => &[("LeelaUIb.ttf", 0, 700, false), ("LeelawUI.ttf", 0, 400, false), ("LeelUIsl.ttf", 0, 350, false)],
         "nirmala ui" => &[("Nirmala.ttc", 0, 400, false), ("Nirmala.ttc", 1, 700, false), ("Nirmala.ttc", 2, 350, false)],
+        // N'Ko, Mongolian and Syriac fall back to these.
+        "ebrima" => &[("ebrima.ttf", 0, 400, false), ("ebrimabd.ttf", 0, 700, false)],
+        "mongolian baiti" => &[("monbaiti.ttf", 0, 400, false)],
+        "segoe ui historic" => &[("seguihis.ttf", 0, 400, false)],
+        // zh-Hans text falls back to it first.
+        // Light: Han text in a light Chinese layout falls back to it (r45 45330, r44 44342).
+        "microsoft yahei ui" => &[("msyh.ttc", 1, 400, false), ("msyhbd.ttc", 1, 700, false), ("msyhl.ttc", 1, 290, false)],
+        // Han text in a Korean or Japanese layout falls back to it for the characters its first faces lack.
+        "microsoft jhenghei ui" => &[("msjh.ttc", 1, 400, false), ("msjhbd.ttc", 1, 700, false), ("msjhl.ttc", 1, 290, false)],
         _ => return None,
     })
 }
@@ -222,26 +232,29 @@ fn load_font_sims(family: &str, weight: u32, style: u32, stretch: u32) -> Option
     }
     Some((std::fs::read(path).ok()?, face, sims as u32))
 }
-// The base face of a text or layout format. Under a cold capture's collection, a family the collection
-// lacks lays out through native's system fallback, which gives Segoe UI to Latin and the other scripts Segoe
-// UI covers (r25: "NoSuchFont", and "Arial Black", which the font-set collection groups under Arial); the
-// per-character fallback then covers the rest. That Segoe UI comes from the system collection, every face
-// of it (r25 30027: a weight-900 italic range takes Segoe UI Black Italic, which no cold set holds).
+// The base face of a text or layout format. A family the collection lacks lays out through native's system
+// fallback, which gives Segoe UI to Latin and the other scripts Segoe UI covers (r25: "NoSuchFont"; r43:
+// "Arial Black", which both family models group under Arial and neither answers to); the per-character
+// fallback then covers the rest. That Segoe UI comes from the system collection, every face of it (r25 30027:
+// a weight-900 italic range takes Segoe UI Black Italic, which no cold set holds).
 #[cfg(not(target_arch = "wasm32"))]
 fn load_text_font_sims(family: &str, weight: u32, style: u32, stretch: u32) -> Option<(Vec<u8>, u32, u32)> {
     load_font_sims(family, weight, style, stretch).or_else(|| {
         let dir = fonts_dir()?;
-        let files: Vec<_> = cold_faces()?.iter().map(|n| dir.join(n)).collect();
-        if !files.iter().all(|f| f.is_file()) || dwrite::resolve_face_sims_typographic(&files, family, weight, style, stretch).is_some() {
-            return None;
+        if let Some(names) = cold_faces() {
+            let files: Vec<_> = names.iter().map(|n| dir.join(n)).collect();
+            if !files.iter().all(|f| f.is_file()) || dwrite::resolve_face_sims_typographic(&files, family, weight, style, stretch).is_some() {
+                return None;
+            }
         }
         let (path, face, sims) = dwrite::resolve_face_sims(&dir, "Segoe UI", weight, style, stretch)?;
         Some((std::fs::read(path).ok()?, face, sims as u32))
     })
 }
+// A family the face list does not hold lays out in the system fallback's Segoe UI, as the native runner's does.
 #[cfg(target_arch = "wasm32")]
 fn load_text_font_sims(family: &str, weight: u32, style: u32, stretch: u32) -> Option<(Vec<u8>, u32, u32)> {
-    load_font_sims(family, weight, style, stretch)
+    load_font_sims(family, weight, style, stretch).or_else(|| load_font_sims("Segoe UI", weight, style, stretch))
 }
 // wasm has no filesystem: the fonts the corpus uses are baked in at build time by
 // scripts/gen-wasm-embed.sh (which resolves the gitignored ref/windows/Fonts). Absent ref/ ⇒ the
@@ -297,7 +310,7 @@ fn load_own_family(family: &str, weight: u32, style: u32, stretch: u32, ch: char
     if let Some(names) = cold_faces() {
         let dir = fonts_dir()?;
         let files: Vec<_> = names.iter().map(|n| dir.join(n)).collect();
-        let (path, face, sims) = dwrite::resolve_face_sims_covering_typographic(&files, family, weight, style, stretch, ch)?;
+        let (path, face, sims) = dwrite::resolve_face_sims_covering_files(&files, family, weight, style, stretch, ch)?;
         return Some((std::fs::read(path).ok()?, face, sims as u32));
     }
     load_fallback(family, weight, style, stretch, ch)
@@ -337,8 +350,9 @@ fn u16_pos(text: &str, byte: usize) -> u32 {
 /// cmap glyph ids and natural (design-metric) advances scaled by `em/upem` (native's order).
 // `coords`: a variable face's instance, whose design advances (whole units, as GetDesignGlyphMetrics reports
 // them) the run takes.
-fn resolve_glyphs(bytes: &[u8], text: &str, em: f32, coords: &[skrifa::raw::types::F2Dot14]) -> Option<Vec<TGlyph>> {
-    let font = FontRef::from_index(bytes, 0).ok()?; // face 0 (also handles a .ttc collection)
+fn resolve_glyphs(bytes: &[u8], face: u32, text: &str, em: f32, coords: &[skrifa::raw::types::F2Dot14]) -> Option<Vec<TGlyph>> {
+    // The drawn face's cmap and advances (a .ttc's bold face is not its first).
+    let font = FontRef::from_index(bytes, face).ok()?;
     let upem = font.metrics(Size::unscaled(), LocationRef::default()).units_per_em as f32;
     let cmap = font.charmap();
     let gm = font.glyph_metrics(Size::unscaled(), LocationRef::new(coords));
@@ -504,6 +518,8 @@ fn stops_of(stops: &[d2d_reference::Stop]) -> Vec<(f32, [f32; 4])> {
 struct Res<'s> {
     solids: HashMap<&'s str, SolidColorBrush>,
     pbrushes: HashMap<&'s str, PixelBrush>,
+    /// Each gradient, bitmap or image brush's creating op, which `set_brush` patches and re-runs.
+    brush_defs: HashMap<&'s str, &'s Op>,
     bitmaps: HashMap<&'s str, Bitmap>,
     effects: HashMap<&'s str, FxEffect>,
     geoms: HashMap<&'s str, Geometry>,
@@ -569,15 +585,62 @@ impl d2d::effects::EffectImpl for VertexEffectImpl {
         graph.set_single_transform_node(t)
     }
 }
+/// A scene's pixel-shader effect beyond [`d2d::effects::PixelShaderEffect`]: its transform may ask the infinite rect until
+/// PrepareForRender, then its `input_inflate` (a ComputeSharp transform mapper takes its constants there, as the COM
+/// bridge re-asks its reach per draw), and it binds resource textures, created in Initialize or, `at_prepare`, in
+/// PrepareForRender as ComputeSharp's resource texture manager does (a creation that fails there fails the draw).
+struct SceneShader {
+    fx: d2d::effects::PixelShaderEffect,
+    late: bool,
+    /// The reach per side (`input_inflate`, one number or `[l, t, r, b]`).
+    sides: [i32; 4],
+    textures: Vec<d2d_reference::ResourceTextureSpec>,
+    reach: Rc<std::cell::RefCell<Vec<[i32; 4]>>>,
+    bound: Rc<std::cell::RefCell<Vec<(u32, Rc<d2d::effects::custom::ResourceTexture>)>>>,
+    ctx: std::cell::RefCell<Option<d2d::effects::EffectContext>>,
+}
+fn scene_texture(ctx: &d2d::effects::EffectContext, t: &d2d_reference::ResourceTextureSpec) -> Result<Rc<d2d::effects::custom::ResourceTexture>, windows_core::HRESULT> {
+    ctx.create_resource_texture_keyed(None, t.dimensions, &t.extents, t.precision, t.channel_depth, t.filter, &t.extend_modes, &t.data)
+}
+impl d2d::effects::EffectImpl for SceneShader {
+    fn initialize(&self, _p: &d2d::effects::Props, ctx: &d2d::effects::EffectContext, graph: &mut d2d::effects::TransformGraph) -> Result<(), windows_core::HRESULT> {
+        let fx = &self.fx;
+        ctx.load_pixel_shader(fx.shader_id, &fx.dxbc)?;
+        *self.reach.borrow_mut() = vec![if self.late { [i32::MAX; 4] } else { self.sides }; fx.input_count as usize];
+        let mut bound = Vec::new();
+        for t in self.textures.iter().filter(|t| !t.at_prepare) {
+            bound.push((t.index, scene_texture(ctx, t)?));
+        }
+        *self.bound.borrow_mut() = bound;
+        *self.ctx.borrow_mut() = Some(ctx.clone());
+        let t = ctx.pixel_shader_transform(fx.shader_id, Rc::new(std::cell::RefCell::new(fx.cbuffer.clone())), fx.input_count, self.bound.clone(), self.reach.clone(), fx.filter)?;
+        graph.set_single_transform_node_with_precision(t, fx.precision)
+    }
+    fn prepare_for_render(&self) -> Result<(), windows_core::HRESULT> {
+        *self.reach.borrow_mut() = vec![self.sides; self.fx.input_count as usize];
+        let Some(ctx) = self.ctx.borrow().clone() else { return Ok(()) };
+        for t in self.textures.iter().filter(|t| t.at_prepare) {
+            let tex = scene_texture(&ctx, t)?;
+            let mut bound = self.bound.borrow_mut();
+            bound.retain(|(i, _)| *i != t.index);
+            bound.push((t.index, tex));
+        }
+        Ok(())
+    }
+}
 /// A custom effect whose graph is the non-shader built-in transforms border → offset →
 /// bounds-adjustment, wired with the multi-node TransformGraph API (the effect-author surface).
 struct GraphEffectImpl {
     offset: [i32; 2],
     border: [u32; 2],
     bounds: [i32; 4],
+    passthrough: bool,
 }
 impl d2d::effects::EffectImpl for GraphEffectImpl {
     fn initialize(&self, _p: &d2d::effects::Props, ctx: &d2d::effects::EffectContext, graph: &mut d2d::effects::TransformGraph) -> Result<(), windows_core::HRESULT> {
+        if self.passthrough {
+            return graph.set_passthrough_graph(0);
+        }
         let border = graph.add_node(ctx.create_border_transform(self.border[0], self.border[1]));
         let offset = graph.add_node(ctx.create_offset_transform(self.offset));
         let bounds = graph.add_node(ctx.create_bounds_adjustment_transform(self.bounds));
@@ -834,7 +897,7 @@ fn svg_query(
 /// empty rect for an infinite image (command list / flood).
 fn image_bounds_dip(r: &Res, image: &str) -> Result<[f32; 4], String> {
     if let Some(e) = r.effects.get(image) {
-        Ok(e.intrinsic_bounds().unwrap_or([0.0; 4]))
+        Ok(e.local_bounds().unwrap_or([0.0; 4]))
     } else if let Some(b) = r.bitmaps.get(image) {
         Ok([0.0, 0.0, b.width as f32 * 96.0 / b.dpi.0, b.height as f32 * 96.0 / b.dpi.1])
     } else if let Some(s) = r.image_sources.get(image) {
@@ -861,18 +924,22 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
             r.solids.insert(id, dc.create_solid_color_brush(*color, *opacity));
         }
         Op::Linear { id, start, end, stops, gamma, extend, opacity, transform } => {
+            r.brush_defs.insert(id, op);
             let b = dc.create_linear_gradient_brush(*start, *end, &stops_of(stops), *gamma, *extend, opacity.unwrap_or(1.0), *transform);
             r.pbrushes.insert(id, b);
         }
         Op::Radial { id, center, offset, radius, stops, gamma, extend, opacity, transform } => {
+            r.brush_defs.insert(id, op);
             let b = dc.create_radial_gradient_brush(*center, *offset, *radius, &stops_of(stops), *gamma, *extend, opacity.unwrap_or(1.0), *transform);
             r.pbrushes.insert(id, b);
         }
         Op::BitmapBrush { id, bitmap, extend, interpolation, matrix, opacity } => {
+            r.brush_defs.insert(id, op);
             let bm = r.bitmaps.get(bitmap.as_str()).ok_or("bitmap brush of a non-1E bitmap")?;
             r.pbrushes.insert(id, dc.create_bitmap_brush(bm, *extend, *interpolation, *opacity, Some(*matrix)));
         }
         Op::ImageBrush { id, image, source, extend, interpolation, opacity, matrix } => {
+            r.brush_defs.insert(id, op);
             let img = if let Some(e) = r.effects.get(image.as_str()) {
                 d2d::BrushImage::Effect(e)
             } else if let Some(l) = r.lists.get(image.as_str()) {
@@ -968,7 +1035,7 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
                 }
             } else if let Some(pb) = r.pbrushes.get(brush.as_str()) {
                 match shape {
-                    Shape::Rect { rect } => dc.fill_rectangle_brush(*rect, pb),
+                    Shape::Rect { rect } => dc.fill_rectangle_call_brush(*rect, pb),
                     other => dc.fill_geometry_brush(&build_geometry(other), pb),
                 }
             } else {
@@ -1039,8 +1106,14 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
             };
             // A realization whose bounds (or clipped bounds) come out degenerate or NaN bakes empty, S_OK,
             // before anything can fail (`geometry::realization::realization_clips_empty`).
-            if geometry::realization::realization_clips_empty(&geom, stroke_width.map(|w| (w, &st))) {
-                r.realizations.insert(id.as_str(), (Geometry::Path { fill: geometry::FillMode::Alternate, figures: Vec::new() }, None, tol));
+            // A NaN width bakes an empty realization before the geometry is looked at, which still strokes its geometry
+            // at no width, as the FFI keeps it (r47 47944: a printed one converts its brush over that geometry).
+            if stroke_width.is_some_and(|w| w.is_nan()) {
+                r.realizations.insert(id.as_str(), (geom, Some((0.0, st)), tol));
+            // A stroked one stays a stroke, of no width, as the FFI keeps it.
+            } else if geometry::realization::realization_clips_empty(&geom, stroke_width.map(|w| (w, &st))) {
+                let stroke = stroke_width.map(|_| (0.0, st.clone()));
+                r.realizations.insert(id.as_str(), (Geometry::Path { fill: geometry::FillMode::Alternate, figures: Vec::new() }, stroke, tol));
             // A stroked realization's create-time widen can fail too (`Geometry::stroked_realize_bad_number`).
             } else if match stroke_width {
                 Some(w) => geom.stroked_realize_bad_number(*w, &st, tol),
@@ -1436,6 +1509,34 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
             }
             r.effects.insert(id, eff);
         }
+        Op::Flush => {
+            dc.flush();
+        }
+        Op::EndDraw => {
+            dc.end_draw();
+            dc.begin_draw();
+        }
+        Op::SetBrush { target, opacity: o, matrix: m, extend: e, interpolation: ip } => {
+            // Native draws a brush given its state after creation as one created with it: re-create it so.
+            let Some(def) = r.brush_defs.get(target.as_str()).copied() else { return Err(format!("set_brush: undefined brush {target:?}")) };
+            let mut def = def.clone();
+            match &mut def {
+                Op::Linear { opacity, transform, .. } | Op::Radial { opacity, transform, .. } => {
+                    if o.is_some() { *opacity = *o; }
+                    if m.is_some() { *transform = *m; }
+                }
+                Op::BitmapBrush { extend, interpolation, matrix, opacity, .. } | Op::ImageBrush { extend, interpolation, matrix, opacity, .. } => {
+                    if let Some(o) = o { *opacity = *o; }
+                    if let Some(m) = m { *matrix = *m; }
+                    if let Some(e) = e { *extend = *e; }
+                    if let Some(ip) = ip { *interpolation = *ip; }
+                }
+                _ => {}
+            }
+            // ponytail: leaked for the scene's lifetime (the resource maps borrow ids from their ops); test harness only.
+            let def: &'s Op = Box::leak(Box::new(def));
+            return exec_op(dc, factory, i, def, r);
+        }
         Op::SetProperty { target, index, value } => {
             // Change an effect property between draws; this also clears any drawn/realize state, so a
             // later HistogramOutput read invalidates exactly as native does.
@@ -1456,17 +1557,27 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
             };
             eff.set_input(*index, img);
         }
-        Op::RegisterShaderEffect { clsid, dxbc, cbuffer, cbuffer_bytes, inputs, filter, precision, input_inflate, .. } => {
+        Op::RegisterShaderEffect { clsid, dxbc, cbuffer, cbuffer_bytes, inputs, filter, precision, input_inflate, describe_inputs, inflate_at_prepare, resource_textures, .. } => {
             // Register a custom effect whose draw transform runs the authored pixel shader (2B-3). A
             // later `effect` op creates it by this CLSID and binds inputs, reusing the arm above.
             let cb: Vec<u8> = if cbuffer_bytes.is_empty() { cbuffer.iter().flat_map(|f| f.to_le_bytes()).collect() } else { cbuffer_bytes.clone() };
             let dxbc = dxbc.clone();
             let id = eff_guid(clsid);
             let n = *inputs;
-            let (prec, inflate, filt) = (*precision, *input_inflate, *filter);
+            // An input the transform never describes takes Direct2D's MIN_MAG_MIP_LINEAR (0x15).
+            let (prec, filt, late) = (*precision, if *describe_inputs { *filter } else { 0x15 }, *inflate_at_prepare);
+            let sides = input_inflate.map_or([0; 4], |i| i.sides());
+            // One reach for every side is the plain effect's; a reach per side takes the scene shader.
+            let (inflate, per_side) = match input_inflate { Some(d2d_reference::Inflate::Sides(_)) => (None, true), i => (i.map(|i| i.sides()[0]), false) };
+            let textures = resource_textures.clone();
             factory
-                .register_effect_from_string(id, &d2d_reference::shader_effect_xml(n), Rc::new(move || {
-                    Box::new(d2d::effects::PixelShaderEffect { shader_id: id, dxbc: dxbc.clone(), cbuffer: cb.clone(), input_count: n, precision: prec, input_inflate: inflate, filter: filt })
+                .register_effect_from_string(id, &d2d_reference::shader_effect_xml(n), Rc::new(move || -> Box<dyn d2d::effects::EffectImpl> {
+                    let fx = d2d::effects::PixelShaderEffect { shader_id: id, dxbc: dxbc.clone(), cbuffer: cb.clone(), input_count: n, precision: prec, input_inflate: inflate, filter: filt };
+                    if late || per_side || !textures.is_empty() {
+                        Box::new(SceneShader { fx, late, sides, textures: textures.clone(), reach: Rc::default(), bound: Rc::default(), ctx: Default::default() })
+                    } else {
+                        Box::new(fx)
+                    }
                 }))
                 .map_err(|e| format!("register shader effect: {e:?}"))?;
         }
@@ -1481,12 +1592,12 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
                 .register_effect_from_string(id, &d2d_reference::shader_effect_xml(n), Rc::new(move || Box::new(VertexEffectImpl { vs: vs.clone(), ps: ps.clone(), verts: verts.clone(), inputs: n, viewport: vp })))
                 .map_err(|e| format!("register vertex effect: {e:?}"))?;
         }
-        Op::RegisterGraphEffect { clsid, offset, border, bounds } => {
+        Op::RegisterGraphEffect { clsid, offset, border, bounds, passthrough } => {
             // A later `effect` op creates it by this CLSID and binds the input, reusing the arm above.
             let id = eff_guid(clsid);
-            let (off, bor, bnd) = (*offset, *border, *bounds);
+            let (off, bor, bnd, pt) = (*offset, *border, *bounds, *passthrough);
             factory
-                .register_effect_from_string(id, &d2d_reference::shader_effect_xml(1), Rc::new(move || Box::new(GraphEffectImpl { offset: off, border: bor, bounds: bnd })))
+                .register_effect_from_string(id, &d2d_reference::shader_effect_xml(1), Rc::new(move || Box::new(GraphEffectImpl { offset: off, border: bor, bounds: bnd, passthrough: pt })))
                 .map_err(|e| format!("register graph effect: {e:?}"))?;
         }
         Op::RegisterBlendEffect { clsid, desc, factor } => {
@@ -1524,7 +1635,7 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
                 _ => v,
             };
             let lut_data = data.chunks_exact(4).map(|c| [q(c[0]), q(c[1]), q(c[2]), q(c[3])]).collect();
-            let lut = dc.create_lookup_table3d(*extents, lut_data).map_err(|_| "lut3d rejected".to_string())?;
+            let lut = dc.create_lookup_table3d(*extents, lut_data, prec).map_err(|_| "lut3d rejected".to_string())?;
             eff.set_lookup_table(lut);
             r.effects.insert(id, eff);
         }
@@ -1741,6 +1852,16 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
                 return Err(format!("undefined resource {brush:?}"));
             }
         }
+        // ID2D1PrintControl::AddPage of a recorded list: our FixedPage markup, compared with the page native wrote
+        // into its XPS package (`compare_query`'s "print").
+        Op::Print { list, page, .. } => {
+            let l = r.lists.get(list.as_str()).ok_or_else(|| format!("undefined resource {list:?}"))?;
+            let got = match d2d::extras::xps::print_page(l, *page) {
+                Ok(fixed_page) => serde_json::json!({ "fixed_page": fixed_page }),
+                Err(hr) => serde_json::json!({ "page_hr": format!("0x{hr:08X}") }),
+            };
+            r.queries.push(QueryRec { op: i, kind: "print".into(), got });
+        }
         Op::CommandList { id, ops } => {
             // Record the nested ops into a command-list image, then seal it (matches the harness,
             // which SetTarget(list)s, replays the nested ops and Close()s). Resources the nested ops
@@ -1849,7 +1970,7 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
         }
         // Pure layout query: draws nothing (keeps a text_layout scene's pixels blank, matching the
         // oracle). The byte-exact layout check lives in tests/text_layout, which needs the VM fonts.
-        Op::TextLayout { text, font, size, max_width, max_height, weight, style, stretch, locale, measuring, brush, origin, align, para, wrap, reading, flow, trimming, features, inline_objects, ranges, line_spacing, .. } => {
+        Op::TextLayout { text, font, size, max_width, max_height, weight, style, stretch, locale, measuring, brush, origin, align, para, wrap, reading, flow, trimming, features, inline_objects, ranges, line_spacing, gdi_transform, .. } => {
             // CreateTextFormat comes first and rejects a fontSize not `> 0.0` with a per-op E_INVALIDARG,
             // as for Op::Text (r11 16515 op 19's −478); then CreateTextLayout rejects a max width/height
             // that is not `>= 0` (as dwrite-ffi's make_layout). A per-range `SetFontSize` runs the SAME
@@ -1931,7 +2052,7 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
             // This op is DrawTextLayout: the IDWriteTextLayout honours the format's alignment, wrap and
             // reading direction, so pass them through (layout_ex models horizontal + vertical alignment).
             let line_spacing = line_spacing.map_or((0, 0.0, 0.0), |[m, h, b]| (m as u8, h, b));
-            let fmt = TextFormat { em: *size, base_rtl: *reading & 1 == 1, align: *align as u8, wrap: *wrap as u8, para: *para as u8, flow: *flow as u8, line_spacing };
+            let fmt = TextFormat { em: *size, base_rtl: *reading & 1 == 1, align: *align as u8, wrap: *wrap as u8, para: *para as u8, flow: *flow as u8, line_spacing, tab: 0.0 };
             // DrawTextLayout = CreateTextLayout(max_width,max_height) + Draw(origin): the box size is
             // independent of the origin, so pass them separately (not packed into a rect, which cancels
             // the box extent in f32 when origin is non-finite — fuzz 18504's -inf origin). layout_ex
@@ -1977,7 +2098,7 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
                     if let Some(sz) = rg.size { k.4 = Some(sz); }
                 }
             }
-            let mut face_runs: Vec<(usize, usize, Vec<u8>, u32, Option<f32>, u32, Vec<(u32, f32)>)> = Vec::new();
+            let mut face_runs: Vec<(usize, usize, Vec<u8>, u32, Option<f32>, u32, Vec<(u32, f32)>, String)> = Vec::new();
             let mut p = 0u32;
             while p < u16len {
                 let mut q = p + 1;
@@ -1987,12 +2108,12 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
                     // A range whose family the cold collection lacks falls back to Segoe UI, as the base does.
                     if let Some((bytes, idx, sims)) = load_text_font_sims(&k.0, k.1, k.2, k.3) {
                         let (axes, _) = instance_axes(&bytes, idx, k.1, k.3);
-                        face_runs.push((utf16_to_byte(p), utf16_to_byte(q), bytes, idx, k.4, sims, axes));
+                        face_runs.push((utf16_to_byte(p), utf16_to_byte(q), bytes, idx, k.4, sims, axes, k.0.clone()));
                     }
                 }
                 p = q;
             }
-            let formats: Vec<d2d::text::FormatFace> = face_runs.iter().map(|(s, e, b, i, em, fs, ax)| (*s, *e, b.as_slice(), *i, *em, *fs, ax.as_slice())).collect();
+            let formats: Vec<d2d::text::FormatFace> = face_runs.iter().map(|(s, e, b, i, em, fs, ax, family)| (*s, *e, b.as_slice(), *i, *em, *fs, ax.as_slice(), family.as_str())).collect();
             // Per-range underline / strikethrough (item-3 slice C): effective bool at each UTF-16
             // position (base off, then each covering range in corpus order — a later SetUnderline(false)
             // clears an earlier true), grouped into byte ranges for the decoration rects.
@@ -2019,6 +2140,29 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
             };
             let underline = to_byte_ranges(&ul);
             let strikethrough = to_byte_ranges(&stk);
+            // Per-range drawing effects (SetDrawingEffect with a brush, last range wins): each run of positions under one
+            // effect becomes a byte range with that brush.
+            let mut fx: Vec<Option<usize>> = vec![None; u16len as usize];
+            for (k, rg) in ranges.iter().enumerate().filter(|(_, rg)| rg.brush.is_some()) {
+                let end = rg.position.saturating_add(rg.length).min(u16len);
+                for f in fx.iter_mut().take(end as usize).skip(rg.position.min(u16len) as usize) {
+                    *f = Some(k);
+                }
+            }
+            let mut effects: Vec<(usize, usize, d2d::text::TextBrush)> = Vec::new();
+            let mut p = 0usize;
+            while p < fx.len() {
+                let Some(k) = fx[p] else { p += 1; continue };
+                // An effect is its object: ranges setting the same brush make one stretch (r45 45465: an underline runs on
+                // across two ranges of one brush).
+                let q = (p..fx.len()).find(|&j| !fx[j].is_some_and(|kj| ranges[kj].brush == ranges[k].brush)).unwrap_or(fx.len());
+                let id = ranges[k].brush.as_deref().unwrap_or_default();
+                let b = if let Some(sb) = r.solids.get(id) { d2d::text::TextBrush::Solid(sb) }
+                    else if let Some(pb) = r.pbrushes.get(id) { d2d::text::TextBrush::Pixel(pb) }
+                    else { return Err(format!("undefined resource {id:?}")) };
+                effects.push((utf16_to_byte(p as u32), utf16_to_byte(q as u32), b));
+                p = q;
+            }
             // A fallback face takes the format at that character: a range's weight, style and stretch (and
             // family, for the own family's other faces).
             let load = |f: &str, b: usize, ch: char| {
@@ -2030,9 +2174,9 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
                 }
             };
             let ok = if let Some(b) = r.solids.get(bid.as_str()) {
-                dc.draw_text_fallback_box(text, &base_bytes, base_face, locale, &fmt, *measuring, o, *max_width, *max_height, b, &r.text_params, false, base_sims, &coords, &axes, &feats, trim, &inl, &formats, &underline, &strikethrough, Some(dc.get_dpi().0 / 96.0), load)
+                dc.draw_text_fallback_box(text, &base_bytes, base_face, locale, &fmt, *measuring, o, *max_width, *max_height, b, &r.text_params, false, base_sims, &coords, &axes, &feats, trim, &inl, &formats, &underline, &strikethrough, Some(dc.get_dpi().0 / 96.0), gdi_transform.filter(|_| matches!(*measuring, 1 | 2)), &effects, load)
             } else if let Some(pb) = r.pbrushes.get(bid.as_str()) {
-                dc.draw_text_fallback_box_brush(text, &base_bytes, base_face, locale, &fmt, *measuring, o, *max_width, *max_height, pb, &r.text_params, false, base_sims, &coords, &axes, &feats, trim, &inl, &formats, &underline, &strikethrough, Some(dc.get_dpi().0 / 96.0), load)
+                dc.draw_text_fallback_box_brush(text, &base_bytes, base_face, locale, &fmt, *measuring, o, *max_width, *max_height, pb, &r.text_params, false, base_sims, &coords, &axes, &feats, trim, &inl, &formats, &underline, &strikethrough, Some(dc.get_dpi().0 / 96.0), gdi_transform.filter(|_| matches!(*measuring, 1 | 2)), &effects, load)
             } else {
                 return Err(format!("undefined resource {bid:?}"));
             };
@@ -2072,7 +2216,11 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
                 return Ok(());
             }
             let measuring = if layout_overload { &0 } else { measuring };
-            let fmt = TextFormat { em: *size, base_rtl: false, align: 0, wrap: 0, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0) };
+            // The harness sets the scene's own rendering params for the draw, and its pinned ones after it.
+            if params.is_some() {
+                dc.note_text_rendering_params(true);
+            }
+            let fmt = TextFormat { em: *size, base_rtl: false, align: 0, wrap: 0, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0), tab: 0.0 };
             let enable_color = options.is_some_and(|o| o & 4 != 0); // D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
             // D2D1_DRAW_TEXT_OPTIONS_CLIP: native pushes an axis-aligned clip of the layout box (the
             // normalized rect) with the current antialias mode around the draw (DrawTextLayoutHelper).
@@ -2096,6 +2244,7 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
                 dc.pop_text_clip(layer);
             }
             if params.is_some() {
+                dc.note_text_rendering_params(true);
                 r.text_params = RenderingParams::default();
             }
             if !ok {
@@ -2106,19 +2255,33 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
             // d2d-ref draws the face GetFirstMatchingFont returns, with that face's own simulations; the
             // scene's `simulations` field never reaches the run.
             let (bytes, face, sims) = load_font_sims(font, *weight, *style, 5).ok_or("font file not available")?;
-            let (_, coords) = instance_axes(&bytes, face, *weight, 5);
-            let mut glyphs = resolve_glyphs(&bytes, text, *size, &coords).ok_or("glyph run font parse")?;
-            // d2d-ref takes the advances from GetDesignGlyphMetrics on that face, which for a bold simulation
-            // widens every inked glyph by round(upem/50) design units.
+            let (axes, coords) = instance_axes(&bytes, face, *weight, 5);
+            let coords_fixed = d2d::text::variations::normalized_from_dwrite_fixed(&bytes, face, &axes);
+            let mut glyphs = resolve_glyphs(&bytes, face, text, *size, &coords).ok_or("glyph run font parse")?;
+            // d2d-ref takes the advances from GetDesignGlyphMetrics on that face, whose bold simulation widens
+            // a glyph by round(upem/50) design units only when it has ink: the design-metrics adjust gates on
+            // positive ink width AND positive ink height, so an empty glyph — a space, or a colour glyph with no
+            // base outline — keeps its advance (GDI-compatible advances widen the space instead, but a run that
+            // carries advances draws them as passed).
+            // The widened advance is whole design units, scaled once as d2d-ref scales it (Tahoma 'B' bold at
+            // 162.6: (1207 + 41)·em/upem is an ulp past the two terms scaled apart, which moves the next glyph).
             if sims & 1 != 0 {
-                let f = FontRef::from_index(&bytes, 0).map_err(|_| "glyph run font parse")?;
+                let f = FontRef::from_index(&bytes, face).map_err(|_| "glyph run font parse")?;
                 let upem = f.metrics(Size::unscaled(), LocationRef::default()).units_per_em as f32;
                 let gm = f.glyph_metrics(Size::unscaled(), LocationRef::default());
-                for g in glyphs.iter_mut().filter(|g| gm.bounds(GlyphId::new(g.id as u32)).is_some()) {
-                    g.advance += (upem / 50.0).round() * *size / upem;
+                let adv = f.glyph_metrics(Size::unscaled(), LocationRef::new(&coords));
+                // A zero-advance glyph (a combining mark) keeps its zero advance: the adjust adds to an advance that is
+                // already nonzero (VM: Tahoma bold-simulated 'e' + U+0301 + space + 'a' under a skew, the 'a' one
+                // widening to the left otherwise).
+                for g in glyphs.iter_mut().filter(|g| gm.bounds(GlyphId::new(g.id as u32)).is_some_and(|b| b.x_max > b.x_min && b.y_max > b.y_min)) {
+                    let du = adv.advance_width(GlyphId::new(g.id as u32)).unwrap_or(0.0).round();
+                    if du != 0.0 {
+                        g.advance = (du + (upem / 50.0).round()) * *size / upem;
+                    }
                 }
             }
             dc.set_text_antialias_mode(*antialias);
+            dc.note_text_rendering_params(true);
             r.text_params = RenderingParams { rendering_mode: *rendering_mode, grid_fit: *grid_fit, ..Default::default() };
             let params = r.text_params;
             let run = TGlyphRun {
@@ -2135,6 +2298,7 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
                 no_snap: true,
                 simulations: sims,
                 coords: &coords,
+                coords_fixed: &coords_fixed,
             };
             let ok = if let Some(b) = r.solids.get(brush.as_str()) {
                 dc.draw_glyph_run(&run, b, &params)
@@ -2148,11 +2312,19 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
             }
         }
         // Colour fonts pt2: DrawPaintGlyphRun with the inline COLRv1 font (bypasses layout).
-        Op::ColorGlyphRun { font, text, em_size, baseline, palette, color, with_color_support: _ } => {
-            let glyphs = resolve_glyphs(font, text, *em_size, &[]).ok_or("colr font parse")?;
-            let b = dc.create_solid_color_brush(*color, Some(1.0));
+        Op::ColorGlyphRun { font, text, em_size, baseline, palette, color, with_color_support, brush, axes } => {
+            let tag = |t: &str| t.bytes().chain(std::iter::repeat(b' ')).take(4).enumerate().fold(0u32, |a, (i, b)| a | (b as u32) << (8 * i));
+            let packed: Vec<(u32, f32)> = axes.iter().map(|(t, v)| (tag(t), *v)).collect();
+            let coords = d2d::text::variations::normalized_from_dwrite(font, 0, &packed);
+            let coords_fixed = d2d::text::variations::normalized_from_dwrite_fixed(font, 0, &packed);
+            let glyphs = resolve_glyphs(font, 0, text, *em_size, &coords).ok_or("colr font parse")?;
+            let b = match brush.as_deref().and_then(|id| r.solids.get(id)) {
+                Some(b) => *b,
+                None => dc.create_solid_color_brush(*color, Some(1.0)),
+            };
+            let pb = brush.as_deref().and_then(|id| r.pbrushes.get(id));
             dc.set_text_antialias_mode(2); // grayscale
-            let params = r.text_params;
+            let params = RenderingParams { paint_only: !with_color_support, ..r.text_params };
             let run = TGlyphRun {
                 font_data: font,
                 face_index: 0,
@@ -2164,15 +2336,20 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
                 bidi_level: 0,
                 no_snap: false,
                 simulations: 0,
-                coords: &[],
+                coords: &coords,
+                coords_fixed: &coords_fixed,
             };
-            if !dc.draw_color_glyph_run(&run, &b, *palette, &params) {
+            let ok = match pb {
+                Some(pb) => dc.draw_color_glyph_run_with_brush(&run, pb, *palette, &params),
+                None => dc.draw_color_glyph_run(&run, &b, *palette, &params),
+            };
+            if !ok {
                 return Err("colour glyph run: unsupported paint type".into());
             }
         }
         // Colour bitmap glyphs: DrawColorBitmapGlyphRun with the inline CBDT/sbix font.
         Op::ColorBitmapGlyphRun { font, text, em_size, baseline, glyph_format } => {
-            let glyphs = resolve_glyphs(font, text, *em_size, &[]).ok_or("bitmap font parse")?;
+            let glyphs = resolve_glyphs(font, 0, text, *em_size, &[]).ok_or("bitmap font parse")?;
             let params = r.text_params;
             let run = TGlyphRun {
                 font_data: font,
@@ -2186,6 +2363,7 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
                 no_snap: true,
                 simulations: 0,
                 coords: &[],
+                coords_fixed: &[],
             };
             let formats = match glyph_format.as_str() {
                 "jpeg" => 0x20,
@@ -2199,7 +2377,7 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
         }
         // OT-SVG glyphs: DrawSvgGlyphRun with the inline `SVG ` font.
         Op::SvgGlyphRun { font, text, em_size, baseline, color } => {
-            let glyphs = resolve_glyphs(font, text, *em_size, &[]).ok_or("svg font parse")?;
+            let glyphs = resolve_glyphs(font, 0, text, *em_size, &[]).ok_or("svg font parse")?;
             let params = r.text_params;
             let run = TGlyphRun {
                 font_data: font,
@@ -2213,6 +2391,7 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
                 no_snap: true,
                 simulations: 0,
                 coords: &[],
+                coords_fixed: &[],
             };
             if !dc.draw_svg_glyph_run(&run, *color, &params) {
                 return Err("svg glyph run: unsupported".into());
@@ -2221,7 +2400,7 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
         // GetColorBitmapGlyphImage per glyph, then draw the returned image under its glyph transform —
         // the single-glyph image form of ColorBitmapGlyphRun (must match it for s=1).
         Op::ColorBitmapGlyphImage { font, text, em_size, baseline, glyph_format } => {
-            let glyphs = resolve_glyphs(font, text, *em_size, &[]).ok_or("bitmap font parse")?;
+            let glyphs = resolve_glyphs(font, 0, text, *em_size, &[]).ok_or("bitmap font parse")?;
             let dpi = dc.get_dpi();
             let mut pen_x = baseline[0];
             for g in &glyphs {
@@ -2240,7 +2419,7 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
         // GetSvgGlyphImage: record the SVG glyph run into a command list, then DrawImage it — the
         // command-list form of SvgGlyphRun (must match it).
         Op::SvgGlyphImage { font, text, em_size, baseline, color } => {
-            let glyphs = resolve_glyphs(font, text, *em_size, &[]).ok_or("svg font parse")?;
+            let glyphs = resolve_glyphs(font, 0, text, *em_size, &[]).ok_or("svg font parse")?;
             let params = r.text_params;
             let run = TGlyphRun {
                 font_data: font,
@@ -2254,6 +2433,7 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
                 no_snap: true,
                 simulations: 0,
                 coords: &[],
+                coords_fixed: &[],
             };
             let list = dc.create_command_list();
             dc.record_into(&list);
@@ -2268,7 +2448,7 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
         Op::TextMetrics { text, font, size } => {
             let (bytes, face) = load_font(font, 400, 0, 5).ok_or("font file not available")?;
             let f = ShapeFont::from_bytes(bytes, face).ok_or("font parse")?;
-            let fmt = TextFormat { em: *size, base_rtl: false, align: 0, wrap: 0, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0) };
+            let fmt = TextFormat { em: *size, base_rtl: false, align: 0, wrap: 0, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0), tab: 0.0 };
             let m = d2d::text::layout::layout(&f, &fmt, text, f32::MAX, f32::MAX).metrics;
             r.queries.push(QueryRec {
                 op: i,
@@ -2279,9 +2459,11 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
         // --- ffirects (this agent): bounds / rect-mapping / copy ---
         Op::GlyphBounds { text, font, size, weight, style, baseline, antialias, measuring, rendering_mode, grid_fit } => {
             let (bytes, face) = load_font(font, *weight, *style, 5).ok_or("font file not available")?;
-            let (_, coords) = instance_axes(&bytes, face, *weight, 5);
-            let glyphs = resolve_glyphs(&bytes, text, *size, &coords).ok_or("glyph run font parse")?;
+            let (axes, coords) = instance_axes(&bytes, face, *weight, 5);
+            let coords_fixed = d2d::text::variations::normalized_from_dwrite_fixed(&bytes, face, &axes);
+            let glyphs = resolve_glyphs(&bytes, face, text, *size, &coords).ok_or("glyph run font parse")?;
             dc.set_text_antialias_mode(*antialias);
+            dc.note_text_rendering_params(true);
             r.text_params = RenderingParams { rendering_mode: *rendering_mode, grid_fit: *grid_fit, ..Default::default() };
             let params = r.text_params;
             let run = TGlyphRun {
@@ -2296,13 +2478,29 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
                 no_snap: false,
                 simulations: 0,
                 coords: &coords,
+                coords_fixed: &coords_fixed,
             };
             let b = dc.glyph_run_world_bounds(&run, &params);
             r.queries.push(QueryRec { op: i, kind: "glyph_bounds".into(), got: serde_json::json!(b) });
         }
         Op::ImageBounds { image, world } => {
             let dip = image_bounds_dip(r, image)?;
-            let b = if *world { dc.image_world_bounds(dip) } else { dc.image_local_bounds(dip) };
+            // An effect's local bounds are its output's px rect in DIPs.
+            let px_dips = |b: [f32; 4]| {
+                let (x, y) = if dc.get_unit_mode() == 0 { (96.0 / dc.get_dpi().0, 96.0 / dc.get_dpi().1) } else { (1.0, 1.0) };
+                [b[0] * x, b[1] * y, b[2] * x, b[3] * y]
+            };
+            // A bitmap's local bounds are its DIP size as it is (VM: a 16x11 bitmap at 120 dpi reads 16 by 11).
+            let bitmap = r.bitmaps.contains_key(image.as_str()) || r.image_sources.contains_key(image.as_str());
+            let b = if *world {
+                dc.image_world_bounds(dip)
+            } else if r.effects.contains_key(image.as_str()) {
+                px_dips(dip)
+            } else if bitmap && dc.get_unit_mode() == 0 {
+                dip
+            } else {
+                dc.image_local_bounds(dip)
+            };
             if std::env::var_os("D2D_PRINT_QUERIES").is_some() { println!("QUERY {i} image_bounds {b:?}"); }
             r.queries.push(QueryRec { op: i, kind: "image_bounds".into(), got: serde_json::json!(b) });
         }
@@ -2461,9 +2659,48 @@ fn exec_op<'s>(dc: &mut DeviceContext, factory: &Factory, i: usize, op: &'s Op, 
             let b = mf.bounds();
             dc.draw_gdi_metafile(&mf, b, None);
         }
+        // An app's own font (an in-memory file, or a custom loader's and collection's): drawn as DrawGlyphRun draws it,
+        // grayscale at the face's design advances, through the in-process rasterizer app fonts take. The loaders' getters
+        // and the unpacked WOFF/WOFF2 face are the dwrite-ffi decisive run's to verify, as the other DirectWrite getters.
+        Op::InMemoryFontRun { font, text, em_size, baseline, color } | Op::CustomFontRun { font, text, em_size, baseline, color } => {
+            let bytes = font_file(font).ok_or("font file not available")?;
+            let glyphs = resolve_glyphs(&bytes, 0, text, *em_size, &[]).ok_or("font parse")?;
+            let b = dc.create_solid_color_brush(*color, Some(1.0));
+            dc.set_text_antialias_mode(2);
+            let params = RenderingParams { rasterizer: d2d::text::hinting::Rasterizer::DirectWrite, ..r.text_params };
+            let run = TGlyphRun {
+                font_data: &bytes,
+                face_index: 0,
+                em_size: *em_size,
+                glyphs: &glyphs,
+                baseline_origin: *baseline,
+                measuring_mode: 0,
+                is_sideways: false,
+                bidi_level: 0,
+                no_snap: true,
+                simulations: 0,
+                coords: &[],
+                coords_fixed: &[],
+            };
+            if !dc.draw_glyph_run(&run, &b, &params) {
+                return Err("glyph run rendering path not implemented".into());
+            }
+        }
+        Op::UnpackFontFileTest { .. } => {}
         _ => return Err("op not implemented".into()),
     }
     Ok(())
+}
+
+/// A font file by name: from the fonts directory, or wasm's embedded set.
+#[cfg(not(target_arch = "wasm32"))]
+fn font_file(name: &str) -> Option<Vec<u8>> {
+    std::fs::read(fonts_dir()?.join(name)).ok()
+}
+#[cfg(target_arch = "wasm32")]
+fn font_file(name: &str) -> Option<Vec<u8>> {
+    const FONTS: &[(&str, &[u8])] = include!("embed/fonts.rs");
+    FONTS.iter().find(|(n, _)| *n == name).map(|&(_, b)| b.to_vec())
 }
 
 /// Drive the scene through the public API the way the harness drives native: BeginDraw, an implicit
@@ -2557,9 +2794,95 @@ fn qf32x4(v: &serde_json::Value) -> [f32; 4] {
     core::array::from_fn(|k| qf32(&v[k]))
 }
 
+/// `s` with every GUID (8-4-4-4-12 hex digits) zeroed: native names an XPS part by a fresh random one.
+fn guid_free(s: &str) -> String {
+    let b = s.as_bytes();
+    let groups = [8usize, 4, 4, 4, 12];
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        let mut j = i;
+        let ok = groups.iter().enumerate().all(|(k, &n)| {
+            let run = b.get(j..j + n).is_some_and(|r| r.iter().all(u8::is_ascii_hexdigit));
+            j += n;
+            let dash = k == 4 || b.get(j) == Some(&b'-');
+            if k < 4 { j += 1; }
+            run && dash
+        });
+        if ok && (i == 0 || !b[i - 1].is_ascii_hexdigit()) {
+            out += "00000000-0000-0000-0000-000000000000";
+            i = j;
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Standard base64 decode (an oracle's captured XPS package).
+fn b64_decode(s: &str) -> Vec<u8> {
+    let val = |c: u8| match c { b'A'..=b'Z' => c - b'A', b'a'..=b'z' => c - b'a' + 26, b'0'..=b'9' => c - b'0' + 52, b'+' => 62, b'/' => 63, _ => 0 } as u32;
+    let b: Vec<u8> = s.bytes().filter(|c| *c != b'=' && !c.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(b.len() * 3 / 4);
+    for c in b.chunks(4) {
+        let n = c.iter().enumerate().fold(0u32, |n, (k, &ch)| n | val(ch) << (18 - 6 * k));
+        out.push((n >> 16) as u8);
+        if c.len() > 2 { out.push((n >> 8) as u8); }
+        if c.len() > 3 { out.push(n as u8); }
+    }
+    out
+}
+
+/// The first part of the zip (OPC) package `zip` whose name ends with `suffix`, inflated, as text.
+fn xps_part(zip: &[u8], suffix: &str) -> Option<String> {
+    use std::io::Read;
+    let u16_at = |o: usize| zip.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let u32_at = |o: usize| zip.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    // The end-of-central-directory record, then each central entry.
+    let eocd = (0..zip.len().saturating_sub(21)).rev().find(|&o| u32_at(o) == Some(0x0605_4b50))?;
+    let (count, mut at) = (u16_at(eocd + 10)?, u32_at(eocd + 16)?);
+    for _ in 0..count {
+        let (method, csize) = (u16_at(at + 10)?, u32_at(at + 20)?);
+        let (nlen, xlen, clen, local) = (u16_at(at + 28)?, u16_at(at + 30)?, u16_at(at + 32)?, u32_at(at + 42)?);
+        let name = std::str::from_utf8(zip.get(at + 46..at + 46 + nlen)?).ok()?;
+        if name.ends_with(suffix) {
+            let data = local + 30 + u16_at(local + 26)? + u16_at(local + 28)?;
+            let raw = zip.get(data..data + csize)?;
+            let mut text = String::new();
+            if method == 8 { flate2::read::DeflateDecoder::new(raw).read_to_string(&mut text).ok()?; } else { text = String::from_utf8(raw.to_vec()).ok()?; }
+            return Some(text);
+        }
+        at += 46 + nlen + xlen + clen;
+    }
+    None
+}
+
 fn compare_query(q: &QueryRec, want: &serde_json::Value) -> Option<String> {
     let ulps = |a: f32, b: f32| (a.to_bits() as i64 - b.to_bits() as i64).abs();
     match q.kind.as_str() {
+        // The FixedPage part of native's XPS package (base64 zip) against ours, as text.
+        "print" => {
+            // A page native's AddPage fails matches only when ours fails it with the same HRESULT.
+            let want_hr = want.get("page_hr").and_then(|v| v.as_str()).unwrap_or("S_OK");
+            let got_hr = q.got.get("page_hr").and_then(|v| v.as_str()).unwrap_or("S_OK");
+            if want_hr != "S_OK" || got_hr != "S_OK" {
+                return (want_hr != got_hr).then(|| format!("print: AddPage got {got_hr} want {want_hr}"));
+            }
+            let want_page = want.get("xps").and_then(|x| x.as_str()).and_then(|b| xps_part(&b64_decode(b), ".fpage"));
+            let got = q.got.get("fixed_page").and_then(|v| v.as_str()).unwrap_or("");
+            match want_page {
+                None => Some("print: no FixedPage in native's package".into()),
+                Some(w) if guid_free(&w) == guid_free(got) => None,
+                Some(w) => {
+                    let (w, got) = (guid_free(&w), guid_free(got));
+                    let got = got.as_str();
+                    let at = w.bytes().zip(got.bytes()).position(|(a, b)| a != b).unwrap_or(w.len().min(got.len()));
+                    let lo = at.saturating_sub(40);
+                    Some(format!("print FixedPage differs at byte {at}: got …{}… want …{}…", &got[lo.min(got.len())..(at + 60).min(got.len())], &w[lo.min(w.len())..(at + 60).min(w.len())]))
+                }
+            }
+        }
         "length" | "max_scale" => {
             let (g, w) = (qf32(&q.got), qf32(want));
             (g.to_bits() != w.to_bits()).then(|| format!("{} got {g} want {w}", q.kind))
@@ -2767,9 +3090,13 @@ fn compare(run: &Run, oracle: &Oracle, width: u32, bgra: &[u8]) -> Result<(), St
             run.end.hr, run.end.tag1, run.end.tag2, oracle.end_draw.hr, oracle.end_draw.tag1, oracle.end_draw.tag2
         ));
     }
+    // A query inside a list numbers its op within the list, so its index can repeat a top-level op's (r47 47851: an outline
+    // query at the page list's op 3 beside the print at op 3): the oracle's query is the one of the same op and kind.
     let by_op: HashMap<usize, &OracleQuery> = oracle.queries.iter().map(|q| (q.op, q)).collect();
+    let by_op_kind: HashMap<(usize, &str), &OracleQuery> = oracle.queries.iter().map(|q| ((q.op, q.kind.as_str()), q)).collect();
     for q in &run.queries {
-        let want = by_op.get(&q.op).ok_or_else(|| format!("op {}: query result missing from oracle", q.op))?;
+        let want = by_op_kind.get(&(q.op, q.kind.as_str())).or_else(|| by_op.get(&q.op))
+            .ok_or_else(|| format!("op {}: query result missing from oracle", q.op))?;
         if let Some(diff) = compare_query(q, &want.result) {
             return Err(format!("op {}: {diff}", q.op));
         }
@@ -3604,6 +3931,8 @@ fn fuzz_diff() {
             skips += 1;
             continue;
         };
+        let mut scene = scene;
+        if let Some(k) = std::env::var("FUZZ_TRUNC").ok().and_then(|s| s.parse::<usize>().ok()) { scene.ops.truncate(k); }
         let w = scene.size[0];
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -3654,13 +3983,17 @@ fn fuzz_diff() {
                 }
                 if npx > 0 { println!("FTOTAL {seed} {npx} {maxd}"); diffs.push(seed); } else { ok += 1; }
             }
-            Ok(run) => match compare(&run, &oracle, w, &bgra) {
+            Ok(run) => {
+                if let Some(dd) = std::env::var_os("FUZZ_DUMP") {
+                    let _ = std::fs::write(std::path::Path::new(&dd).join(format!("our-{seed:010}.bgra")), &run.pixels);
+                }
+                match compare(&run, &oracle, w, &bgra) {
                 Ok(()) => ok += 1,
                 Err(d) => {
                     println!("FDIFF {seed}: {d}");
                     diffs.push(seed);
                 }
-            },
+            }},
             Err(e) if hash => {
                 // A drive error is part of the output too: a base and candidate must fail identically.
                 println!("FHASH {seed} err:{e}");
@@ -4060,7 +4393,8 @@ fn font_map_matches_matcher() {
     let mut bad = Vec::new();
     let fams = ["Arial", "Consolas", "Segoe UI", "Times New Roman", "Calibri", "Cambria", "Comic Sans MS", "Courier New",
         "Georgia", "Lucida Console", "Palatino Linotype", "Segoe UI Emoji", "Tahoma", "Trebuchet MS", "Verdana", "Bahnschrift", "Impact",
-        "Segoe UI Symbol", "Yu Gothic UI", "Malgun Gothic", "Leelawadee UI", "Nirmala UI"];
+        "Segoe UI Symbol", "Yu Gothic UI", "Malgun Gothic", "Leelawadee UI", "Nirmala UI", "Ebrima", "Mongolian Baiti",
+        "Segoe UI Historic", "Microsoft YaHei UI", "Microsoft JhengHei UI", "Yu Gothic"];
     // The whole directory, and the eight-face set the r3-r22 cold captures built (`cold_faces`).
     let cold8: Vec<String> = ["arial", "arialbd", "consola", "consolab", "segoeui", "segoeuib", "times", "timesbd"].map(|f| format!("{f}.ttf")).into();
     for cold in [None, Some(&cold8[..])] {

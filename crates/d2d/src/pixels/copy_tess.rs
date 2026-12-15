@@ -5,7 +5,7 @@
 //! strip whose coverage attribute ramps **linearly in x** across a fringe of half-width
 //! `dL = |dx/dy|·0.5 + 0.5` device px along each slanted edge (0→1 left fringe, 1 interior, 1→0 right
 //! fringe). We feed those triangles through the byte-exact mesh coverage path
-//! ([`crate::warp::fill_triangle_cov`]: snap 1/256, the triangle-attribute plane, fused-FMA eval, MAX
+//! ([`crate::warp::fill_triangle_cov`]: snap 1/256, the triangle-attribute plane, the mask kernel's eval, MAX
 //! accumulate), so there is no new GPU emulation — the GPU's attribute interpolation IS that path.
 //!
 //! This is one faithful `RasterizeEdges` active-edge-list walk (transliterated from the MIT WPF source
@@ -373,15 +373,50 @@ impl Cov {
         lerp8(dst, src, self.c8())
     }
 
-    /// MIN of an opaque source: the source over white by the unquantised coverage, rounded once, then
-    /// the minimum with the target (VM primitive-blend probes: MIN of an opaque brush fills geometry
-    /// through this walk, not the 8×8 area).
+    /// A COPY walk inside a layer pushed with IGNORE_ALPHA: the pixel shader outputs the unquantised source (0..1)
+    /// times the coverage with the coverage as alpha, which the output merger blends ONE / INV_SRC_ALPHA in WARP's
+    /// fused high-byte form: the source rounded to a byte and shifted up, the target times the inverse 8-bit alpha
+    /// rounded as `x + (x >> 8) + 128`, summed in saturating 16-bit lanes (the VM JIT of such a draw's kernel).
+    pub(crate) fn lerp_ignore_alpha(&self, dst: [u8; 4], src: [f32; 4]) -> [u8; 4] {
+        let c = match *self {
+            Cov::Area(n) => n.min(64) as f32 / 64.0,
+            Cov::Trapezoid(c) => c.clamp(0.0, 1.0),
+        };
+        let inv = (255 - self.c8()) as u32;
+        core::array::from_fn(|k| {
+            let s = ((src[k] * c).clamp(0.0, 1.0) * 255.0).round_ties_even() as u32;
+            let x = dst[k] as u32 * inv;
+            let t = (x + (x >> 8)).min(65535);
+            let t = (t + (s << 8)).min(65535);
+            ((t + 128).min(65535) >> 8) as u8
+        })
+    }
+
+    /// The coverage as a fraction of the pixel.
+    pub(crate) fn unit(&self) -> f32 {
+        match *self {
+            Cov::Area(n) => n.min(64) as f32 / 64.0,
+            Cov::Trapezoid(c) => c.clamp(0.0, 1.0),
+        }
+    }
+
+    /// [`Self::min_white`] of a float source (0..=255) that is not quantised first.
+    pub(crate) fn min_white_f(&self, dst: [u8; 4], src: [f32; 4]) -> [u8; 4] {
+        let c = match *self {
+            Cov::Area(n) => n.min(64) as f32 / 64.0,
+            Cov::Trapezoid(c) => c.clamp(0.0, 1.0),
+        };
+        core::array::from_fn(|k| ((src[k] * c + 255.0 - src[3] * c).round_ties_even().clamp(0.0, 255.0) as u8).min(dst[k]))
+    }
+
+    /// MIN: the source over white by the unquantised coverage, rounded once, then the minimum with the target
+    /// (VM primitive-blend probes; d2d1 fills geometry under MIN through this walk, not WARP's tessellator).
     pub(crate) fn min_white(&self, dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
         let c = match *self {
             Cov::Area(n) => n.min(64) as f32 / 64.0,
             Cov::Trapezoid(c) => c.clamp(0.0, 1.0),
         };
-        core::array::from_fn(|k| ((src[k] as f32 * c + 255.0 - 255.0 * c).round_ties_even().clamp(0.0, 255.0) as u8).min(dst[k]))
+        core::array::from_fn(|k| ((src[k] as f32 * c + 255.0 - src[3] as f32 * c).round_ties_even().clamp(0.0, 255.0) as u8).min(dst[k]))
     }
 }
 
@@ -460,6 +495,23 @@ pub(crate) fn fill_copy_in(
     alternate: bool,
     w: usize,
     h: usize,
+    geometry: bool,
+    clip: [i32; 4],
+    emit: impl FnMut(usize, usize, Cov, Tri),
+) {
+    fill_copy_vp(polys, alternate, w, h, [w, h], geometry, clip, emit)
+}
+
+/// [`fill_copy_in`] drawn through a viewport `vp` larger than the `w`×`h` surface it writes, as the ink mask's
+/// walk is drawn into its 512² atlas under a scissor at the tile: the trapezoid triangles are frustum-clipped and
+/// placed against `vp`, not the tile.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fill_copy_vp(
+    polys: &[&[[f32; 2]]],
+    alternate: bool,
+    w: usize,
+    h: usize,
+    vp: [usize; 2],
     geometry: bool,
     clip: [i32; 4],
     mut emit: impl FnMut(usize, usize, Cov, Tri),
@@ -560,7 +612,7 @@ pub(crate) fn fill_copy_in(
                         er.step(next - cur);
                         (el.rail(), er.rail())
                     };
-                    emit_trapezoid(yt, yb, lt, lb, l.delta(), rt, rb, r.delta(), w, h, &mut band, &mut band_tri);
+                    emit_trapezoid(yt, yb, lt, lb, l.delta(), rt, rb, r.delta(), w, h, vp, &mut band, &mut band_tri);
                 }
                 for row in r0..r1 {
                     for x in 0..w {
@@ -609,7 +661,7 @@ fn emit_trapezoid(
     yt: f32, yb: f32,
     xl_t: f32, xl_b: f32, dl: f32,
     xr_t: f32, xr_b: f32, dr: f32,
-    w: usize, h: usize, mask: &mut [f32], owner: &mut [Tri],
+    w: usize, h: usize, vp: [usize; 2], mask: &mut [f32], owner: &mut [Tri],
 ) {
     // A coverage quad (corners top-left, bottom-left, top-right, bottom-right) as two triangles. Each pixel
     // keeps the higher coverage and the triangle it came from, in native's strip order [tl, tr, bl],
@@ -623,7 +675,10 @@ fn emit_trapezoid(
             // to the viewport, fanning the clipped polygon before its plane fit: a band running past the
             // target bottom tilts the plane of the triangle cut there (r8 9705's COPY layer pop).
             let ord: [usize; 3] = core::array::from_fn(|k| (0..3).find(|&j| pos[j] == tri[k]).unwrap_or(k));
-            crate::warp::visit_triangle_brush_cov(w, h, tri, ord.map(|j| cov[j]), true, crate::warp::Cull::None, |x, y, v| {
+            crate::warp::visit_triangle_brush_cov(vp[0], vp[1], tri, ord.map(|j| cov[j]), true, crate::warp::Cull::None, |x, y, v| {
+                if x >= w || y >= h {
+                    return;
+                }
                 let i = y * w + x;
                 if v > mask[i] {
                     mask[i] = v;

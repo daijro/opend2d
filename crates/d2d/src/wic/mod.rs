@@ -18,8 +18,7 @@ mod xmp;
 pub use xmp::xmp_packet;
 mod jpeg_encode;
 mod jxr;
-// WIC JPEG-XR *encoder*, native-only: drives the vendored patched jpegxr-pure-rs.
-#[cfg(not(target_arch = "wasm32"))]
+// WIC JPEG-XR *encoder*: drives the vendored patched jpegxr-pure-rs, in memory on every target.
 mod jxr_encode;
 mod png_decode;
 pub mod color_transform;
@@ -33,7 +32,6 @@ pub use dds::{decode_dds, DdsFormat, DdsFrame};
 pub use jpeg::{decode_jpeg, decode_jpeg_scaled, jpeg_closest_scale};
 pub use jpeg_encode::{encode_jpeg, Subsampling};
 pub use jxr::{decode_jxr, JxrImage};
-#[cfg(not(target_arch = "wasm32"))]
 pub use jxr_encode::{encode_jxr, JxrEncodeOptions};
 pub use png_decode::{decode_png, png_icc_profile};
 

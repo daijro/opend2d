@@ -68,6 +68,13 @@ pub(super) fn emit(font:&FontRef<'_>,em:f32,ids:&[u16],advances:Option<&[f32]>,o
     let outlines=font.outline_glyphs();
     let (ascent,descent)=font.os2().map(|t|(t.s_typo_ascender() as f32,t.s_typo_descender() as f32)).unwrap_or((metrics.ascent,metrics.descent));
     let bold = sims & (windows::Win32::Graphics::DirectWrite::DWRITE_FONT_SIMULATIONS_BOLD.0 as u16) != 0;
+    // The oblique simulation slants the (emboldened) design outline, each point's 16.16 shear product rounded on its own,
+    // as the core's large-glyph outline does (VM GetGlyphRunOutline of Impact 'H' at em 2048, oblique and bold + oblique,
+    // and Arial 'H' oblique: every point exact). A sideways run keeps its upright outline.
+    // ponytail: the sideways oblique is not captured; slant it when a capture shows how.
+    let oblique = !sideways && sims & (windows::Win32::Graphics::DirectWrite::DWRITE_FONT_SIMULATIONS_OBLIQUE.0 as u16) != 0;
+    // The outline hinted at ppem = upem, as DirectWrite returns it (`d2d::text::outline_hinter`).
+    let hinter=d2d::text::outline_hinter(font,&[]);
     let mut pen_x=0.0;
     unsafe { sink.SetFillMode(D2D1_FILL_MODE_WINDING); }
     for (i,&id) in ids.iter().enumerate() {
@@ -77,13 +84,17 @@ pub(super) fn emit(font:&FontRef<'_>,em:f32,ids:&[u16],advances:Option<&[f32]>,o
         let offset=offsets.map(|o|o[i]).unwrap_or_default();
         let x=if rtl { -pen_x-nominal-offset.advanceOffset } else { pen_x+offset.advanceOffset };
         let origin=if sideways { [x+ascent*scale,aw*scale*0.5-offset.ascenderOffset] } else { [x,0.0-offset.ascenderOffset] };
+        let pts=hinter.as_ref().and_then(|h|d2d::text::raster::outline_points_fu(h,gid));
         if let Some(glyph)=outlines.get(gid) {
-            if bold {
-                let mut p=Pen { sink,scale,origin,sideways,current:Vector2::default() };
-                embold::draw_bold(&glyph, upm, &mut p).map_err(|_|windows_core::Error::from(super::E_INVALIDARG))?;
+            let mut p=Pen { sink,scale,origin,sideways,current:Vector2::default() };
+            let raw=pts.or_else(||(bold || oblique).then(||d2d::text::raster::glyf_points_fu(font,gid)).flatten());
+            if let Some(raw)=raw {
+                embold::draw_points(&raw, bold.then(||embold::strength(upm)), oblique, &mut p);
             } else {
-                let mut p=Pen { sink,scale,origin,sideways,current:Vector2::default() };
-                glyph.draw(DrawSettings::unhinted(Size::unscaled(),LocationRef::default()),&mut p).map_err(|_|windows_core::Error::from(super::E_INVALIDARG))?;
+                let k=if oblique { d2d::text::raster::OBLIQUE_SHEAR as f32 } else { 0.0 };
+                let mut sheared=embold::Shear { inner:&mut p, k };
+                let r=if bold { embold::draw_bold(&glyph, upm, None, &mut sheared) } else { glyph.draw(DrawSettings::unhinted(Size::unscaled(),LocationRef::default()),&mut sheared).map(|_|()) };
+                r.map_err(|_|windows_core::Error::from(super::E_INVALIDARG))?;
             }
         }
         pen_x+=advances.map(|a|a[i]).unwrap_or(nominal);

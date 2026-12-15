@@ -988,7 +988,9 @@ mod tests {
 
     // `tanf` is the ucrtbase port; this is the accuracy sanity
     // check — full bit-exact verification over all 2³² inputs belongs in a trig-verify-style harness.
+    // 0.785_398_1 is the f32 just below π/4, not FRAC_PI_4 itself.
     #[test]
+    #[allow(clippy::approx_constant)]
     fn tan_accurate() {
         assert_eq!(tanf(0.0), 0.0);
         // Sweep the open interval between the ±π/2 poles, plus larger angles in other quadrants.

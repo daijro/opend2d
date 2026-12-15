@@ -24,6 +24,9 @@ struct Opp {
     glyph: usize,
     /// The UTF-16 position of the glyph's cluster: its place in the line's logical order.
     unit: u32,
+    /// The glyph's place within its cluster when the cluster's glyphs take opportunities of their own ([`glyph_sub`]),
+    /// else 0: the order within a cluster.
+    sub: usize,
     /// `expansionMaximum`, the per-edge cap.
     per_edge: f32,
     /// `compressionMaximum`, the per-edge cap when the line is too long.
@@ -32,6 +35,8 @@ struct Opp {
     trail: bool,
     priority: u8,
     residual: bool,
+    /// `expansionMinimum`: an adjustment smaller than this is dropped (a kashida needs room for one tatweel).
+    min: f32,
 }
 
 impl Opp {
@@ -48,13 +53,19 @@ static SCRIPT_FLAGS: &[([u8; 4], u8)] = &[(*b"Zzzz", 0), (*b"Zyyy", 6), (*b"Zinh
 
 /// The script properties flags of `ch`'s own script: native looks a letter up by its character alone, so a
 /// Common character (a digit, an emoji) is Common's and an Inherited one (a variation selector) Inherited's,
-/// whatever its run (r25 30422: a VS16 cluster on its own keeps its width on a compressed line).
-// ponytail: native also files two character classes (property values 13 and 23 of one UCD property) under
-// Common whatever their script; find which property that is when a scene puts such a character on a
-// justified line.
+/// whatever its run (r25 30422: a VS16 cluster on its own keeps its width on a compressed line). A decimal
+/// digit or currency sign is Common's whatever its script, and the tatweel takes no letter opportunity (VM:
+/// Arabic, Extended Arabic, Devanagari, Bengali, Gurmukhi, N'Ko, Mongolian and Thai digits, '؋', '﷼', '৲' and
+/// '৳' compress by em/32 and expand by em/8 per edge as '5' does; '٪', '؉', '؆', '۞', '৴', '᠆' and 'ـ' keep their
+/// width).
 fn script_flags(ch: char) -> u8 {
+    use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
     use unicode_script::UnicodeScript;
-    let code = ch.script().short_name().as_bytes();
+    let code: &[u8] = match ch.general_category() {
+        GeneralCategory::DecimalNumber | GeneralCategory::CurrencySymbol => b"Zyyy",
+        _ if ch == '\u{640}' => b"Arab",
+        _ => ch.script().short_name().as_bytes(),
+    };
     SCRIPT_FLAGS.iter().find(|(iso, _)| iso.as_slice() == code).map_or(6, |&(_, f)| f)
 }
 
@@ -62,6 +73,27 @@ fn script_flags(ch: char) -> u8 {
 /// via the cluster map; assumes BMP text (1 unit per char), which holds for the scenes here.
 fn blank_glyphs(run: &GlyphRun) -> Vec<bool> {
     glyph_chars(run).iter().map(|c| c.is_some_and(char::is_whitespace)).collect()
+}
+
+/// A Khmer cluster's spacing glyphs each take an opportunity of their own, ordered within the cluster: a later glyph's
+/// place in it, `None` for a glyph that takes none (VM r45 45291: in 'មែ' the pre-base vowel takes both edges and the
+/// consonant after it its leading edge; r44 44402: a dotted circle and its vowel sign alike).
+fn glyph_sub(run: &GlyphRun, g: usize) -> Option<usize> {
+    let start = run.clusters.iter().map(|&c| c as usize).filter(|&c| c <= g).max().unwrap_or(0);
+    if start == g {
+        return Some(0);
+    }
+    (khmer_cluster(run, g) && run.advances[g] != 0.0).then_some(g - start)
+}
+
+/// Whether glyph `g`'s cluster starts with a Khmer character.
+fn khmer_cluster(run: &GlyphRun, g: usize) -> bool {
+    let start = run.clusters.iter().map(|&c| c as usize).filter(|&c| c <= g).max().unwrap_or(0);
+    run.clusters
+        .iter()
+        .position(|&c| c as usize == start)
+        .and_then(|u| char::decode_utf16(run.text.encode_utf16().skip(u)).next()?.ok())
+        .is_some_and(|ch| unicode_script::UnicodeScript::script(&ch) == unicode_script::Script::Khmer)
 }
 
 /// The UTF-16 text position of the cluster holding glyph `g`: the first unit whose cluster starts at or before it.
@@ -92,20 +124,51 @@ fn glyph_chars(run: &GlyphRun) -> Vec<Option<char>> {
 /// (the caller's trimmed or non-justified last line). Returns the new `(visible_width, right_edge_including_trailing)`
 /// when it justified, so the caller can keep its metrics, else `None`.
 /// `space_em(text_pos)` is the design advance of the space glyph, in ems, of the face a run at `text_pos` uses.
-pub fn justify_line(runs: &mut [Run], visible_runs: usize, align: u8, skip: bool, layout_width: f32, gdi_ppd: Option<f32>, space_em: &dyn Fn(u32) -> f32) -> Option<(f32, f32)> {
+/// `kashida(text_pos)` is that face's tatweel glyph and its design advance in ems, when it has one.
+#[allow(clippy::too_many_arguments)]
+pub fn justify_line(all: &mut [Run], visible_runs: usize, objects: &[(u32, String, f32, bool)], align: u8, skip: bool, layout_width: f32, gdi_ppd: Option<f32>, vertical: bool, space_em: &dyn Fn(u32) -> f32, kashida: &dyn Fn(u32) -> Option<(u16, f32)>, joining_context: Option<&dyn Fn(u32) -> (u32, u8)>) -> Option<(f32, f32)> {
     if align != 3 || skip {
         return None;
     }
-    let visible_glyph_runs = runs[..visible_runs.min(runs.len())].iter().filter(|r| matches!(r, Run::Glyph(_))).count();
-    // ponytail: inline objects are left out of justification (no scene puts one on a justified
-    // line); read native's handling when one does.
-    let mut runs: Vec<&mut GlyphRun> = runs
-        .iter_mut()
-        .filter_map(|r| match r {
-            Run::Glyph(g) => Some(g),
-            Run::Inline(_) => None,
+    // An inline object on the line justifies as the character it stands for, a one-glyph run of its width at the em
+    // there (`objects`, in the line's object order: UTF-16 start, text, em, right-to-left): it takes that character's
+    // opportunities and counts in the line's natural width and its ends (VM: an object over the Tamil vowel sign of
+    // 'உரை' ends a justified line, moves right by em/8 and leaves the 'ர' before it both edges; r45 45528: one over an
+    // Arabic alef takes nothing).
+    let mut stand_ins: Vec<GlyphRun> = all
+        .iter()
+        .filter_map(|r| if let Run::Inline(o) = r { Some(o) } else { None })
+        .zip(objects)
+        .map(|(o, (pos, t, em, rtl))| GlyphRun {
+            x: o.x, left: o.x, y: o.y, top: 0.0, level: *rtl as u8, glyphs: vec![0], advances: vec![o.width], offsets: vec![(0.0, 0.0)],
+            clusters: vec![0; t.encode_utf16().count().max(1)], text_pos: *pos, text: t.clone(), font_asc: 0.0, font_height: 0.0, em: *em,
+            orient: 0, vhalf: 0.0, effect: 0,
         })
         .collect();
+    let all_visible = visible_runs >= all.len();
+    let (mut runs, mut stand_in, mut visible_count): (Vec<&mut GlyphRun>, Vec<bool>, usize) = (Vec::new(), Vec::new(), 0);
+    let mut next_stand_in = stand_ins.iter_mut();
+    for (i, r) in all.iter_mut().enumerate() {
+        match r {
+            Run::Glyph(g) => {
+                runs.push(g);
+                stand_in.push(false);
+            }
+            Run::Inline(_) => {
+                if let Some(g) = next_stand_in.next() {
+                    runs.push(g);
+                    stand_in.push(true);
+                }
+            }
+        }
+        if i + 1 == visible_runs {
+            visible_count = runs.len();
+        }
+    }
+    if all_visible {
+        visible_count = runs.len();
+    }
+    let visible_glyph_runs = visible_count;
     // The line's visible runs are justified; its trailing whitespace is not (DirectWrite leaves it at natural width,
     // past the fill). A leading space is justified with the rest, also where a right-to-left paragraph draws it at
     // the line's visual end (VM: ' lead' in a right-to-left paragraph compresses its space by half).
@@ -131,16 +194,18 @@ pub fn justify_line(runs: &mut [Run], visible_runs: usize, align: u8, skip: bool
         let chars = glyph_chars(run);
         for (g, &is_blank) in blank.iter().enumerate() {
             // Only a cluster's first glyph takes an opportunity: the rest of the cluster (a matra, a conjunct's
-            // second glyph, an emoji ZWJ family's later glyphs) keeps its advance (r25 30513, 30627, 30858).
-            let Some(u) = run.clusters.iter().position(|&c| c as usize == g) else { continue };
-            let unit = run.text_pos + u as u32;
+            // second glyph, an emoji ZWJ family's later glyphs) keeps its advance (r25 30513, 30627, 30858), but in
+            // Khmer each spacing glyph does ([`glyph_sub`]), as the cluster's first character.
+            let Some(sub) = glyph_sub(run, g) else { continue };
+            let unit = cluster_unit(run, g);
+            let u = (unit - run.text_pos) as usize;
             if unit < after_tab {
                 continue;
             }
             // A letter expands only in a discrete-writing script: by em/4 per edge for block writing (or
             // distributed within its cluster without word dividers), else em/8; a connected script's letter
             // (Devanagari, Arabic) does not (VM r25 30139: 'नमस' keeps its advances on a justified line).
-            let flags = chars[g].map_or(6, script_flags);
+            let flags = chars[g].or_else(|| char::decode_utf16(run.text.encode_utf16().skip(u)).next().and_then(Result::ok)).map_or(6, script_flags);
             // A block-writing letter (or one distributed in its cluster without word dividers) also takes what
             // the maxima leave unfilled, as a space does (r25 30132: '日本語のテキスト' at em 0.70 fills its
             // 32-DIP line, 1.794 per letter edge).
@@ -157,14 +222,17 @@ pub fn justify_line(runs: &mut [Run], visible_runs: usize, align: u8, skip: bool
             // carries into the next letters), a discrete-script letter by em/32.
             opps.push(if is_blank {
                 let half = em * space_em(run.text_pos) * 0.5;
-                Opp { run: ri, glyph: g, unit, per_edge: em * 0.5, compress: half.min(em * 0.25), lead: false, trail: true, priority: 2, residual: true }
+                Opp { run: ri, glyph: g, unit, sub, per_edge: em * 0.5, compress: half.min(em * 0.25), lead: false, trail: true, priority: 2, residual: true, min: 0.0 }
             } else {
                 let compress = if flags & 4 == 0 { 0.0 } else { em * 0.03125 };
                 // A block letter shares the spaces' priority (r25 30193: '한국어 텍스' grows 1, 2, 2 / 1 / 2, 1 px,
                 // the deficit split over letters and space in proportion to their maxima).
                 let block = block && flags & 4 != 0;
-                Opp { run: ri, glyph: g, unit, per_edge: letter, compress, lead: true, trail: true, priority: if block { 2 } else { 3 }, residual: block }
+                Opp { run: ri, glyph: g, unit, sub, per_edge: letter, compress, lead: true, trail: true, priority: if block { 2 } else { 3 }, residual: block, min: 0.0 }
             });
+        }
+        if !stand_in[ri] && joining_context.is_none() {
+            kashida_opportunities(run, ri, &mut opps, kashida(run.text_pos).map(|(_, a)| a * em));
         }
     }
     if opps.is_empty() {
@@ -173,7 +241,47 @@ pub fn justify_line(runs: &mut [Run], visible_runs: usize, align: u8, skip: bool
     // Native keeps the opportunities in logical order, so the pixel rounding below carries its error from one
     // character to the next in text order, not draw order (r25 30831: a left-to-right '12 3' inside a
     // right-to-left run grows 1, 1, 0 px, not 1, 0, 1).
-    opps.sort_by_key(|o| o.unit);
+    opps.sort_by_key(|o| (o.unit, o.sub));
+    if let Some(context) = joining_context {
+        let (mut best, mut winner, mut tatweel, mut prev, mut group) = (9u8, None, false, None, None);
+        let commit = |winner: &mut Option<usize>, tatweel: bool, opps: &mut [Opp]| {
+            if let Some(o) = winner.take().and_then(|i| opps.get_mut(i)) {
+                if let Some((_, a)) = kashida(runs[o.run].text_pos) {
+                    let ka = a * runs[o.run].em;
+                    if ka > 0.0 {
+                        (o.priority, o.per_edge, o.min, o.lead, o.trail, o.residual) =
+                            (1, f32::MAX, if tatweel { 0.0 } else { ka }, false, true, false);
+                    }
+                }
+            }
+        };
+        for i in 0..opps.len() {
+            let (run, unit) = (opps[i].run, opps[i].unit);
+            let (span, class) = context(unit);
+            if group.is_some_and(|g| g != span) {
+                commit(&mut winner, tatweel, &mut opps);
+                best = 9;
+                prev = None;
+            }
+            group = Some(span);
+            if stand_in[run] {
+                commit(&mut winner, tatweel, &mut opps);
+                best = 9;
+                prev = None;
+                continue;
+            }
+            if class == 1 {
+                commit(&mut winner, tatweel, &mut opps);
+                best = 9;
+            } else if class >= 7 && KASHIDA_RANK[class as usize] <= best {
+                best = KASHIDA_RANK[class as usize];
+                winner = if KASHIDA_BEFORE[class as usize] { prev } else { Some(i) };
+                tatweel = class == 8;
+            }
+            prev = Some(i);
+        }
+        commit(&mut winner, tatweel, &mut opps);
+    }
     // The outer margins of the line get no adjustment. Native anchors the line's visual ends: from the visually
     // first run's first glyph it clears the leading edge (trailing in a right-to-left run) of that glyph and of
     // every glyph logically before it (after, right-to-left); from the visually last run's last glyph, the
@@ -188,29 +296,29 @@ pub fn justify_line(runs: &mut [Run], visible_runs: usize, align: u8, skip: bool
             let nonzero = |&g: &usize| r.advances[g] != 0.0 && cluster_unit(r, g) >= after_tab;
             // The visually first glyph is a left-to-right run's first, a right-to-left run's last.
             let g = if rtl != last { (0..r.glyphs.len()).rev().find(nonzero) } else { (0..r.glyphs.len()).find(nonzero) }?;
-            Some((rtl, cluster_unit(r, g)))
+            Some((rtl, (cluster_unit(r, g), glyph_sub(r, g).unwrap_or(0))))
         })
     };
     if let Some((rtl, u)) = ends(false) {
         for o in opps.iter_mut() {
-            if !rtl && o.unit <= u {
+            if !rtl && (o.unit, o.sub) <= u {
                 o.lead = false;
-            } else if rtl && o.unit >= u {
+            } else if rtl && (o.unit, o.sub) >= u {
                 o.trail = false;
             }
         }
     }
     if let Some((rtl, u)) = ends(true) {
         for o in opps.iter_mut() {
-            if rtl && o.unit <= u {
+            if rtl && (o.unit, o.sub) <= u {
                 o.lead = false;
-            } else if !rtl && o.unit >= u {
+            } else if !rtl && (o.unit, o.sub) >= u {
                 o.trail = false;
             }
         }
     }
 
-    let natural: f32 = visible.iter().map(|&ri| runs[ri].advances.iter().sum::<f32>()).sum();
+    let natural: f32 = visible.iter().map(|&ri| runs[ri].advances.iter().sum::<f32>()).sum::<f32>();
     let mut deficit = layout_width - natural;
     if deficit.abs() <= (natural / opps.len() as f32) * f32::EPSILON {
         return None;
@@ -241,15 +349,28 @@ pub fn justify_line(runs: &mut [Run], visible_runs: usize, align: u8, skip: bool
         if deficit <= f32::EPSILON {
             break;
         }
-        let total: f32 = (0..opps.len()).filter(|&i| opps[i].priority == p && max_adj[i] > 0.0).map(|i| max_adj[i]).sum();
+        // An unbounded opportunity (a kashida) counts for an equal share of the deficit; one whose share falls
+        // below its minimum takes nothing and leaves its share to the next priority.
+        let at = |i: usize| opps[i].priority == p && max_adj[i] > 0.0;
+        let n = (0..opps.len()).filter(|&i| at(i)).count();
+        let finite: Vec<usize> = (0..opps.len()).filter(|&i| at(i) && max_adj[i] < f32::MAX).collect();
+        let sum: f32 = finite.iter().map(|&i| max_adj[i]).sum();
+        let total = (n - finite.len()) as f32 * (deficit / n.max(1) as f32) + sum;
         if total <= 0.0 {
             continue;
         }
         let use_full = deficit > total;
         let scale = deficit / total;
+        let unbounded = if use_full { (deficit - sum) / (n - finite.len()) as f32 } else { deficit / n as f32 };
         for i in 0..opps.len() {
-            if opps[i].priority == p && max_adj[i] > 0.0 {
-                let a = if use_full { max_adj[i] } else { max_adj[i] * scale };
+            if at(i) {
+                let mut a = if max_adj[i] >= f32::MAX { unbounded } else { max_adj[i] };
+                if !use_full {
+                    a *= scale;
+                }
+                if opps[i].min > a {
+                    a = 0.0;
+                }
                 deficit -= a;
                 adjust[i] += a;
             }
@@ -281,6 +402,12 @@ pub fn justify_line(runs: &mut [Run], visible_runs: usize, align: u8, skip: bool
         let r = x.round_ties_even();
         (if r - x == -0.5 { r + 1.0 } else { r }) / ppd
     };
+    let natural_adv: Vec<Vec<f32>> = runs.iter().map(|r| r.advances.clone()).collect();
+    // The line's glyphs in logical order (runs by text position), and which of them take an adjustment.
+    let mut by_pos: Vec<usize> = (0..runs.len()).collect();
+    by_pos.sort_by_key(|&r| runs[r].text_pos);
+    let logical: Vec<(usize, usize)> = by_pos.iter().flat_map(|&r| (0..runs[r].glyphs.len()).map(move |g| (r, g))).collect();
+    let adjusted: std::collections::HashSet<(usize, usize)> = opps.iter().zip(&adjust).filter(|&(_, &a)| a != 0.0).map(|(o, _)| (o.run, o.glyph)).collect();
     let mut carry = 0.0f32;
     for i in 0..opps.len() {
         let mut a = adjust[i];
@@ -294,33 +421,236 @@ pub fn justify_line(runs: &mut [Run], visible_runs: usize, align: u8, skip: bool
         }
         let o = &opps[i];
         let run = &mut runs[o.run];
-        run.advances[o.glyph] += a;
+        // An unrestricted cluster puts its trailing share on the last advancing glyph and moves
+        // the zero-advance marks after it. Restricted-caret clusters keep the share at their final
+        // glyph; Khmer clusters give each spacing glyph its own opportunity.
+        let restricted = glyph_chars(run).get(o.glyph).and_then(|&ch| ch).is_some_and(|ch| script_flags(ch) & 1 != 0);
+        let last = if !restricted && o.sub == 0 && !khmer_cluster(run, o.glyph) {
+            let end = run.clusters.iter().map(|&c| c as usize).filter(|&c| c > o.glyph).min().unwrap_or(run.glyphs.len());
+            (o.glyph..end).rev().find(|&g| natural_adv[o.run][g] != 0.0).unwrap_or(o.glyph)
+        } else if run.level & 1 == 0 && o.sub == 0 && !khmer_cluster(run, o.glyph) {
+            run.clusters.iter().map(|&c| c as usize).filter(|&c| c > o.glyph).min().unwrap_or(run.glyphs.len()) - 1
+        } else {
+            o.glyph
+        };
+        let mut trail = a;
+        let mut lead = 0.0;
         if o.lead {
-            let lead = match (o.trail, gdi_ppd) {
+            lead = match (o.trail, gdi_ppd) {
                 (true, Some(ppd)) => snap(a * 0.5, ppd),
                 (true, None) => a * 0.5,
                 (false, _) => a,
             };
             run.offsets[o.glyph].0 += lead;
+            trail -= lead;
+        }
+        // A bottom-to-top column's upright glyph hangs from the pen less its own vertical advance, not the grown one
+        // ([`crate::text`]'s sideways placement), so its offset back along the column is the trailing share: what sits
+        // below it is its leading share (DirectWrite's glyph origins of r50 51015: Segoe UI Emoji's heart at em 41.8
+        // ending a justified bottom-to-top GDI-classic column, grown 6 px, hangs 14 px above the pen, not 20).
+        if vertical && run.level & 1 == 1 && super::upright_at(&run.text, 0) {
+            run.offsets[o.glyph].0 -= lead + trail;
+        }
+        if last == o.glyph {
+            run.advances[o.glyph] += a;
+        } else {
+            run.advances[o.glyph] += lead;
+            // Under natural measuring a zero-advance last glyph (a mark) takes no compression; its trailing share is dropped
+            // (VM r49 50133: a Telugu vowel sign on its dotted circle keeps its zero advance in a compressed no-wrap line,
+            // which comes out the share wider). A GDI layout's whole-pixel share still moves what follows (r45 45618: a
+            // Sinhala vowel sign's pixel lands on the next dotted circle, drawn as it is here).
+            // ponytail: where native puts a GDI share is unprobed; it draws alike either way.
+            if !(trail < 0.0 && natural_adv[o.run][last] == 0.0 && gdi_ppd.is_none()) {
+                run.advances[last] += trail;
+            }
+            if restricted {
+                continue;
+            }
+        }
+        // The zero-advance glyphs logically after it with no adjustment of their own (marks) stay on it: each moves
+        // back by its trailing share, across runs too (VM: 'm' + four U+06E5 + 'm' justified, the small waws'
+        // offsets go from -5.010 to -4.385 compressed and -7.510 expanded as the first 'm' gives 0.625 or takes 2.5).
+        let k = logical.iter().position(|&p| p == (o.run, last)).map_or(logical.len(), |k| k + 1);
+        for &(r, g) in logical[k..].iter().take_while(|&&(r, g)| natural_adv[r][g] == 0.0 && !adjusted.contains(&(r, g))) {
+            runs[r].offsets[g].0 -= trail;
+        }
+    }
+
+    for (ri, ((r, nat), _)) in runs.iter_mut().zip(&natural_adv).zip(&stand_in).enumerate().filter(|(_, (_, s))| !**s) {
+        if let Some((glyph, ka)) = kashida(r.text_pos) {
+            let targets: Vec<usize> = opps.iter().filter(|o| o.run == ri && o.priority == 1).map(|o| o.glyph).collect();
+            insert_kashidas(r, nat, glyph, ka * r.em, &targets);
         }
     }
 
     // Lay the runs out again from the line start in draw order: the expanded content, then the trailing runs.
-    let new_vis: f32 = visible.iter().map(|&ri| runs[ri].advances.iter().sum::<f32>()).sum();
+    let new_vis: f32 = visible.iter().map(|&ri| runs[ri].advances.iter().sum::<f32>()).sum::<f32>();
+    drop(runs);
+    // An object sits in its stand-in's advance, moved by its leading share along the run's direction.
     let mut pen = 0.0f32;
-    for run in runs.iter_mut() {
-        let w: f32 = run.advances.iter().sum();
-        run.x = if run.level & 1 == 1 { pen + w } else { pen };
-        pen += w;
+    let mut placed = stand_ins.iter();
+    for r in all.iter_mut() {
+        match r {
+            Run::Glyph(run) => {
+                let w: f32 = run.advances.iter().sum();
+                run.x = if run.level & 1 == 1 { pen + w } else { pen };
+                run.left = pen;
+                pen += w;
+            }
+            Run::Inline(o) => {
+                let (adv, lead) = placed.next().map_or((o.width, 0.0), |g| (g.advances[0], g.offsets[0].0));
+                o.x = if o.rtl { pen + adv - lead - o.width } else { pen + lead };
+                o.cell = [o.x - pen, adv];
+                pen += adv;
+            }
+        }
     }
     Some((new_vis, pen))
 }
 
-// Scope / not yet reproduced (no scene exercises these, so left for when one does):
-//  - Arabic kashida (JUSTIFY_ARABIC_*): native inserts kashida glyphs with a FLT_MAX, priority-1
-//    opportunity; this handles only the finite Latin space/character opportunities.
-//  - compression (content wider than the layout): native's negative-deficit path.
-//  - GDI measuring: `ApplyGlyphAdvanceAdjustments` rounds each adjustment to whole pixels; only
-//    natural measuring (no rounding) is reproduced.
-//  - multi-glyph clusters and bidi/RTL visual reordering within a justified line (Latin scenes
-//    here are 1:1 glyph/char, single LTR run).
+
+/// The Arabic shaping engine's justification class of a character in U+0600..U+077F by its joining form
+/// (isolated, initial, medial, final), one hex digit per character: 7 normal, 8 kashida (tatweel), 9 alef,
+/// 10 ha, 11 ra, 12 ba, 13 bara, 14 seen, 15 seen medial; 0 none. Read from the reference shaping engine's table.
+static KASHIDA_CLASS: [&str; 4] = [
+    "000000000000000000000000000000000000000000000000000000000000000080000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000000000000eeee000000000800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000eeeee0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ee000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000e0000000000000000e000000000000000000",
+    "00000000000000000000000000000000000000c0c0cc7770000ffff777700000877777c700c00000000000000000000000000000000000c700000000ccccccccc7777777000000000000000000fffff77777777777777777000007777ccccc77070000000000ccc0cc0000000000000000000000000000000000000000ff700000000000000000000077700000777707777777770707000000000000000000000000000000000000ccccccc77000f7777777777777700f000000000000000000",
+    "000000000000000000000000000000000799b9d99a99777aadd777777bb000008bb9977abdd000000000000000000000000000000000009b099909bb9999999997777777aaaaaaaa7ddddddddd000007bbbbbbbbb999999999999999977777a7aaaabbbbbbbbdddbdd770000000000000000000000000000000000000077b000000000000000000090777777b7777777777777777777700000000000000000000000000000000000777777770aab000077777777777bb7000000000000000000",
+];
+
+/// Unicode joining types of U+0600..U+077F: D dual, R right, T transparent, U none (ArabicShaping.txt).
+static JOINING: &str = "UUUUUUUUUUUUUUUUTTTTTTTTTTTUTUUUDURRRRDRDRDDDDDRRRRDDDDDDDDDDDDDDDDDDDDDRDDTTTTTTTTTTTTTTTTTTTTTUUUUUUUUUUUUUUDDTRRRURRRDDDDDDDDDDDDDDDDRRRRRRRRRRRRRRRRRRDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDRDDRRRRRRRRRDRDRDDRRURTTTTTTTUUTTTTTTUUTTUTTTTRRUUUUUUUUUUDDDUUDUUUUUUUUUUUUUUUTRTDDDRRRRRDDDDRDDDDDDDDDRDRDRDDRTTTTTTTTTTTTTTTTTTTTTTTTTTTUURDDDDDDDDDDDRRRDDDDDDDDDDDDDDDRRDDDDRDRRDDDRRDDDDDD";
+
+/// A kashida class's rank among a word's candidates (lower wins, a later glyph winning a tie).
+const KASHIDA_RANK: [u8; 16] = [9, 9, 9, 9, 9, 9, 9, 7, 1, 4, 3, 6, 8, 5, 2, 2];
+/// Classes that put their kashida on the glyph before them (the connection into the letter).
+const KASHIDA_BEFORE: [bool; 16] = [false, false, false, false, false, false, false, true, false, true, true, true, true, true, false, false];
+
+/// Each glyph's justification class in an Arabic run: its cluster's first character, by that character's joining
+/// form in the run (outside U+0600..U+077F a space is a blank, 1, and anything else 0).
+fn kashida_classes(run: &GlyphRun) -> Vec<u8> {
+    let chars: Vec<char> = run.text.chars().collect();
+    glyph_chars(run).iter().enumerate().map(|(g, c)| c.map_or(0, |_| {
+        let u = run.clusters.iter().position(|&x| x as usize == g).unwrap_or(0);
+        kashida_char_class(&chars, u.min(chars.len().saturating_sub(1)))
+    })).collect()
+}
+
+pub(super) fn kashida_char_class(chars: &[char], i: usize) -> u8 {
+    let c = chars[i];
+    let Some(k) = (c as u32).checked_sub(0x600).filter(|&k| k < 384) else { return if c == ' ' { 1 } else { 0 } };
+    let jt = |c: char| (c as u32).checked_sub(0x600).filter(|&j| j < 384).map_or(if c == '\u{200D}' { 'C' } else { 'U' }, |j| JOINING.as_bytes()[j as usize] as char);
+    let joins_next = |t: char| matches!(t, 'D' | 'C');
+    let joins_prev = |t: char| matches!(t, 'D' | 'R' | 'C');
+    let t = jt(c);
+    let prev = chars[..i].iter().rev().map(|&p| jt(p)).find(|&p| p != 'T');
+    let next = chars[i + 1..].iter().map(|&n| jt(n)).find(|&n| n != 'T');
+    let (before, after) = (joins_prev(t) && prev.is_some_and(joins_next), joins_next(t) && next.is_some_and(joins_prev));
+    let form = match (before, after) {
+        (false, false) => 0,
+        (false, true) => 1,
+        (true, true) => 2,
+        (true, false) => 3,
+    };
+    u8::from_str_radix(&KASHIDA_CLASS[form][k as usize..k as usize + 1], 16).unwrap_or(0)
+}
+
+/// DirectWrite's kashida opportunities in an Arabic run: in each word (up to a blank or the run's end) the glyph of
+/// the best-ranked kashida class, or the glyph before it for a class that connects into its letter, takes an
+/// unbounded priority-1 expansion on its trailing edge, at least one tatweel (`ka`, DIPs) wide unless it is a
+/// tatweel itself (VM r25 30333: Segoe UI Light 'مرحبا' justified in a narrow box).
+fn kashida_opportunities(run: &GlyphRun, ri: usize, opps: &mut [Opp], ka: Option<f32>) {
+    let Some(ka) = ka.filter(|&k| k > 0.0) else { return };
+    if !run.text.chars().any(|c| ('\u{600}'..='\u{77F}').contains(&c)) {
+        return;
+    }
+    let classes = kashida_classes(run);
+    let (mut best, mut winner, mut tatweel, mut prev) = (9u8, None, false, None);
+    let commit = |winner: &mut Option<usize>, tatweel: bool, opps: &mut [Opp]| {
+        if let Some(o) = winner.take().and_then(|g| opps.iter_mut().find(|o| o.run == ri && o.glyph == g)) {
+            (o.priority, o.per_edge, o.min, o.lead, o.trail, o.residual) = (1, f32::MAX, if tatweel { 0.0 } else { ka }, false, true, false);
+        }
+    };
+    for (g, &c) in classes.iter().enumerate() {
+        if !run.clusters.iter().any(|&x| x as usize == g) {
+            continue;
+        }
+        if c == 1 {
+            commit(&mut winner, tatweel, opps);
+            best = 9;
+        } else if c >= 7 && KASHIDA_RANK[c as usize] <= best {
+            best = KASHIDA_RANK[c as usize];
+            winner = if KASHIDA_BEFORE[c as usize] { prev } else { Some(g) };
+            tatweel = c == 8;
+        }
+        prev = Some(g);
+    }
+    commit(&mut winner, tatweel, opps);
+}
+
+/// DirectWrite's justified glyphs: a glyph whose advance grew by `gap` (against `natural`) and that takes kashidas,
+/// itself or for the letter after it, is followed by ceil(gap / `ka`) zero-advance tatweels (`glyph`, its cluster's)
+/// stepping back over the gap: offsets −gap, −gap + ka, … and −ka last, at the glyph's own ascender offset.
+fn insert_kashidas(run: &mut GlyphRun, natural: &[f32], glyph: u16, ka: f32, targets: &[usize]) {
+    if ka <= 0.0 || !run.text.chars().any(|c| ('\u{600}'..='\u{77F}').contains(&c)) {
+        return;
+    }
+    let counts: Vec<usize> = (0..run.glyphs.len())
+        .map(|i| {
+            let gap = run.advances[i] - natural.get(i).copied().unwrap_or(run.advances[i]);
+            if gap <= 0.0 || !targets.contains(&i) {
+                return 0;
+            }
+            (gap / ka).ceil() as usize
+        })
+        .collect();
+    if counts.iter().all(|&c| c == 0) {
+        return;
+    }
+    let (mut glyphs, mut advances, mut offsets, mut shift) = (Vec::new(), Vec::new(), Vec::new(), vec![0u16; run.glyphs.len()]);
+    let mut added = 0u16;
+    for i in 0..run.glyphs.len() {
+        shift[i] = added;
+        glyphs.push(run.glyphs[i]);
+        advances.push(run.advances[i]);
+        offsets.push(run.offsets[i]);
+        let gap = run.advances[i] - natural[i];
+        for j in 0..counts[i] {
+            glyphs.push(glyph);
+            advances.push(0.0);
+            offsets.push((if j + 1 == counts[i] { -ka } else { -gap + j as f32 * ka }, run.offsets[i].1));
+        }
+        added += counts[i] as u16;
+    }
+    for c in run.clusters.iter_mut() {
+        *c += shift[*c as usize];
+    }
+    (run.glyphs, run.advances, run.offsets) = (glyphs, advances, offsets);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// VM r25 30333 (Segoe UI Light 'مر' on a justified GDI-classic line 38.04 DIPs wide, em 27.4): the reh connects
+    /// into the meem, so the meem widens by the whole 15 DIPs and four tatweels (308 units, 4.12 DIPs each) follow
+    /// it, stepping back over the gap.
+    #[test]
+    fn an_arabic_word_justifies_with_kashidas() {
+        let run = GlyphRun {
+            x: 0.0, left: 0.0, y: 0.0, top: 0.0, level: 1, glyphs: vec![2827, 2775], advances: vec![14.0, 9.0], offsets: vec![(0.0, 0.0); 2],
+            clusters: vec![0, 1], text_pos: 0, text: "\u{645}\u{631}".into(), font_asc: 0.0, font_height: 0.0, em: 27.398891,
+            orient: 0, vhalf: 0.0, effect: 0,
+        };
+        let mut runs = vec![Run::Glyph(run)];
+        let kashida = |_: u32| Some((3386u16, 308.0 / 2048.0));
+        justify_line(&mut runs, 1, &[], 3, false, 38.041176, Some(1.0), false, &|_| 0.25, &kashida, None).expect("justified");
+        let Run::Glyph(r) = &runs[0] else { unreachable!() };
+        assert_eq!(r.glyphs, [2827, 3386, 3386, 3386, 3386, 2775]);
+        assert_eq!(r.advances, [29.0, 0.0, 0.0, 0.0, 0.0, 9.0]);
+        let offs: Vec<f32> = r.offsets.iter().map(|o| (o.0 * 1e4).round() / 1e4).collect();
+        assert_eq!(offs, [0.0, -15.0, -10.8795, -6.7589, -4.1205, 0.0]);
+        assert_eq!(r.clusters, [0, 5]);
+    }
+}

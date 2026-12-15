@@ -435,6 +435,15 @@ pub(crate) struct WMPListStream {
     len: usize,
 }
 
+impl WMPListStream {
+    /// opend2d: every byte written, up to the furthest one (seeks back and overwrites included).
+    pub(crate) fn to_vec(&self) -> Vec<u8> {
+        let mut bytes = self.packets.concat();
+        bytes.truncate(self.len);
+        bytes
+    }
+}
+
 /// Original function: `checkImageBuffer` at `original/jxrlib/image/sys/strcodec.c:96`.
 pub unsafe fn check_image_buffer(
     p_sc: *mut CWMImageStrCodec,

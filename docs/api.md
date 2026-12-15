@@ -5,7 +5,7 @@ objects the FFI crates implement with `#[implement(...)]`, and from the methods 
 leave returning E_NOTIMPL.
 
 Implementing an interface or wiring up a method is necessary but not sufficient. The real measure
-is behaviour: 6132 of the 6159 test scenes match Direct2D byte for byte (see
+is behaviour: all 8,291 test scenes that run match Direct2D byte for byte (see
 [conformance.md](conformance.md)). A wired method can still be under refinement
 against Windows' output, and an E_NOTIMPL is only a gap if Direct2D implements that method.
 

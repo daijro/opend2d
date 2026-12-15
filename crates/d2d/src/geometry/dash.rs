@@ -349,6 +349,8 @@ struct Dasher<'a> {
     held_first: Option<(Vec<V>, Cap, V, Vec<V>)>, // (polyline, dash-cap end, start dir, skip corners) when first_cap_pending
     // `Widen`'s open figure: its start cap, drawn as its own figure after the last dash.
     deferred_start_cap: Option<(V, V, Cap)>,
+    /// `Widen` starts this figure's first dash with its start cap inline: a stroked run after an unstroked gap.
+    inline_start: bool,
     pieces: Vec<Vec<Point>>,
     errored: bool, // the pen met a direction it cannot normalize (BAD_NUMBER)
     // Corners whose join is forced round: a rounded rect's or ellipse's every vertex (native's shape
@@ -377,6 +379,7 @@ impl<'a> Dasher<'a> {
             cur_start_dir: [0.0, 0.0],
             held_first: None,
             deferred_start_cap: None,
+            inline_start: false,
             pieces: Vec::new(),
             errored: false,
         }
@@ -466,6 +469,9 @@ impl<'a> Dasher<'a> {
                 self.first_cap_pending = true;
                 self.holding_first = self.pen.raw.is_none();
                 c = Cap::Flat;
+            } else if self.pen.raw.is_some() && self.inline_start {
+                // `Widen` starts a stroked run after an unstroked gap with its cap (the dash cap) inline: `c`
+                // stays the cap.
             } else if self.pen.raw.is_some() {
                 // `Widen` starts an open figure's first dash flat and, after its last dash, draws the
                 // start cap as a figure of its own.
@@ -475,16 +481,18 @@ impl<'a> Dasher<'a> {
                 c = Cap::Flat;
             } else {
                 // Open figure: native's dasher realizes the figure START cap as a separate
-                // zero-length cap-shape DOT at the start vertex — `dash_dot(startCap, startCap)`,
-                // the full shape — then starts the first dash's body with a FLAT cap, unioned under
+                // zero-length dash at the start vertex — `dash_dot(startCap, dashCap)`, the start cap behind
+                // it and the dash cap ahead — then starts the first dash's body with a FLAT cap, unioned under
                 // nonzero winding. (A non-dashed stroke keeps the inline start cap: this path is
                 // dasher-only.) Verified byte-exact on dashrect-08 (square) and the round/[2,2]-dash
                 // captures: the dot's forward half overlaps the body, adding the interior edges that
                 // give native's +4 coverage at the cap/rail junction. A Flat start cap yields an
                 // empty dot (no change).
                 // A Flat start cap makes no dot at all (Widen streams no figure for it).
+                // (VM render of round 46 46627: a round start cap and a flat dash cap before a first dash shorter than the
+                // cap draw a half disc; the captures above have the dash cap equal to the start cap.)
                 if cap != Cap::Flat {
-                    let dot = stroke::dash_dot(pt, dir, self.pen, self.style, cap, cap, &mut self.errored);
+                    let dot = stroke::dash_dot(pt, dir, self.pen, self.style, cap, self.dash_cap, &mut self.errored);
                     if dot.len() >= 2 {
                         self.pieces.push(dot);
                     }
@@ -557,7 +565,19 @@ impl<'a> Dasher<'a> {
             } else if self.first_cap_pending {
                 self.merge_and_emit();
             } else {
-                self.emit_dash(self.dash_cap); // started on a gap — plain dash cap
+                // Started on a gap: the pen turns the closing corner at the start vertex, then caps the dash there
+                // along the first edge (Direct2D's DoCorner, then EndStrokeOpen with the dash cap; VM: r46 46126's
+                // dash-dot-dot rect, its outer corner filled to the miter under a round dash cap).
+                if self.cur_tan.last().is_some_and(|d| d.corner.is_some()) {
+                    self.cur_is_curve = true;
+                }
+                // It ends at the closing point the figure hands the dasher, its start as the widener maps it (f64), not the
+                // last edge's end the device curve gives (INT3 trace of r47 47346's dashed ellipse: its closing cap there in
+                // f64, its last curve's end 1e-5 off in f32; every other of its 88 caps as before).
+                if let Some(last) = self.cur.last_mut() {
+                    *last = pt_end;
+                }
+                self.emit_dash(self.dash_cap);
             }
         } else {
             if self.first_cap_pending && self.dash_cap != Cap::Flat {
@@ -591,8 +611,16 @@ impl<'a> Dasher<'a> {
         let mut skip = self.cur_skip();
         let dir = self.cur_start_dir;
         let Some((first, _end, _d, first_skip)) = self.held_first.take() else {
-            // The first dash was a curve, already emitted: the last abuts it with a flat end.
-            self.emit_line(&combined, self.cur_start_cap, Cap::Flat, dir, &skip);
+            // The first dash was a curve, already emitted: the pen's closed ending takes the last dash round the corner at
+            // the start vertex onto the first edge, then ends flat there, as `Widen` streams it (VM render of round 47
+            // 47036: a line last dash meeting a curve first dash at a 12.6 degree turn draws its miter spike; probes g3c/dsh).
+            if self.cur_tan.last().is_some_and(|d| d.corner.is_some()) {
+                self.cur = combined;
+                self.cur_is_curve = true;
+                self.emit_dash(Cap::Flat);
+            } else {
+                self.emit_line(&combined, self.cur_start_cap, Cap::Flat, dir, &skip);
+            }
             return;
         };
         combined.extend_from_slice(&first[1.min(first.len())..]);
@@ -806,13 +834,14 @@ fn build_edges(prims: &[Prim], ends64: Option<&super::LineEnds64>, curve_err: f6
 /// Dash one figure (device-space prims, already transformed) and return the stroked fill pieces
 /// (unioned under nonzero winding by the caller). `width` is the device pen width.
 /// `curve_err` is the curve flattener's error bound (the widen tolerance times six).
+/// `errored` is set where the pen meets a dash direction it cannot normalize (BAD_NUMBER), which voids the draw.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn widen_dashed(start: Point, prims: &[Prim], ends64: Option<&super::LineEnds64>, closed: bool, pen: &PenShape, style: &StrokeStyle, force_pts: &[V], curve_err: f64) -> Vec<Vec<Point>> {
+pub(super) fn widen_dashed(start: Point, prims: &[Prim], ends64: Option<&super::LineEnds64>, closed: bool, pen: &PenShape, style: &StrokeStyle, force_pts: &[V], curve_err: f64, errored: &mut bool) -> Vec<Vec<Point>> {
     let (edges, trailing_skip) = build_edges(prims, ends64, curve_err);
     if edges.is_empty() && !prims.is_empty() {
-        return collapsed_dashed(ends64.map_or(v(start), |e| e.start), closed, pen, style, &mut false);
+        return collapsed_dashed(ends64.map_or(v(start), |e| e.start), closed, pen, style, errored);
     }
-    dash_edges(&edges, trailing_skip, closed, pen, style, force_pts, &mut false)
+    dash_edges(&edges, trailing_skip, closed, pen, style, force_pts, ends64.and_then(|e| e.run), errored)
 }
 
 /// A figure whose every segment the widener skipped ends unstarted at the dasher, which passes it to the
@@ -834,7 +863,7 @@ pub(super) fn widen_dashed_flags(start: Point, prims: &[Prim], closed: bool, pen
     if edges.is_empty() && !prims.is_empty() {
         return collapsed_dashed(v(start), closed, pen, style, errored);
     }
-    dash_edges(&edges, trailing_skip, closed, pen, style, force_pts, errored)
+    dash_edges(&edges, trailing_skip, closed, pen, style, force_pts, None, errored)
 }
 
 /// The rectangle widener's dashed walk of the ordered rect, along the widener's corners and edge
@@ -842,7 +871,7 @@ pub(super) fn widen_dashed_flags(start: Point, prims: &[Prim], closed: bool, pen
 pub(super) fn rect_dashed(rect: [f32; 4], m: Option<&super::Matrix>, pen: &PenShape, style: &StrokeStyle, tol: f32, errored: &mut bool) -> Vec<Vec<Point>> {
     let (c, dirs) = stroke::rect_widener_frame(rect, m, tol);
     let edges: Vec<Edge> = (0..4).map(|i| Edge { start: c[i], pts: vec![(c[(i + 1) % 4], None, false)], first_dir: dirs[i], end_dir: dirs[i], after_skip: false }).collect();
-    dash_edges(&edges, false, true, pen, style, &[], errored)
+    dash_edges(&edges, false, true, pen, style, &[], None, errored)
 }
 
 /// Whether [`rect_dashed`] fails with BAD_NUMBER.
@@ -855,7 +884,13 @@ pub(super) fn rect_dashed_rejects(rect: [f32; 4], m: Option<&super::Matrix>, pen
 /// Dash a figure's edges: the dasher's walk, start to end (closing at the start when `closed`).
 /// `trailing_skip`: a segment too short to widen came after the last edge (the closing corner then
 /// turns after a skip).
-fn dash_edges(edges: &[Edge], trailing_skip: bool, closed: bool, pen: &PenShape, style: &StrokeStyle, force_pts: &[V], errored: &mut bool) -> Vec<Vec<Point>> {
+/// `run`: the figure is a stroked run of one split at its unstroked segments; `Widen` and the render both cap it as the run's
+/// caps say (a run after a gap starts with the dash cap, inline; one before a gap ends with it: VM render of round 46 46788's
+/// dashed run of a closed figure ending at its unstroked arcs, flat where the end cap is square).
+#[allow(clippy::too_many_arguments)]
+fn dash_edges(edges: &[Edge], trailing_skip: bool, closed: bool, pen: &PenShape, style: &StrokeStyle, force_pts: &[V], run: Option<super::RunCaps>, errored: &mut bool) -> Vec<Vec<Point>> {
+    let run_style = run.map(|r| r.style(style));
+    let style = run_style.as_ref().unwrap_or(style);
     let seq = match DashSeq::new(style, pen.dash_width) {
         Some(s) if pen.dash_q.iter().all(|q| !q.is_nan()) => s,
         _ => return Vec::new(), // E_INVALIDARG dash array / singular pen transform → Direct2D draws nothing
@@ -864,6 +899,7 @@ fn dash_edges(edges: &[Edge], trailing_skip: bool, closed: bool, pen: &PenShape,
         return Vec::new();
     }
     let mut d = Dasher::new(seq, style, pen, force_pts);
+    d.inline_start = run.is_some_and(|r| !r.deferred);
     d.start_figure(edges[0].start, edges[0].first_dir, closed, style.start_cap);
     for &(p, t, last) in &edges[0].pts {
         d.accept(p, t, last);
@@ -906,7 +942,7 @@ mod tests {
     fn zero_dash_dot() {
         let round = StrokeStyle { dash_cap: Cap::Round, dashes: vec![2.0, 1.0, 0.0, 1.0], ..Default::default() };
         let pen = PenShape::build(6.0, &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0], [1.0, 1.0], stroke::TransformType::Normal, 0.25).unwrap();
-        let polys = widen_dashed([0.0, 0.0], &[Prim::Line([0.0, 10.0], [100.0, 10.0])], None, false, &pen, &round, &[], 1.5);
+        let polys = widen_dashed([0.0, 0.0], &[Prim::Line([0.0, 10.0], [100.0, 10.0])], None, false, &pen, &round, &[], 1.5, &mut false);
         assert!(polys.iter().any(|p| p.len() > 8), "expected a round dot outline among {} pieces", polys.len());
     }
 }

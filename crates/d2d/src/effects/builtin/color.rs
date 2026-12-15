@@ -90,6 +90,22 @@ pub fn color_matrix(p: Pixel, m: &[f32; 20], mode: AlphaMode, clamp_output: bool
     }
 }
 
+/// The ColorMatrix effect. Its shader applies a matrix that commutes with premultiplication (alpha out from alpha
+/// alone, colour not from alpha, no offsets) to the premultiplied colour as it is, so a colour over zero alpha keeps
+/// through it and the float result is the one product (VM, r29b 41133: a shader's bias over transparent texels survives
+/// an identity or diagonal matrix, where an offset or an alpha taken from red clears it; r29 40078, r29b 41008: a
+/// diagonal scale's float output). Other matrices un- and re-premultiply ([`color_matrix`]), as the fixed-matrix effects
+/// built on it always do (suite plan-kinds-gray-out-s9b).
+pub fn color_matrix_effect(p: Pixel, m: &[f32; 20], mode: AlphaMode, clamp_output: bool) -> Pixel {
+    let commutes = m[3] == 0.0 && m[7] == 0.0 && m[11] == 0.0 && m[12] == 0.0 && m[13] == 0.0 && m[14] == 0.0 && m[16..20].iter().all(|&v| v == 0.0);
+    if !(commutes && matches!(mode, AlphaMode::Premultiplied)) {
+        return color_matrix(p, m, mode, clamp_output);
+    }
+    let a = p[3] * m[15];
+    let t: Pixel = std::array::from_fn(|c| if c == 3 { a } else { (p[0] * m[c] + p[1] * m[4 + c] + p[2] * m[8 + c]) * m[15] });
+    if clamp_output { t.map(sat) } else { t }
+}
+
 // --- colour-matrix-derived effects (fixed matrices) ---
 
 /// Invert (R2): `out.rgb = 1 − s.rgb`, alpha kept. PREMULTIPLIED (oracle-confirmed).
@@ -148,7 +164,7 @@ pub fn saturation(p: Pixel, saturation: f32) -> Pixel {
     color_matrix(p, &m, AlphaMode::Straight, false)
 }
 
-/// HueRotation (R6): the W3C `feColorMatrix type="hueRotate"` 3×3, luma `(0.213,0.715,0.072)`.
+/// HueRotation (R6): the W3C `feColorMatrix type="hueRotate"` 3×3, luma `(0.213,0.715,0.072)`, on the straight colour.
 /// The angle wraps into [0, 360) and an angle within ten float epsilons of 0 passes the input through untouched; the radians
 /// are computed in double and narrowed, then Direct2D's runtime `sinf`/`cosf`.
 pub fn hue_rotation(p: Pixel, angle_degrees: f32) -> Pixel {
@@ -169,7 +185,19 @@ pub fn hue_rotation(p: Pixel, angle_degrees: f32) -> Pixel {
         0.0, 0.0, 0.0, 1.0,
         0.0, 0.0, 0.0, 0.0,
     ];
-    color_matrix(p, &m, AlphaMode::Straight, false)
+    // The shader un-premultiplies (a transparent texel to zero), takes the green term first and adds red, blue and alpha
+    // terms then the offset, each product apart, and premultiplies by the result's alpha (VM DDI of r46 46345's HueRotation
+    // over a GaussianBlur: its 668-byte pass; at alpha 28 the product on the premultiplied colour is a byte off).
+    let a = p[3];
+    let u = if a == 0.0 { [0.0; 3] } else { [p[0] / a, p[1] / a, p[2] / a] };
+    let t: Pixel = std::array::from_fn(|k| {
+        let mut v = u[1] * m[4 + k];
+        v = m[k] * u[0] + v;
+        v = m[8 + k] * u[2] + v;
+        v = m[12 + k] * a + v;
+        v + m[16 + k]
+    });
+    [t[0] * t[3], t[1] * t[3], t[2] * t[3], t[3]]
 }
 
 /// Sepia (R7): fixed `(0.3,0.52,0.12)` columns + an intensity-driven translation. `alpha_mode` is
@@ -220,22 +248,23 @@ pub fn brightness(p: Pixel, white: [f32; 2], black: [f32; 2]) -> Pixel {
     [curve(s[0]) * a, curve(s[1]) * a, curve(s[2]) * a, a]
 }
 
-/// Contrast (R12): `A=1.5·contrast`, `B=1−0.75·contrast`; `x<0.5 → A·x²+B·x`, else `1−(A·m²+B·m)`
-/// with `m=1−x`. Applied to the unpremultiplied colour (clamped first iff `clamp_input`), then
-/// re-premultiplied. contrast=0 → identity.
+/// Contrast (R12): `A=1.5·contrast`, `B=1−0.75·contrast`; `x<0.5 → (A·x+B)·x`, else `(−A·x+(2A+B))·x+(1−A−B)`,
+/// which is `1−(A·m²+B·m)` with `m=1−x`, in the shader's own groupings (VM: the pixel shader linked into r46 46551's
+/// DirectionalBlur, two mads a side, its constants A, B, −A, 2A+B and 1−A−B). Applied to the unpremultiplied colour
+/// (clamped first iff `clamp_input`), then re-premultiplied. contrast=0 → identity.
 pub fn contrast(p: Pixel, contrast: f32, clamp_input: bool) -> Pixel {
     let a_coef = 1.5 * contrast;
     let b_coef = 1.0 - 0.75 * contrast;
+    let (c1, c2) = (2.0 * a_coef + b_coef, 1.0 - a_coef - b_coef);
     let a = p[3];
     let curve = |mut x: f32| {
         if clamp_input {
             x = sat(x);
         }
         if x < 0.5 {
-            a_coef * x * x + b_coef * x
+            (x * a_coef + b_coef) * x
         } else {
-            let m = 1.0 - x;
-            1.0 - (a_coef * m * m + b_coef * m)
+            (x * -a_coef + c1) * x + c2
         }
     };
     let s = unpremul_pass(p);
@@ -457,22 +486,34 @@ pub fn discrete_transfer(p: Pixel, tables: [&[f32]; 4], disable: [bool; 4], clam
     })
 }
 
-/// TableTransfer (R16): linearly-sampled table over `[0,1]` — piecewise-linear interpolation of the
-/// `L` entries, matching `tableTex.Sample((x·(L−1)+0.5)/L)` with clamp addressing.
+/// TableTransfer (R16): each table is a float texture of its `L` entries sampled LINEAR at `u = x·s + o`, where d2d1's
+/// constants are `s = 1 − 1/L` and `o = ½·(1/L)` (f32, from one reciprocal). WARP addresses it at a 1/256 weight: a
+/// power-of-two `L` floors `((u·L) − ½)·256`, any other rounds `clamp(u, 0, 1)·256L` to nearest less half a texel; the
+/// texels clamp to the table and the weight lerps them (VM JIT of a TableTransfer pass; a 2-entry table passes 0.633
+/// as 162/256).
+/// d2d1 passes a channel through when it is disabled or its table is exactly [0, 1]: all four so, the effect leaves its
+/// input as it is; alpha so, its shader skips the alpha lookup (colour channels are looked up whatever their table; VM:
+/// a red-only table keeps alpha 248 where the [0, 1] lookup's 1/256 weight gives 247).
 pub fn table_transfer(p: Pixel, tables: [&[f32]; 4], disable: [bool; 4], clamp_output: bool) -> Pixel {
+    let pass: [bool; 4] = core::array::from_fn(|c| disable[c] || tables[c] == [0.0, 1.0]);
+    if !pass.contains(&false) {
+        return p;
+    }
     transfer(p, clamp_output, |x, c| {
         let t = tables[c];
-        if disable[c] || t.is_empty() {
+        if disable[c] || (c == 3 && pass[3]) || t.is_empty() {
             return x;
         }
-        let pos = (sat(x) * (t.len() - 1) as f32).clamp(0.0, (t.len() - 1) as f32);
-        let i = pos.floor() as usize;
-        let frac = pos - i as f32;
-        if i + 1 < t.len() {
-            t[i] * (1.0 - frac) + t[i + 1] * frac
-        } else {
-            t[i]
-        }
+        let l = t.len();
+        let lf = l as f32;
+        let inv = 1.0 / lf;
+        let u = (x * (1.0 - inv) + 0.5 * inv).clamp(-10.0, 10.0);
+        let a = if l.is_power_of_two() { ((u * lf) + -0.5) * 256.0 } else { (u.clamp(0.0, 1.0) * (lf * 256.0)).round_ties_even() - 128.0 };
+        let q = if a.is_nan() { 0 } else { a.floor() as i32 };
+        let last = l as i32 - 1;
+        let (i0, i1) = ((q >> 8).clamp(0, last) as usize, ((q >> 8) + 1).clamp(0, last) as usize);
+        let w = (q & 255) as f32 * (1.0 / 256.0);
+        t[i0] + (t[i1] - t[i0]) * w
     })
 }
 
@@ -508,6 +549,28 @@ pub fn chroma_key(p: Pixel, key: [f32; 3], tolerance: f32, invert_alpha: bool) -
     [s[0] * out_a, s[1] * out_a, s[2] * out_a, out_a]
 }
 
+/// ChromaKey's feather, Direct2D's second pass over the stored key pass (`k(dx, dy)`, the stored texel at an offset): four
+/// half-texel bilinear alpha taps around the centre summed as `c + 2·t` (the 3x3 alpha sum Σ), alpha `saturate((Σ − 5)·0.25)`
+/// over the centre's straight colour (VM shader dump of r46 46466's ChromaKey). `byte`: the key pass stored 8-bit, its
+/// taps WARP's `value·128` lerps.
+pub fn chroma_key_feather(k: impl Fn(i32, i32) -> Pixel, byte: bool) -> Pixel {
+    use crate::sampling::norm_v128;
+    let b = |v: f32| (v * 255.0).round() as i32;
+    let tap = |p: [i32; 2], q: [i32; 2]| {
+        let (u, v) = (k(p[0], p[1])[3], k(q[0], q[1])[3]);
+        if byte { norm_v128((b(u) + b(v)) * 64) } else { (u + v) * 0.5 }
+    };
+    let c = k(0, 0);
+    let c = if byte { c.map(|v| norm_v128(b(v) * 128)) } else { c };
+    let mut s = tap([-1, -1], [0, -1]) * 2.0 + c[3];
+    s = tap([1, -1], [1, 0]) * 2.0 + s;
+    s = tap([-1, 0], [-1, 1]) * 2.0 + s;
+    s = tap([0, 1], [1, 1]) * 2.0 + s;
+    let a = ((s - 5.0) * 0.25).clamp(0.0, 1.0);
+    let st = if c[3] == 0.0 { [0.0; 3] } else { [c[0] / c[3], c[1] / c[3], c[2] / c[3]] };
+    [a * st[0], a * st[1], a * st[2], a]
+}
+
 // --- Vignette (R: spatial, needs scene position) ---
 
 /// Direct2D's Vignette as native draws it (its vertex setup plus vertex and pixel shaders): a 9-quad
@@ -538,8 +601,13 @@ impl Vignette {
         let (ts, st) = (clamp01(transition_size), clamp01(strength));
         let [l, t, r, b] = rect.map(|v| v as f32);
         let inset = (((r - l) * 0.5) * ts).min(((b - t) * 0.5) * ts);
-        let (w, h) = ((rect[2] - rect[0]).max(0) as usize, (rect[3] - rect[1]).max(0) as usize);
-        let mut v = Self { origin: [rect[0], rect[1]], w, tri_of: vec![u8::MAX; w * h], planes: Vec::new(), inv: 1.0 / inset, off: (1.0 - st) * 0.75, color, pass: !(ts.abs() >= 1.192_092_9e-7) };
+        // Over an unbounded input (a Tile's) the inset is half the i32 range, so no visible pixel leaves the inner rect and
+        // the vignette passes its input through (r46 46919: a Vignette of a Blend of Tiles, as native draws it).
+        let unbounded = rect[0] == i32::MIN || rect[1] == i32::MIN || rect[2] == i32::MAX || rect[3] == i32::MAX;
+        let span = |a: i32, b: i32| if unbounded { 0 } else { (b as i64 - a as i64).max(0) as usize };
+        let (w, h) = (span(rect[0], rect[2]), span(rect[1], rect[3]));
+        let pass = unbounded || !(ts.abs() >= 1.192_092_9e-7);
+        let mut v = Self { origin: [rect[0], rect[1]], w, tri_of: vec![u8::MAX; w * h], planes: Vec::new(), inv: 1.0 / inset, off: (1.0 - st) * 0.75, color, pass };
         if v.pass {
             return v;
         }

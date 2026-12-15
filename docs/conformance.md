@@ -21,8 +21,8 @@ The test programs that compare against them are.
 
 The renderer itself. The conformance test draws each scene with the Rust renderer and compares it
 with the capture. A scene that matches is added to the pass list, and the test fails if any listed
-scene stops matching, so the list only grows. Today 6132 of 6159 scenes match. 7 are skipped
-because they use an operation the DeviceContext API doesn't offer, and 20 don't match yet.
+scene stops matching, so the list only grows. Today all 8,291 scenes that run match, and 4 are skipped
+because they use an operation the DeviceContext API doesn't offer.
 
 Every platform. The same suite runs on x86-64, as WebAssembly (in Node and in a headless browser),
 on aarch64 under qemu, and as a Windows program under Wine. `scripts/conformance.sh parity` checks
@@ -39,7 +39,7 @@ The examples. `crates/d2d-ffi/examples/run-examples.sh` builds small C, C++ and 
 against the standard API and checks that what each one reads back matches the capture.
 
 The fuzzer. Besides the hand-written scenes, a fuzzer generates random scenes and compares them in
-the same way. 98.1% of about 20,600 such scenes match. The scene generator and the differ are in `tools/fuzz`
+the same way. The pinned corpora hold 63,198 such scenes, and all but 28 match (99.96%); [gaps.md](gaps.md) shows those 28. The scene generator and the differ are in `tools/fuzz`
 and `harness`; capturing new scenes needs a Windows machine (see
 [tools/fuzz/README.md](../tools/fuzz/README.md)).
 

@@ -171,6 +171,7 @@ impl DeviceContext {
     /// brush colour under the default MM_TEXT mapping, mapping the metafile's device bounds onto
     /// `dest`; other records are skipped. `_src` sub-rect selection is not reproduced.
     pub fn draw_gdi_metafile(&mut self, mf: &GdiMetafile, dest: [f32; 4], src: Option<[f32; 4]>) {
+        let _a = self.api(0, 0, None); // ponytail: DrawGdiMetafile's own command is not counted
         // A GDI+ metafile (EMF+ records embedded in EMR_COMMENTs) plays through the EMF+ record
         // interpreter + GDI+-style rasteriser rather than the GDI-EMF path below.
         if !mf.emfplus_stream().is_empty() {

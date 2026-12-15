@@ -252,3 +252,72 @@ pub(crate) static COV_8X1: [u8; 756] = [
     6, 6, 7, 7, 7, 7, 7, 3, 4, 5, 6, 7, 8, 8, 8, 8,
     8, 8, 8, 8,
 ];
+
+/// Resolve a 4×4 oversampled 1-bit glyph grid to per-device-pixel coverage BYTES via native's text
+/// coverage window (the native 4×4 grayscale text path), replacing the plain box count. For each
+/// device pixel the window packs its 4×4 samples into a u16 (bit `4·subrow+subcol`), forms a 32-bit
+/// sliding value `v59 = (left_pixel << 16) | this_pixel` (the horizontal overscale reaches one pixel
+/// left), masks it by the x-subpixel phase (`xphase_odd` = glyph `v46 & 1`) and looks up
+/// `TRI_4X4[65·L + 5·M + R]` (L/M/R = phase-masked column popcounts over the 4 subrows — so the index
+/// is invariant to subrow ORDER, i.e. a y-up vs y-down grid gives the same index). The coverage is then
+/// `COV_4X4[133·yphase + min(idx,132)]` (0..16) scaled to a byte, `round_half_up(cov·255/16)`; the
+/// per-glyph `yphase` (0/1) is the glyph's y-subpixel bank. `bits` is the raw scan grid (NO sub-sample
+/// dilate — the window's left-pixel reach IS the horizontal filter), row-major, `bw = 4·w` wide.
+pub(crate) fn resolve_4x4(bits: &[bool], bw: usize, w: usize, h: usize, xphase_odd: bool, yphase: usize) -> Vec<u8> {
+    let (v51, v52, v53): (u32, u32, u32) =
+        if xphase_odd { (0x8888_0000, 0x0000_7777, 0x0000_8888) } else { (0x2222_0000, 0xCCCC_1111, 0x0000_2222) };
+    let v54 = v51 | v52 | v53;
+    let pix = |px: usize, py: usize| -> u32 {
+        let mut v = 0u32;
+        for sr in 0..4 {
+            let row = (4 * py + sr) * bw + 4 * px;
+            for sc in 0..4 {
+                if bits[row + sc] {
+                    v |= 1 << (4 * sr + sc);
+                }
+            }
+        }
+        v
+    };
+    let yb = 133 * yphase.min(1);
+    let mut out = vec![0u8; w * h];
+    for py in 0..h {
+        for px in 0..w {
+            let v59 = (if px > 0 { pix(px - 1, py) << 16 } else { 0 }) | pix(px, py);
+            let m = v54 & v59;
+            let idx = if m == 0 {
+                0
+            } else if m == v54 {
+                132
+            } else {
+                TRI_4X4[65 * (v53 & v59).count_ones() as usize
+                    + 5 * (v52 & v59).count_ones() as usize
+                    + (v51 & v59).count_ones() as usize] as usize
+            };
+            let cov = COV_4X4[yb + idx.min(132)] as u32;
+            out[py * w + px] = ((255 * cov + 8) / 16) as u8;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // An empty pixel resolves to 0, and a solid pixel WITH a solid left neighbour (the overscale window
+    // reaches one pixel left, so "full" = idx 132 needs the left column too) resolves to full coverage —
+    // for either x/y phase. A solid pixel with an EMPTY left neighbour is NOT full (the window's defining
+    // behaviour vs the box count), so this uses a 2-wide all-set grid and checks the right pixel.
+    #[test]
+    fn resolve_4x4_solid_and_empty() {
+        let empty = vec![false; 16];
+        let two_full = vec![true; 32]; // 2 device px wide (bw=8), 1 tall, all samples set
+        for xodd in [true, false] {
+            for yp in 0..2 {
+                assert_eq!(resolve_4x4(&empty, 4, 1, 1, xodd, yp)[0], 0, "empty xodd={xodd} yp={yp}");
+                let out = resolve_4x4(&two_full, 8, 2, 1, xodd, yp);
+                assert_eq!(out[1], 255, "solid-with-left xodd={xodd} yp={yp} (got {})", out[1]);
+            }
+        }
+    }
+}

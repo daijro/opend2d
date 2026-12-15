@@ -3,30 +3,16 @@
 //! `IDWriteBitmapRenderTarget::DrawGlyphRun` rasterises a run into it through the shared
 //! `d2d::text` core, so the bitmap carries the core's glyph coverage.
 //!
-//! `DrawGlyphRun` rasterises the run with native's own GDI DIB pipeline, ported fresh in
-//! [`gdi_raster`] (`text::gdi_raster`) — a distinct rasteriser/blend from the Direct2D text path
-//! (`text::render_glyph_run`/`text::blend`), reproduced from DirectWrite:
-//!   * The target **defaults to ClearType** (the bitmap render target's constructor
-//!     zeroes its AA field; `DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE = 0`). With the pinned *flat* pixel
-//!     geometry the three colour sub-pixels share coverage, so ClearType output is R=G=B — which earlier
-//!     looked like grayscale but is `DrawClearType` (6×1), not `DrawGrayscale`.
-//!   * ClearType (`gdi_raster::draw_glyph_run_gdi`, grayscale=false): 6×1 coverage, the GDI gamma +
-//!     enhanced-contrast tables (`GammaTable`/`EnhancedContrastTable`), gamma-space blend, dst alpha
-//!     preserved. Grayscale (an app `SetTextAntialiasMode(GRAYSCALE)`): 8×1 popcount coverage +
-//!     `ComputeGrayscaleAlphaByBitCount` + straight-alpha `GrayscaleAlphaBlend`.
-//!
-//! The alpha curves + blends are byte-exact against native (verified via `dwrite-probe`'s
-//! `GetBitmapData` on the VM). The residual is a ≤1-sub-sample coverage difference at hinted stem
-//! edges — the TrueType hinting interpreter's sub-pixel stem placement (`text::hinting`, upstream),
-//! the same floor that leaves scene-17 / text-01 off by a few edge pixels.
+//! `DrawGlyphRun` rasterises the run with native's own GDI DIB pipeline ([`gdi_raster`], `text::gdi_raster`): the
+//! run's glyph-run analysis composited through the GDI alpha curves and blends, a distinct blend from the Direct2D text
+//! path's. The target **defaults to ClearType** (its constructor zeroes the AA field;
+//! `DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE = 0`); an app's `SetTextAntialiasMode(GRAYSCALE)` selects grayscale.
 
 use super::fonts::{SystemFonts, font_iface};
 use super::{E_INVALIDARG, ITextInterop};
 use core::cell::RefCell;
 use core::slice;
-use d2d::text::{Glyph as TGlyph, GlyphRun as TRun, RenderingParams, gdi_raster, render_glyph_run};
-use d2d_types::abi::{D2D1_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM};
-use d2d_types::contracts::{ImageDesc, PixelBuffer};
+use d2d::text::{Glyph as TGlyph, GlyphRun as TRun, RenderingParams, gdi_raster};
 use skrifa::attribute::{Attributes, Style};
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
@@ -200,7 +186,7 @@ impl IDWriteBitmapRenderTarget_Impl for BitmapRenderTargetObj_Impl {
         let ppd = *self.ppd.borrow();
         let t = *self.transform.borrow();
         let dt = [t[0] as f64 * ppd as f64, t[1] as f64 * ppd as f64, t[2] as f64 * ppd as f64, t[3] as f64 * ppd as f64, t[4] as f64, t[5] as f64];
-        let trun = TRun { font_data: &bytes, face_index: index, em_size: run.fontEmSize, glyphs: &glyphs, baseline_origin: [bx, by], measuring_mode: measuringmode.0 as u32, is_sideways: run.isSideways.as_bool(), bidi_level: run.bidiLevel, no_snap: false, simulations: 0, coords: &[] };
+        let trun = TRun { font_data: &bytes, face_index: index, em_size: run.fontEmSize, glyphs: &glyphs, baseline_origin: [bx, by], measuring_mode: measuringmode.0 as u32, is_sideways: run.isSideways.as_bool(), bidi_level: run.bidiLevel, no_snap: false, simulations: 0, coords: &[], coords_fixed: &[] };
         let c = textcolor.0; // text COLORREF (0x00BBGGRR)
 
         // The render params (gamma/contrast/level) the caller passed. `grayscale_contrast` is the
@@ -221,26 +207,13 @@ impl IDWriteBitmapRenderTarget_Impl for BitmapRenderTargetObj_Impl {
         let dib = self.dib.borrow();
         let (w, h) = (dib.width, dib.height);
         let grayscale = self.aa.get() == DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE.0;
-        // Native's GDI DIB pipeline composites straight onto the DIB: ClearType (6×1) by default or
-        // grayscale (8×1) when the target's AA mode is grayscale. Outline/aliased fall back below.
-        {
-            let px = unsafe { slice::from_raw_parts_mut(dib.bits as *mut u32, (w * h) as usize) };
-            if gdi_raster::draw_glyph_run_gdi(px, w, h, &dt, &trun, c, grayscale, &params) {
-                return Ok(());
-            }
+        // Native's GDI DIB pipeline composites the run's glyph-run analysis straight onto the DIB: ClearType by
+        // default, grayscale when the target's AA mode is grayscale.
+        let px = unsafe { slice::from_raw_parts_mut(dib.bits as *mut u32, (w * h) as usize) };
+        let [left, top, right, bottom] = gdi_raster::draw_glyph_run_gdi(px, w, h, &dt, &trun, c, grayscale, &params);
+        if !blackboxrect.is_null() {
+            unsafe { *blackboxrect = RECT { left, top, right, bottom } };
         }
-        // Fallback (outline, aliased): render over a copy of the DIB through the D2D text
-        // core, then write it back. IGNORE alpha ⇒ the core resolves DEFAULT to ClearType.
-        let size = (w * h * 4) as usize;
-        let color = [(c & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, ((c >> 16) & 0xFF) as f32 / 255.0, 1.0];
-        let mut buf = PixelBuffer {
-            desc: ImageDesc { width: w, height: h, format: DXGI_FORMAT_B8G8R8A8_UNORM, alpha_mode: D2D1_ALPHA_MODE_IGNORE, dpi_x: 96.0, dpi_y: 96.0 },
-            stride: (w * 4) as usize,
-            data: unsafe { slice::from_raw_parts(dib.bits, size) }.to_vec(),
-        };
-        let aa = if grayscale { 2 } else { 1 };
-        render_glyph_run(&mut buf, &dt, &trun, color, aa, &params);
-        unsafe { core::ptr::copy_nonoverlapping(buf.data.as_ptr(), dib.bits, size) };
         Ok(())
     }
     fn GetMemoryDC(&self) -> HDC {

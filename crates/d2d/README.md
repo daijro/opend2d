@@ -31,7 +31,7 @@ pixels are produced here.
 ## Tests
 
 `cargo test -p d2d --test conformance` runs every module against the captured Windows output. The
-list of scenes that match exactly (6132 of 6159 today, kept with the private captures) only grows. The same test runs on
+list of scenes that match exactly (all 8,291 that run today, kept with the private captures) only grows. The same test runs on
 wasm32, aarch64 and Windows to check that the output is identical across targets
 (`scripts/conformance.sh`).
 

@@ -1,5 +1,5 @@
 use crate::common::include::guiddef::GUID;
-use crate::image::sys::strcodec::{create_ws_file_owned, WsFileMode};
+use crate::image::sys::strcodec::{create_ws_file_owned, create_ws_list_owned, WsFileMode};
 use crate::image::sys::windowsmediaphoto::{tagCWMIStrCodecParam, tagCWMTranscodingParam};
 use crate::jxrgluelib::jxrglue::{
     pixel_format_lookup, pk_codec_factory_create_decoder_from_file, tagPKImageDecode,
@@ -628,14 +628,15 @@ pub fn encode_wmp_container(
         data3: u16::from_le_bytes([pixel_format[6], pixel_format[7]]),
         data4: pixel_format[8..16].try_into().unwrap(),
     };
-    let path = temp_jxr_path("wmpenc");
-    let result = (|| unsafe {
-        let mut stream = create_ws_file_owned(&path, WsFileMode::ReadWriteTruncate)?;
+    // opend2d: the container goes to a growable in-memory stream, not a temporary file, so the
+    // encoder needs no file system (wasm32) and leaves nothing on disk.
+    unsafe {
+        let mut stream = create_ws_list_owned()?;
         let mut encoder = pk_image_encode_create_wmp_owned();
         let initialize = encoder.Initialize.ok_or(WmpError::AbstractMethod)?;
         initialize(
             &mut *encoder,
-            &mut *stream,
+            &mut stream.stream,
             Some(params),
             std::mem::size_of::<tagCWMIStrCodecParam>(),
         )?;
@@ -662,11 +663,8 @@ pub fn encode_wmp_container(
         let write_pixels = encoder.WritePixels.ok_or(WmpError::AbstractMethod)?;
         write_pixels(&mut *encoder, height, pixels, stride as u32)?;
         drop(encoder);
-        drop(stream);
-        std::fs::read(&path).map_err(Error::from)
-    })();
-    let _ = std::fs::remove_file(&path);
-    result
+        Ok(stream.to_vec())
+    }
 }
 
 pub fn transcode_file_to_path(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<()> {

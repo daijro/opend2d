@@ -17,7 +17,7 @@ mod factory;
 pub use factory::default_rendering_params;
 mod fontfile;
 mod fonts;
-pub use fonts::{resolve_face, resolve_face_sims, resolve_face_sims_covering, resolve_face_sims_covering_typographic, resolve_face_sims_in, resolve_face_sims_typographic, wss_to_axis_values};
+pub use fonts::{resolve_face, resolve_face_sims, resolve_face_sims_covering, resolve_face_sims_covering_files, resolve_face_sims_covering_typographic, resolve_face_sims_in, resolve_face_sims_typographic, wss_to_axis_values};
 #[cfg(test)]
 mod face_image_tests;
 #[cfg(windows)] // GDI interop / bitmap render target — GDI (HDC/HFONT/DIB) is Windows-only.

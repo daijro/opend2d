@@ -596,7 +596,10 @@ pub(crate) enum DrawTarget {
     Effect(Effect, Option<[i32; 4]>),
 }
 pub(crate) fn image_target(img: Ref<ID2D1Image>) -> Option<DrawTarget> {
-    let img = img.as_ref()?;
+    image_target_of(img.as_ref()?)
+}
+/// [`image_target`] of an image the caller holds.
+pub(crate) fn image_target_of(img: &ID2D1Image) -> Option<DrawTarget> {
     if let Ok(o) = img.cast_object_ref::<BitmapObj>() {
         // A bitmap used as a draw source or effect input: its CPU source if any, else the rendered
         // pixels of a render-target bitmap (D2D1_BITMAP_OPTIONS_TARGET, no CPU source) — native accepts

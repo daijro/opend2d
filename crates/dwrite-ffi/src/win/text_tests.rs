@@ -91,3 +91,30 @@ fn text_format3_defaults_and_roundtrips() {
         assert_eq!(out[1].value, 90.0);
     }
 }
+
+/// The ellipsis trimming sign keeps the format face's simulations: a bold-simulated face widens the sign's glyph by
+/// round(upem/50) design units before it scales (VM probe at em 20: Impact 1133 + 41 units, Lucida Console 1234 + 41).
+#[test]
+fn trimming_sign_widens_a_bold_simulated_face() {
+    let Some(fonts) = std::env::var_os("D2D_FONTS") else { return };
+    let dir = std::path::Path::new(&fonts);
+    if !dir.join("impact.ttf").exists() || !dir.join("lucon.ttf").exists() {
+        return;
+    }
+    unsafe {
+        let mut raw = std::ptr::null_mut();
+        super::DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, &IDWriteFactory::IID, &mut raw).ok().unwrap();
+        let factory = IDWriteFactory::from_raw(raw);
+        let width = |family: &str, weight: i32| {
+            let family: Vec<u16> = format!("{family}\0").encode_utf16().collect();
+            let locale: Vec<u16> = "en-us\0".encode_utf16().collect();
+            let fmt = factory
+                .CreateTextFormat(PCWSTR(family.as_ptr()), None, DWRITE_FONT_WEIGHT(weight), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20.0, PCWSTR(locale.as_ptr()))
+                .unwrap();
+            factory.CreateEllipsisTrimmingSign(&fmt).unwrap().GetMetrics().unwrap().width
+        };
+        assert_eq!(width("Impact", 400), 11.064453125);
+        assert_eq!(width("Impact", 700), 11.46484375);
+        assert_eq!(width("Lucida Console", 900), 12.451171875);
+    }
+}

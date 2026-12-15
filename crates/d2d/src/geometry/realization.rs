@@ -38,7 +38,7 @@ use d2d_types::contracts::PixelBuffer;
 
 /// Device AA half-width (`CD3DDeviceLevel1+0xF0`): the feather spans ±`AA_WIDTH` device pixels around
 /// the silhouette, a one-pixel band, at any draw scale.
-const AA_WIDTH: f32 = 0.5;
+pub(crate) const AA_WIDTH: f32 = 0.5;
 
 /// Realization sweep robustness grid (`CScannerModuleD::Set(…, shift=20)` ⇒ scale 2^20); curves are
 /// flattened on this grid, then converted back to device space.
@@ -48,6 +48,21 @@ impl DeviceContext {
     /// Draw a baked geometry realization under the current transform; `stroke` present ⇒ a stroked
     /// realization (re-rastered, no feather — `realize-04`), else the filled feather mesh.
     pub fn draw_geometry_realization(&mut self, geom: &Geometry, stroke: Option<&(f32, StrokeStyle)>, tolerance: f32, brush: &SolidColorBrush) {
+        let _a = self.api(40 + 24, 0, None);
+        // A latched draw error (or not being in a draw) makes this a silent no-op, as every other draw:
+        // native's sticky WRONG_STATE skips the op (fuzz 16792: a per-primitive FillMesh latches WRONG_STATE,
+        // then a later realization draw is skipped — we were flattening the stroke first and hanging on a
+        // NaN tolerance). Checked before the DIP widen so the hang never runs.
+        if !self.ready_to_draw() {
+            return;
+        }
+        if self.recording.is_some() {
+            if self.check_domain(brush.domain) {
+                let (state, dpi) = self.rec_env();
+                self.record(crate::command::RecCmd::Realization { state, dpi, geom: geom.clone(), stroke: stroke.cloned(), tolerance, solid: Some((brush.color, brush.opacity)), brush: None });
+            }
+            return;
+        }
         // Native's CreateFilled/StrokedGeometryRealization rejects a geometry with ANY non-finite point
         // (empty realization → draws nothing), unlike direct FillGeometry/DrawGeometry which drop only the
         // bad figures (fuzz r11 16021: a NaN figure voids the whole stroked realization; per-figure filtering
@@ -74,6 +89,7 @@ impl DeviceContext {
         let blend = blend_of(self.get_primitive_blend());
         let modifier = self.opacity_modifier(stroke, &m);
         let cull = realization_cull(&m);
+        self.realization_renders_queue();
         let Some(mut buf) = self.take_target() else {
             return;
         };
@@ -99,6 +115,19 @@ impl DeviceContext {
     /// and coverage as the solid [`draw_geometry_realization`], so the AA rim matches native. A stroke
     /// realization re-rasters through the stroke-brush path (native strokes the realized outline).
     pub fn draw_geometry_realization_brush(&mut self, geom: &Geometry, stroke: Option<&(f32, StrokeStyle)>, tolerance: f32, brush: &crate::PixelBrush) {
+        let _a = self.api(40 + brush.batch, 0, None);
+        if !self.ready_to_draw() {
+            return; // latched error / not in a draw → no-op before the DIP widen (see the solid path)
+        }
+        if self.recording.is_some() {
+            // A list records the draw whatever its brush, as it records fills and strokes; playback voids a singular one
+            // (r47 47944: a WRAP bitmap brush of a singular matrix, its realizations printed).
+            if self.check_recorded_fill_brush(brush, None) {
+                let (state, dpi) = self.rec_env();
+                self.record(crate::command::RecCmd::Realization { state, dpi, geom: geom.clone(), stroke: stroke.cloned(), tolerance, solid: None, brush: Some(brush.clone()) });
+            }
+            return;
+        }
         let filled = if stroke.is_none() { filled_only(geom) } else { None };
         let geom = filled.as_ref().unwrap_or(geom);
         if geom.any_nonfinite() {
@@ -120,6 +149,31 @@ impl DeviceContext {
         let placed = self.realize_brush_for_fill(brush);
         let brush = placed.as_ref().unwrap_or(brush);
         let m = device_matrix(self);
+        // An image or cropped-bitmap brush realizes for the draw over the shape's device bounds, as a fill of it does (VM: r46
+        // 46317's HIGH_QUALITY_CUBIC image brush through a filled realization, 343 px ±1 where a fill or a stroke of the
+        // shape with it was exact). One that cannot be placed paints nothing.
+        let figures: Vec<Vec<[f32; 2]>> = geom.flatten_fill_on(&m.map(|v| v as f32), self.copy_target()).into_iter().filter(|p| p.filled).map(|p| p.pts).collect();
+        let per_draw = self.figures_image_brush(brush, &figures, false);
+        if brush.image.is_some() && per_draw.is_none() {
+            return;
+        }
+        let brush = per_draw.as_ref().unwrap_or(brush);
+        // A HIGH_QUALITY_CUBIC bitmap brush is prepared and framed over the shape's device bounds as a fill samples it (VM
+        // probes of r46 46297's stroked realization under a rotated HQ brush at 72 dpi: 11 px ±1 where the stroke drawn
+        // directly, and the realization under a LINEAR brush, were exact).
+        let hq = self.target.as_ref().and_then(|t| crate::brush::hq_fill_sampler(&brush.brush, crate::brush::fill_bounds(&figures, t.desc.width, t.desc.height)));
+        self.realization_renders_queue();
+        // An ANISOTROPIC bitmap brush is drawn into the frame atlas over the shape's device bounds and sampled through that
+        // quad, as a fill of the shape samples it (VM probes of r46 46185's filled realization: 1 px where the fill was exact).
+        let dims = self.target.as_ref().map(|t| (t.desc.width, t.desc.height));
+        let aniso = match (&brush.brush, dims) {
+            (crate::brush::Brush::Bitmap { interpolation: 4, cell: None, .. }, Some((w, h))) => {
+                let b = crate::brush::fill_bounds(&figures, w, h);
+                let slot = self.aniso_slot(&brush.brush, b);
+                Some((brush.brush.prepare_aniso_rect(b).unwrap_or_else(|| brush.brush.clone()), b, [b[0] - slot[0] as f32, b[1] - slot[1] as f32]))
+            }
+            _ => None,
+        };
         let blend = blend_of(self.get_primitive_blend());
         let modifier = self.opacity_modifier(stroke, &m);
         let cull = realization_cull(&m);
@@ -128,8 +182,21 @@ impl DeviceContext {
         };
         // ponytail: an opaque gradient/bitmap brush takes native's direct path (no A8 intermediate); it
         // shares the mask path here, which only differs where feather triangles overlap.
-        fill_feather_mask(&mut buf, geom, &m, blend, self.aa_width(), tolerance, cull, modifier, |x, y| brush.brush.source_at_frac(x, y));
+        fill_feather_mask(&mut buf, geom, &m, blend, self.aa_width(), tolerance, cull, modifier, |x, y| match (&hq, &aniso) {
+            (Some(f), _) => f(x, y),
+            (None, Some((p, b, frame))) => p.source_at_rect_impl(x, y, true, Some(*b), *frame, false, true),
+            (None, None) => brush.brush.source_at_frac(x, y),
+        });
         self.set_target_bitmap(buf);
+    }
+
+    /// A realization draw renders the target's queue first, closing the open atlas set (r46 46107: a stroked realization's
+    /// ANISOTROPIC quad at the atlas origin, not after an earlier fill's and inks' slots). A list played back opens each op's
+    /// atlas anew already, and its replay keeps its own queue (r47 47625: an HIGH_QUALITY_CUBIC realization in a list).
+    fn realization_renders_queue(&mut self) {
+        if self.replay_depth == 0 {
+            self.target_renders_queue();
+        }
     }
 
     /// The opacity factor native applies to the brush under per-primitive antialiasing only: a stroked
@@ -452,37 +519,20 @@ fn drop_collinear(mut p: Vec<Point>) -> Vec<Point> {
 /// plus the triangle index list. Shared by the solid [`fill_feather`] and the brush
 /// [`fill_feather_mask`] so both replay the *same* baked mesh and coverage.
 fn feather_device(geom: &Geometry, m: &[f64; 6], aa_width: f32, tolerance: f32) -> (Vec<([f32; 2], f32)>, Vec<[u32; 3]>) {
-    feather_device_inner(geom, m, false, aa_width, tolerance)
-}
-
-fn feather_device_inner(geom: &Geometry, m: &[f64; 6], fixed: bool, aa_width: f32, tolerance: f32) -> (Vec<([f32; 2], f32)>, Vec<[u32; 3]>) {
     let mut verts: Vec<FVert> = Vec::new();
     let mut tris: Vec<[u32; 3]> = Vec::new();
     let mut rings: Vec<(u32, usize)> = Vec::new();
     let tol = scan_tolerance(geom, tolerance);
-    let mut outlines = outlines_transformed(geom, &super::IDENTITY, tol);
-    let mut exact: Vec<Vec<[f64; 2]>> = Vec::new();
     // The feather rims the region the sweep resolves, not the raw figures: the fill rule applied,
     // self-intersections split, coincident edges cancelled, every contour wound with the region on its
     // right — so a reversed figure feathers as its forward twin and an even-odd duplicate draws nothing.
     // The whole shape is resolved, as far out as the safe-box clip left it.
-    if !fixed {
-        (outlines, exact) = super::combine::region_contours_exact(geom, &super::IDENTITY, tol).into_iter().unzip();
-    }
-    if fixed {
-        let min = outlines.iter().flatten().fold([f32::INFINITY; 2], |a, p| [a[0].min(p[0]), a[1].min(p[1])]);
-        for p in outlines.iter_mut().flatten() {
-            for k in 0..2 { p[k] = (((p[k] - min[k] + 1.0) * 8.0 + 0.5).floor() / 8.0 - 1.0) + min[k]; }
-        }
-    }
-    if fixed {
-        orient_rings(&mut outlines);
-    }
+    let (outlines, exact): (Vec<Vec<Point>>, Vec<Vec<[f64; 2]>>) = super::combine::region_contours_exact(geom, &super::IDENTITY, tol).into_iter().unzip();
     // The sweep decides its turns on each ring point's exact grid position (as native's tessellator,
     // a module of the same scanner, does); the mesh keeps the f32 points.
     let mut sweep: Vec<[f64; 2]> = Vec::new();
     for (i, outline) in outlines.iter().enumerate() {
-        if let Some(r) = feather_figure(outline, &mut verts, &mut tris) {
+        if let Some(r) = feather_figure(outline, &mut verts, &mut tris, false) {
             sweep.resize(verts.len(), [0.0; 2]);
             for (j, p) in outline.iter().enumerate() {
                 sweep[r.0 as usize + j] = exact.get(i).and_then(|e| e.get(j).copied()).unwrap_or([p[0] as f64, p[1] as f64]);
@@ -516,7 +566,7 @@ fn feather_device_inner(geom: &Geometry, m: &[f64; 6], fixed: bool, aa_width: f3
     // into the band can overlap the fringe (native's sr-4 mesh: an outer-corner chord lands at y 9.848,
     // past the hole edge at 9.5, and covers the fringe's half pixel in full).
     let undisplaced: Vec<([f32; 2], f32)> = verts.iter().map(|v| (v.pos, v.cov)).collect();
-    if rings.is_empty() || !(aatess_interior(&rings, &undisplaced, Some(&sweep), !fixed, &mut tris) || aatess_interior(&rings, &dev, None, !fixed, &mut tris)) {
+    if rings.is_empty() || !(aatess_interior(&rings, &undisplaced, Some(&sweep), true, &mut tris) || aatess_interior(&rings, &dev, None, true, &mut tris)) {
         winding_interior(&rings, &mut dev, &mut tris);
     }
     (dev, tris)
@@ -592,7 +642,9 @@ fn fill_feather_mask(
             for t in &tris {
                 let pos = t.map(|i| dev[i as usize].0);
                 let cov = t.map(|i| dev[i as usize].1 * modifier);
-                warp::visit_triangle_brush_cov(TILE, TILE, pos, cov, blend != Blend::Copy, cull, |x, y, cv| {
+                // Every blend clips to the tile's viewport, COPY included: 27012's COPY stroke realization
+                // crossing x = 0 is one LSB off on 5 px when its triangles stay whole (VM probes).
+                warp::visit_triangle_brush_cov(TILE, TILE, pos, cov, true, cull, |x, y, cv| {
                     // The A8 target blends in float — the interpolated coverage over the stored value
                     // read back as d/255 — and rounds once on write; not the BGRA target's fused
                     // 8-bit kernel (r21 26529: the mask holds 106 where that kernel gives 105 and 107).
@@ -631,24 +683,121 @@ fn pow2_ceil_log2(v: f32) -> f32 {
 /// Outline-text realization feather (the text-outline realizer's cached geometry, `texte2e-04`): the glyph
 /// mesh native caches for an opaque solid run, baked on a per-glyph **1/8-unit fixed-point** grid in
 /// the glyph's cache space and mapped to device by the outline-text VS ([`feather_fixed_device`]).
-pub(crate) fn fill_feather_fixed(buf: &mut PixelBuffer, geom: &Geometry, premul: [f32; 4], lin: [f32; 4], origin: [f32; 2], blend: Blend) {
-    let (dev, tris) = feather_fixed_device(geom, lin, origin);
+/// `aa_width` is the device feather half-width: [`AA_WIDTH`], or 0 for an aliased run, whose collapsed fringe leaves the
+/// hard-edged interior (VM DDI capture, r25 30063: an aliased OUTLINE-mode run draws the cached mesh, its constant AA 0).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fill_feather_fixed(buf: &mut PixelBuffer, geom: &Geometry, premul: [f32; 4], lin: [f32; 4], origin: [f32; 2], blend: Blend, aa_width: f32) {
+    fill_feather_fixed_slanted(buf, geom, premul, lin, origin, blend, aa_width, false);
+}
+
+/// The sideways oblique's slant ([`SidewaysCache`]) while an upright glyph's outline draws, if any.
+pub(crate) fn sideways_k() -> Option<f32> {
+    SIDEWAYS_CACHE.with(|c| c.get())
+}
+
+/// [`fill_feather_fixed`]; `slanted`: `geom` already carries the sideways oblique's slant, as the scaler gives it, so it
+/// only turns.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fill_feather_fixed_slanted(buf: &mut PixelBuffer, geom: &Geometry, premul: [f32; 4], lin: [f32; 4], origin: [f32; 2], blend: Blend, aa_width: f32, slanted: bool) {
+    let turned = SIDEWAYS_CACHE.with(|c| c.get()).map(|k| (sideways(geom, if slanted { 0.0 } else { k }), k));
+    let (geom, lin) = match &turned {
+        Some((g, k)) => {
+            let (a, b, c, d) = (lin[2], lin[3], -lin[0], -lin[1]);
+            (g, [a, b, c + k * a, d + k * b])
+        }
+        None => (geom, lin),
+    };
+    let (dev, tris) = feather_fixed_device(geom, lin, origin, aa_width);
+    let o = warp::EVAL_ORIGIN.with(|c| c.get()).map(|v| v as f32);
     let vert = |i: u32| {
         let (pos, cov) = dev[i as usize];
-        Vert { pos, rgba: premul.map(|c| c * cov) }
+        Vert { pos: [pos[0] + o[0], pos[1] + o[1]], rgba: premul.map(|c| c * cov) }
     };
+    // The cached outline-text draw culls as a realization draw does: back faces under a non-negative
+    // transform determinant, front faces under a mirroring one (`lin` is the transform times em/bucket, so
+    // its determinant has the transform's sign). A stroke thinner than its feather turns the triangles whose
+    // displaced vertices fold over, and those are not drawn (r25 30178: Yu Gothic UI Light U+2122 at 12 px,
+    // its 0.48 px stems).
+    let cull = if lin[3] * lin[0] - lin[2] * lin[1] >= 0.0 { warp::Cull::Back } else { warp::Cull::Front };
     for t in &tris {
-        warp::fill_triangle(buf, [vert(t[0]), vert(t[1]), vert(t[2])], blend, true);
+        let vp = FEATHER_VIEWPORT.with(|c| c.get()).unwrap_or([0.0, 0.0, buf.desc.width as f32, buf.desc.height as f32]);
+        warp::fill_triangle_cull_vp(buf, [vert(t[0]), vert(t[1]), vert(t[2])], blend, true, cull, vp);
     }
 }
 
 // Provenance: native's glyph-outline renderer (glyph-run init) and text-outline realizer (cached geometry).
 pub(crate) fn colr_outline_bucket(device_em: f32) -> f32 { 75.0 * pow2_ceil_log2(device_em / 75.0) }
 
-pub(crate) fn fill_colr_outline(buf: &mut PixelBuffer, geom: &Geometry, m: &[f64; 6]) {
-    let (dev, tris) = feather_device_inner(geom, m, true, AA_WIDTH, super::DEFAULT_TOLERANCE);
-    let vert = |i: u32| { let (pos, cov) = dev[i as usize]; Vert { pos, rgba: [cov; 4] } };
-    for t in tris { warp::fill_triangle(buf, [vert(t[0]), vert(t[1]), vert(t[2])], Blend::SourceOver, true); }
+thread_local! {
+    static SIDEWAYS_CACHE: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+/// While alive, the cached outline mesh is built for the glyph turned a quarter to the left and drawn turned back: an
+/// upright glyph of a vertical layout is a sideways run to DirectWrite (the run turned a quarter right), so d2d1 caches
+/// its outline in that turned frame, where the fixed-point shift and the 1/8 snap take the other bound (VM DDI capture,
+/// r25 30046: Segoe UI Emoji's flag upright in a column, `lin` [0, s, -s, 0], the mesh our ring turned, its left edge
+/// 0.026 px right of an upright cache's). `Some(k)` turns it; a nonzero `k` is the oblique simulation's slant, which the
+/// draw's transform carries as a vertical shear but DirectWrite applies to the sideways outline, so the cache holds the
+/// turned glyph slanted, x − k·y, and the shear leaves the mesh transform (VM r25 30046 probes: the flag oblique).
+pub(crate) struct SidewaysCache(Option<f32>);
+
+impl SidewaysCache {
+    pub(crate) fn set(k: Option<f32>) -> Self {
+        SidewaysCache(SIDEWAYS_CACHE.with(|c| c.replace(k)))
+    }
+}
+
+impl Drop for SidewaysCache {
+    fn drop(&mut self) {
+        SIDEWAYS_CACHE.with(|c| c.set(self.0));
+    }
+}
+
+/// `geom` turned a quarter, (x, y) to (y, -x) (a quarter to the left on the y-down device), then slanted by `k`: x − k·y.
+/// ponytail: an arc only turns; glyph outlines have none.
+fn sideways(geom: &Geometry, k: f32) -> Geometry {
+    let Geometry::Path { fill, figures } = geom else { return geom.clone() };
+    let t = |p: &Point| -> Point { [p[1] + k * p[0], -p[0]] };
+    let figures = figures
+        .iter()
+        .map(|f| super::Figure {
+            start: t(&f.start),
+            segments: f
+                .segments
+                .iter()
+                .map(|sg| match sg {
+                    super::Segment::Line(p) => super::Segment::Line(t(p)),
+                    super::Segment::Quadratic(c, p) => super::Segment::Quadratic(t(c), t(p)),
+                    super::Segment::Cubic(a, c, p) => super::Segment::Cubic(t(a), t(c), t(p)),
+                    super::Segment::Arc { to, radius, rotation, clockwise, large } => {
+                        super::Segment::Arc { to: t(to), radius: *radius, rotation: *rotation - 90.0, clockwise: *clockwise, large: *large }
+                    }
+                })
+                .collect(),
+            ..f.clone()
+        })
+        .collect();
+    Geometry::Path { fill: *fill, figures }
+}
+
+/// Fill `geom`'s cached outline feather mesh mapped by `m` with the premultiplied colour `rgba` (RGBA, 0..1). Each
+/// vertex carries the colour times its feather coverage, so a texel is the colour times its float coverage,
+/// rounded once. A solid colour-glyph leaf is the same cached outline draw as large text (VM DDI capture of r25
+/// 30994: the outline-text mesh instances, `lin` the leaf transform's linear part), so it takes [`fill_feather_fixed`].
+thread_local! {
+    /// The viewport [`fill_feather_fixed`] draws through when it is not the buffer ([`fill_colr_outline`]'s `vp`).
+    static FEATHER_VIEWPORT: std::cell::Cell<Option<[f32; 4]>> = const { std::cell::Cell::new(None) };
+}
+
+/// `vp` is the viewport the leaf is drawn through when it is not `buf` itself (a composite group's atlas cell). `origin`:
+/// the render target's origin in `buf`'s pixels when the leaf draws into a frame of its own (`m`'s offset is in that frame).
+pub(crate) fn fill_colr_outline(buf: &mut PixelBuffer, geom: &Geometry, m: &[f64; 6], rgba: [f32; 4], vp: Option<[f32; 4]>, origin: [i64; 2]) {
+    let lin = [m[0] as f32, m[1] as f32, m[2] as f32, m[3] as f32];
+    let prev = FEATHER_VIEWPORT.with(|c| c.replace(vp));
+    let prev_origin = warp::EVAL_ORIGIN.with(|c| c.replace(origin));
+    fill_feather_fixed(buf, geom, rgba, lin, [m[4] as f32, m[5] as f32], Blend::SourceOver, AA_WIDTH);
+    warp::EVAL_ORIGIN.with(|c| c.set(prev_origin));
+    FEATHER_VIEWPORT.with(|c| c.set(prev));
 }
 
 /// The outline-text feather mesh in device space. `geom` is the glyph in its cache space (em = bucket,
@@ -697,25 +846,94 @@ fn orient_rings(rings: &mut [Vec<Point>]) {
     }
 }
 
-fn feather_fixed_device(geom: &Geometry, lin: [f32; 4], origin: [f32; 2]) -> (Vec<([f32; 2], f32)>, Vec<[u32; 3]>) {
-    // The glyph's fill bounds (curve extrema included) decide the vertex format: a glyph at least 8190
+/// The bounds the text-outline realizer shifts a glyph's cache by: the box of the path's points, Bezier controls
+/// included, not its curves' extrema. They agree for an upright TrueType glyph, whose extrema are on-curve points;
+/// a slanted one (the oblique simulation) reaches past its curves at its controls (VM: Leelawadee UI 'c' bold and
+/// oblique at em 126.55, every cached vertex 9/8 unit left of the extrema-bounds grid).
+fn control_bounds(geom: &Geometry) -> [f32; 4] {
+    let Geometry::Path { figures, .. } = geom else { return geom.get_bounds(&super::IDENTITY) };
+    let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    let mut acc = |p: &Point| b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])];
+    for f in figures {
+        acc(&f.start);
+        let mut prev = f.start;
+        for sg in &f.segments {
+            match sg {
+                super::Segment::Line(p) => acc(p),
+                // The cached path's bounds see the two cubic controls produced from a quadratic.
+                // The raw quadratic control lies farther outside the curve and shifts every
+                // fixed-grid vertex before the cache translation is undone.
+                super::Segment::Quadratic(c, p) => {
+                    let a = [prev[0] + (c[0] - prev[0]) * (2.0 / 3.0), prev[1] + (c[1] - prev[1]) * (2.0 / 3.0)];
+                    let b = [p[0] + (c[0] - p[0]) * (2.0 / 3.0), p[1] + (c[1] - p[1]) * (2.0 / 3.0)];
+                    acc(&a);
+                    acc(&b);
+                    acc(p);
+                }
+                super::Segment::Cubic(a, c, p) => { acc(a); acc(c); acc(p); }
+                super::Segment::Arc { to, .. } => acc(to),
+            }
+            prev = match sg {
+                super::Segment::Line(p) | super::Segment::Quadratic(_, p) | super::Segment::Cubic(_, _, p) => *p,
+                super::Segment::Arc { to, .. } => *to,
+            };
+        }
+    }
+    b
+}
+
+fn feather_fixed_device(geom: &Geometry, lin: [f32; 4], origin: [f32; 2], aa_width: f32) -> (Vec<([f32; 2], f32)>, Vec<[u32; 3]>) {
+    // The glyph's control-point bounds ([`control_bounds`]) decide the vertex format: a glyph at least 8190
     // units wide or tall keeps float positions in its own frame; any other is shifted so its bounds
     // min sits at (1,1) and stored on the 1/8 fixed-point grid.
-    let b = geom.get_bounds(&super::IDENTITY);
+    let b = control_bounds(geom);
     if !b.iter().all(|v| v.is_finite()) {
         return (Vec::new(), Vec::new());
     }
     let float = (b[0] <= b[2] && b[2] - b[0] >= 8190.0) || (b[1] <= b[3] && b[3] - b[1] >= 8190.0);
     let shift = if float { [0.0, 0.0] } else { [1.0 - b[0], 1.0 - b[1]] };
-    let polys = outlines_transformed(geom, &[1.0, 0.0, 0.0, 1.0, shift[0], shift[1]], super::DEFAULT_TOLERANCE as f64);
+    // The realizer's tessellator sweeps the shifted glyph through the scanner (tolerance 0.25), which resolves its
+    // region (nonzero winding, self-intersections split, a loop the embolden folds out of a concave corner dropped),
+    // and only then snaps each boundary vertex to the 1/8 grid (VM textout meshes, Leelawadee UI 'a' bold: the
+    // two-vertex spur at its bowl joint is not in native's ring; Calibri 'O', Leelawadee 'c' and 'a', every vertex).
+    // Should the sweep fail, the raw rings are fed through, wound ink-inward.
+    let m = [1.0, 0.0, 0.0, 1.0, shift[0], shift[1]];
+    let (mut region, exact): (Vec<Vec<Point>>, Vec<Vec<[f64; 2]>>) =
+        super::combine::region_contours_exact(geom, &m, super::DEFAULT_TOLERANCE as f64).into_iter().unzip();
+    let resolved = !region.is_empty();
+    if !resolved {
+        region = outlines_transformed(geom, &m, super::DEFAULT_TOLERANCE as f64);
+    }
     let mut verts: Vec<FVert> = Vec::new();
     let mut tris: Vec<[u32; 3]> = Vec::new();
     let mut rings: Vec<(u32, usize)> = Vec::new();
-    let mut snapped: Vec<Vec<Point>> =
-        polys.iter().map(|poly| if float { poly.clone() } else { poly.iter().map(|p| p.map(|v| (v * 8.0 + 0.5).floor() / 8.0)).collect() }).collect();
-    orient_rings(&mut snapped);
+    // Two boundary vertices the snap lands on one grid point are one figure vertex, as the realizer's figure
+    // builder keeps only a vertex unequal to the one before it (Leelawadee UI 'a' bold: its bowl joint and the
+    // crossing that closes the embolden's loop there, both at (386, 577)/8). `at[k][i]` is the figure vertex
+    // region vertex `i` of ring `k` lands on.
+    let mut snapped: Vec<Vec<Point>> = Vec::with_capacity(region.len());
+    let mut at: Vec<Vec<usize>> = Vec::with_capacity(region.len());
+    for poly in &region {
+        let (mut ring, mut to): (Vec<Point>, Vec<usize>) = (Vec::with_capacity(poly.len()), Vec::with_capacity(poly.len()));
+        for p in poly {
+            let q = if float { *p } else { p.map(|v| (v * 8.0 + 0.5).floor() / 8.0) };
+            if ring.last() != Some(&q) {
+                ring.push(q);
+            }
+            to.push(ring.len() - 1);
+        }
+        while ring.len() > 1 && ring.first() == ring.last() {
+            ring.pop();
+            to.iter_mut().filter(|i| **i == ring.len()).for_each(|i| *i = 0);
+        }
+        snapped.push(ring);
+        at.push(to);
+    }
+    if !resolved {
+        orient_rings(&mut snapped);
+    }
     for poly in &snapped {
-        if let Some(r) = feather_figure(poly, &mut verts, &mut tris) {
+        if let Some(r) = feather_figure(poly, &mut verts, &mut tris, true) {
             rings.push(r);
         }
     }
@@ -730,7 +948,7 @@ fn feather_fixed_device(geom: &Geometry, lin: [f32; 4], origin: [f32; 2]) -> (Ve
             // The VS skips an inner vertex whose summed normals nearly cancel (|n|² < 1e-4).
             if n[0] * n[0] + n[1] * n[1] >= 1e-4 {
                 let d = [n[0] * lin[0] + n[1] * lin[2], n[0] * lin[1] + n[1] * lin[3]];
-                let s = (1.0 / (d[0] * d[0] + d[1] * d[1]).sqrt()) * AA_WIDTH;
+                let s = (1.0 / (d[0] * d[0] + d[1] * d[1]).sqrt()) * aa_width;
                 pos = [d[0] * s + pos[0], d[1] * s + pos[1]];
             }
             (pos, v.cov)
@@ -750,15 +968,38 @@ fn feather_fixed_device(geom: &Geometry, lin: [f32; 4], origin: [f32; 2]) -> (Ve
     // each vertex afterwards, so a thin part whose displaced ring folds keeps native's triangles.
     let undisplaced: Vec<([f32; 2], f32)> = verts.iter().map(|v| (v.pos, v.cov)).collect();
     let first = tris.len();
-    if !rings.is_empty() && aatess_interior(&rings, &undisplaced, None, false, &mut tris) {
+    // The cache's tessellator sweeps the region on the scanner's grid and stores the snapped figure vertices, so
+    // the triangles come from the exact rings and land on the figure vertices their corners snap to; one whose
+    // corners merge is dropped (r25 30923, Leelawadee UI Semilight 'ย' at em 0.81: its counter snaps to a spur,
+    // and native's interior still fans the outer ring onto it). A sweep of the raw rings keeps the snapped ones.
+    let ids: Vec<Vec<u32>> = rings.iter().zip(&at).map(|(&(base, _), to)| to.iter().map(|&i| base + i as u32).collect()).collect();
+    let rings_big: Vec<(u32, usize)> = rings.iter().copied().filter(|r| r.1 >= 3).collect();
+    let swept = if resolved && rings.len() == region.len() {
+        sweep_interior(&rings, &exact, &ids, true, &mut tris)
+    } else {
+        !rings_big.is_empty() && aatess_interior(&rings_big, &undisplaced, None, resolved, &mut tris)
+    };
+    if swept {
         // The glyph cache's tessellator then flips collapsed interior triangles against their outline
         // neighbours, on the cached positions.
         let pos: Vec<[f32; 2]> = verts.iter().map(|v| v.pos).collect();
         fixup_collapsed_interior(&rings, &pos, &mut tris[first..]);
-    } else if !rings.is_empty() && aatess_interior(&rings, &dev, None, false, &mut tris) {
-        // handled by the single-sweep interior fill
+        let interior = tris.split_off(first);
+        tris = cache_draw_order(&rings, &interior);
     } else {
-        winding_interior(&rings, &mut dev, &mut tris);
+        if !(!rings_big.is_empty() && aatess_interior(&rings_big, &dev, None, resolved, &mut tris)) {
+            winding_interior(&rings_big, &mut dev, &mut tris);
+        }
+        // Neither fallback is native's triangulation, and both sweep the displaced rings, so their triangles
+        // carry no fold to cull: wind each front-facing so the culled draw keeps all of them.
+        let front = lin[3] * lin[0] - lin[2] * lin[1] >= 0.0;
+        for t in &mut tris[first..] {
+            let [a, b, c] = t.map(|i| dev[i as usize].0);
+            let area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+            if area != 0.0 && (area > 0.0) != front {
+                t.swap(1, 2);
+            }
+        }
     }
     (dev, tris)
 }
@@ -776,6 +1017,14 @@ fn aatess_interior(rings: &[(u32, usize)], dev: &[([f32; 2], f32)], exact: Optio
         .iter()
         .map(|&(base, n)| (0..n).map(|i| { let k = base as usize + i; exact.map_or_else(|| { let p = dev[k].0; [p[0] as f64, p[1] as f64] }, |e| e[k]) }).collect())
         .collect();
+    let ids: Vec<Vec<u32>> = rings.iter().map(|&(base, n)| (0..n as u32).map(|i| base + i).collect()).collect();
+    sweep_interior(rings, &contours, &ids, region, tris)
+}
+
+/// [`aatess_interior`] over sweep contours whose vertices land on the ring vertices `ids` (contour `k` on ring
+/// `rings[k]`, `ids[k][i]` the vertex its point `i` lands on, several points of a contour possibly on one): a
+/// triangle whose corners land on fewer than three vertices is dropped.
+fn sweep_interior(rings: &[(u32, usize)], contours: &[Vec<[f64; 2]>], ids: &[Vec<u32>], region: bool, tris: &mut Vec<[u32; 3]>) -> bool {
     let crefs: Vec<&[[f64; 2]]> = contours.iter().map(|c| c.as_slice()).collect();
     let swept = if region { crate::geometry::aatess::tessellate_region(&crefs) } else { crate::geometry::aatess::tessellate_contours(&crefs) };
     if swept.is_empty() {
@@ -785,9 +1034,12 @@ fn aatess_interior(rings: &[(u32, usize)], dev: &[([f32; 2], f32)], exact: Optio
     // contour, each with that contour's feather offset; a triangle takes the vertex of the contour its
     // other corners belong to.
     let mut idx: std::collections::HashMap<[u64; 2], Vec<(usize, u32)>> = std::collections::HashMap::new();
-    for (ci, &(base, n)) in rings.iter().enumerate() {
-        for i in 0..n {
-            idx.entry([contours[ci][i][0].to_bits(), contours[ci][i][1].to_bits()]).or_default().push((ci, base + i as u32));
+    for (ci, c) in contours.iter().enumerate() {
+        for (i, p) in c.iter().enumerate() {
+            let e = idx.entry([p[0].to_bits(), p[1].to_bits()]).or_default();
+            if !e.contains(&(ci, ids[ci][i])) {
+                e.push((ci, ids[ci][i]));
+            }
         }
     }
     let tri_area = |t: &[[f64; 2]; 3]| 0.5 * ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1])).abs();
@@ -830,14 +1082,58 @@ fn aatess_interior(rings: &[(u32, usize)], dev: &[([f32; 2], f32)], exact: Optio
                 .unwrap_or(&c[0])
                 .1
         });
-        mapped.push(vi);
         area += tri_area(t);
+        if vi[0] != vi[1] && vi[1] != vi[2] && vi[0] != vi[2] {
+            mapped.push(vi);
+        }
     }
     if (area - ring_area).abs() > ring_area * 1e-3 + 1e-3 {
         return false; // triangles do not tile the filled region (gap/overlap) — bail
     }
     tris.extend(mapped);
     true
+}
+
+/// The outline-text cache's triangles in the order its draw rasterizes them, as the cached feather mesh from
+/// [`feather_figure`] plus the interior sweep's triangles `interior`. The fringe instances walk each ring's
+/// vertices, drawing at vertex `i` the outline triangle of the edge `i → i+1` (to its apex, as `[apex, i, i+1]`),
+/// the edge's two feather strips and the corner at `i+1`; the interior instance then draws the triangles that
+/// have no outline edge, in sweep order. With overlapping translucent fringes the order moves an 8-bit result
+/// (r25 30714, Times New Roman 'e' at 19 px, 144 dpi).
+fn cache_draw_order(rings: &[(u32, usize)], interior: &[[u32; 3]]) -> Vec<[u32; 3]> {
+    let ring_of = |v: u32| rings.iter().copied().find(|&(b, n)| v >= b && v < b + n as u32);
+    let next_on_ring = |a: u32, b: u32| ring_of(a).is_some_and(|(base, n)| b >= base && b < base + n as u32 && b - base == (a - base + 1) % n as u32);
+    // An outline triangle is keyed by its edge's start; a second one on that edge draws with the interior ones.
+    let mut outline: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut rest: Vec<[u32; 3]> = Vec::new();
+    for t in interior {
+        let edge = (0..3).find_map(|k| {
+            let (a, b, c) = (t[k], t[(k + 1) % 3], t[(k + 2) % 3]);
+            if next_on_ring(a, b) { Some((a, c)) } else if next_on_ring(b, a) { Some((b, c)) } else { None }
+        });
+        match edge {
+            Some((e, apex)) if !outline.contains_key(&e) => {
+                outline.insert(e, apex);
+            }
+            _ => rest.push(*t),
+        }
+    }
+    let mut out = Vec::with_capacity(interior.len() + rings.iter().map(|r| 3 * r.1).sum::<usize>());
+    for &(base, n) in rings {
+        let n = n as u32;
+        let (int, out1, out2) = (|i: u32| base + i, |i: u32| base + n + i, |i: u32| base + 2 * n + i);
+        for i in 0..n {
+            let j = (i + 1) % n;
+            if let Some(&apex) = outline.get(&int(i)) {
+                out.push([apex, int(i), int(j)]);
+            }
+            out.push([int(i), out1(i), int(j)]);
+            out.push([out1(i), out2(i), int(j)]);
+            out.push([out2(i), out1(j), int(j)]);
+        }
+    }
+    out.extend(rest);
+    out
 }
 
 /// The outline-text glyph cache's post-sweep pass over the interior sweep's triangles `tris` (ring
@@ -1008,10 +1304,13 @@ fn dedup_wrap(poly: &mut Vec<Point>) {
 
 /// Emit the feather rim mesh for one deduped closed outline into `verts`/`tris`, and return the
 /// interior ring's `(base, n)` vertex range so the caller can triangulate the combined nonzero-winding
-/// interior across all figures (holes). Returns `None` for a degenerate (<3-point) figure.
-fn feather_figure(outline: &[Point], verts: &mut Vec<FVert>, tris: &mut Vec<[u32; 3]>) -> Option<(u32, usize)> {
+/// interior across all figures (holes). Returns `None` for a degenerate figure (under three points, or none
+/// for the cache). `cache`: the outline-text cache's mesh template, which keeps a figure of one or two vertices (the snap can
+/// fold a small counter onto a segment, which the cache still feathers) and emits the corner triangle at every
+/// vertex (its draw culls the reflex corners' back-facing ones); otherwise only convex corners, from three vertices.
+fn feather_figure(outline: &[Point], verts: &mut Vec<FVert>, tris: &mut Vec<[u32; 3]>, cache: bool) -> Option<(u32, usize)> {
     let n = outline.len();
-    if n < 3 {
+    if n < if cache { 1 } else { 3 } {
         return None;
     }
     let base = verts.len() as u32;
@@ -1055,7 +1354,7 @@ fn feather_figure(outline: &[Point], verts: &mut Vec<FVert>, tris: &mut Vec<[u32
         let j = (i + 1) % n;
         tris.push([interior(i), outer1(i), interior(j)]);
         tris.push([outer1(i), outer2(i), interior(j)]);
-        if convex[i] {
+        if cache || convex[i] {
             let p = (i + n - 1) % n;
             tris.push([outer2(p), outer1(i), interior(i)]);
         }
@@ -1206,7 +1505,7 @@ mod tests {
         };
         let paint = |g: &Geometry| {
             let mut buf = bitmap_target(64, 64, 96.0);
-            fill_feather_fixed(&mut buf, g, [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [0.0, 0.0], Blend::SourceOver);
+            fill_feather_fixed(&mut buf, g, [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [0.0, 0.0], Blend::SourceOver, AA_WIDTH);
             buf.data
         };
         let (a, b) = (paint(&square(true)), paint(&square(false)));

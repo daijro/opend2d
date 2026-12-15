@@ -79,7 +79,8 @@ pub(crate) fn bpp_of(g: &GUID) -> u32 {
         0x0c | 0x0d => 24,
         0x0e | 0x0f | 0x10 | 0x11 | 0x1c => 32, // …dc911 = 32bppGrayFloat
         0x15 => 48,
-        0x16 => 64,
+        0x16 | 0x17 => 64,  // …dc916 = 64bppRGBA, …dc917 = 64bppPRGBA
+        0x19 | 0x1a => 128, // …dc919 = 128bppRGBAFloat, …dc91a = 128bppPRGBAFloat
         _ => 0,
     }
 }

@@ -11,7 +11,7 @@
 
 use super::{E_INVALIDARG, ITextInterop};
 use core::slice;
-use d2d::text::raster::{self, AlphaTexture};
+use d2d::text::raster::AlphaTexture;
 use d2d::text::{Glyph, GlyphRun};
 use skrifa::FontRef;
 use windows::Win32::Foundation::RECT;
@@ -112,6 +112,7 @@ pub(crate) fn create(
         no_snap: true,
         simulations: 0,
         coords: &[],
+        coords_fixed: &[],
     };
     // A right-to-left run draws as its left-to-right equivalent, each glyph's own advance (the face's, bold
     // simulation included) ending at the pen.
@@ -123,23 +124,19 @@ pub(crate) fn create(
     // the rendering mode selects the same oversample grid both paths use (GDI/NATURAL are horizontal-only
     // 6×1 / 8×1; NATURAL_SYMMETRIC is 6×5 / 4×4), fixing the extra curve-apex row the old mode-agnostic
     // `raster::cleartype` (always 6×5) produced for GDI/NATURAL curved glyphs. Grid-fit ENABLED/DEFAULT
-    // would run the TrueType hinting interpreter first; that hinted-analysis path is not yet in the COM
-    // shim. The analysis is the in-process DirectWrite rasterizer (not the FontCache service).
+    // hints first, as a draw does ([`d2d::text::glyph_run_analysis_texture`]), the run as one texture. The
+    // analysis is the in-process DirectWrite rasterizer (not the FontCache service).
     let aa = match branch {
         Branch::ClearType => d2d::text::AA_CLEARTYPE,
         Branch::Aliased => d2d::text::AA_ALIASED,
         Branch::Grayscale => d2d::text::AA_GRAYSCALE,
     };
-    let tex = d2d::text::unhinted_glyph_coverage(
-        &dt,
-        &trun,
-        &font,
-        aa,
-        rendering_mode as u32,
-        d2d::text::hinting::Rasterizer::DirectWrite,
-        false,
-        None,
-    );
+    let tex = if grid_fit == DWRITE_GRID_FIT_MODE_DISABLED.0 {
+        d2d::text::unhinted_glyph_coverage(&dt, &trun, &font, aa, rendering_mode as u32, d2d::text::hinting::Rasterizer::DirectWrite, false, None)
+    } else {
+        // The grid-fitted analysis embolds and slants by the face's simulations (VM: Arial bold and oblique at em 15.5).
+        d2d::text::glyph_run_analysis_texture(&dt, &GlyphRun { simulations: sims, ..trun }, &font, aa, rendering_mode as u32, grid_fit as u32)
+    };
     Ok(AnalysisObj { tex, branch }.into())
 }
 
@@ -213,5 +210,64 @@ impl IDWriteGlyphRunAnalysis_Impl for AnalysisObj_Impl {
             *blendcleartypelevel = level;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fonts::{FaceObj, FontSource};
+    use core::mem::ManuallyDrop;
+    use std::sync::Arc;
+    use windows::Win32::Graphics::DirectWrite::*;
+    use windows_core::{BOOL, Interface};
+
+    fn fnv(b: &[u8]) -> String {
+        format!("{:016x}", b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3)))
+    }
+
+    /// VM `IDWriteFactory3::CreateGlyphRunAnalysis` (`testdata/analysis_textures_native.jsonl`, captured with the harness's
+    /// dwrite-dump from fresh copies of the faces, so the in-process rasterizer scans them): Arial, Times New Roman, Segoe
+    /// UI, Courier New and Consolas 'Hag' at em 11, 15.5 and 22, every rendering mode from aliased to natural symmetric,
+    /// grid fit default and enabled, and Arial bold and oblique; each grayscale and ClearType texture's bounds and bytes.
+    /// Gated on `D2D_FONTS`.
+    #[test]
+    fn analysis_textures_match_native() {
+        let Some(dir) = std::env::var_os("D2D_FONTS") else { return };
+        let factory: IDWriteFactory7 = super::super::factory::FactoryObj::new().into();
+        let f3: IDWriteFactory3 = factory.cast().unwrap();
+        let (mut bad, mut ran) = (Vec::new(), 0);
+        for line in include_str!("../../testdata/analysis_textures_native.jsonl").lines() {
+            let case: serde_json::Value = serde_json::from_str(line).unwrap();
+            let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(case["font"].as_str().unwrap())) else { continue };
+            let bytes = Arc::new(bytes);
+            let sims = case["sims"].as_u64().unwrap() as u16;
+            let face7: IDWriteFontFace7 = FaceObj { bytes: bytes.clone(), index: 0, family: "T".into(), source: FontSource::Bytes(bytes), sims, axis_values: Vec::new() }.into();
+            let face: IDWriteFontFace = face7.cast().unwrap();
+            let ids: Vec<u16> = serde_json::from_value(case["ids"].clone()).unwrap();
+            let adv: Vec<f32> = serde_json::from_value(case["adv"].clone()).unwrap();
+            let off = vec![DWRITE_GLYPH_OFFSET::default(); ids.len()];
+            let run = DWRITE_GLYPH_RUN { fontFace: ManuallyDrop::new(Some(face.clone())), fontEmSize: case["em"].as_f64().unwrap() as f32, glyphCount: ids.len() as u32, glyphIndices: ids.as_ptr(), glyphAdvances: adv.as_ptr(), glyphOffsets: off.as_ptr(), isSideways: BOOL(0), bidiLevel: 0 };
+            let b: Vec<f32> = serde_json::from_value(case["baseline"].clone()).unwrap();
+            let m = DWRITE_MATRIX { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, dx: 0.0, dy: 0.0 };
+            for (key, aa, tex, bpp) in [("gray", DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, DWRITE_TEXTURE_ALIASED_1x1, 1), ("ct", DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE, DWRITE_TEXTURE_CLEARTYPE_3x1, 3)] {
+                let got = unsafe {
+                    let a = f3.CreateGlyphRunAnalysis(&run, Some(&m), DWRITE_RENDERING_MODE1(case["mode"].as_i64().unwrap() as i32), DWRITE_MEASURING_MODE(case["measuring"].as_i64().unwrap() as i32), DWRITE_GRID_FIT_MODE(case["grid"].as_i64().unwrap() as i32), aa, b[0], b[1]).unwrap();
+                    let r = a.GetAlphaTextureBounds(tex).unwrap();
+                    let (w, h) = ((r.right - r.left) as usize, (r.bottom - r.top) as usize);
+                    (w > 0 && h > 0).then(|| {
+                        let mut buf = vec![0u8; w * h * bpp];
+                        a.CreateAlphaTexture(tex, &r, &mut buf).unwrap();
+                        serde_json::json!({"bounds": [r.left, r.top, r.right, r.bottom], "fnv": fnv(&buf)})
+                    })
+                };
+                let got = got.unwrap_or(serde_json::Value::Null);
+                ran += 1;
+                if got != case[key] {
+                    bad.push(format!("{} sims {} em {} mode {} grid {} {key}: got {got} want {}", case["font"], case["sims"], case["em"], case["mode"], case["grid"], case[key]));
+                }
+            }
+            let _ = ManuallyDrop::into_inner(run.fontFace);
+        }
+        assert!(ran > 0 && bad.is_empty(), "{} of {ran} textures differ:\n{}", bad.len(), bad.join("\n"));
     }
 }

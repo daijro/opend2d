@@ -172,7 +172,7 @@ impl ColorContext {
 const N: usize = 1024;
 
 /// sRGB → linear (IEC 61966-2-1), f64 for the LUT build.
-fn srgb_to_linear(x: f64) -> f64 {
+pub(crate) fn srgb_to_linear(x: f64) -> f64 {
     if x <= 0.04045 {
         x / 12.92
     } else {

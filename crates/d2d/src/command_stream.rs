@@ -102,7 +102,7 @@ impl CommandList {
                     let winding = geom.fill_mode() == crate::geometry::FillMode::Winding;
                     sink.fill_polys(&figs, winding, b, state.aa, state.blend);
                 }
-                RecCmd::StrokeGeom { state, dpi, geom, color, opacity, width, style } => {
+                RecCmd::StrokeGeom { state, dpi, geom, color, opacity, width, style, .. } => {
                     let m = device_of(state, *dpi);
                     let b = SolidColorBrush { domain: dom, color: *color, opacity: *opacity };
                     let ds = [dpi.0 / 96.0, dpi.1 / 96.0];
@@ -130,20 +130,22 @@ impl CommandList {
                     sink.push_layer([a[0].min(c[0]), a[1].min(c[1]), a[0].max(c[0]), a[1].max(c[1])], *opacity, layer_options & 1 != 0);
                 }
                 RecCmd::PopLayer => sink.pop_layer(),
-                RecCmd::PushClip { state, dpi, rect, antialias } => {
+                RecCmd::PushClip { state, dpi, rect, antialias, .. } => {
                     let m = device_of(state, *dpi);
                     let a = ap(&m, rect[0], rect[1]);
                     let c = ap(&m, rect[2], rect[3]);
                     sink.push_clip([a[0].min(c[0]), a[1].min(c[1]), a[0].max(c[0]), a[1].max(c[1])], *antialias);
                 }
                 RecCmd::PopClip => sink.pop_clip(),
+                // A nested list's draws follow it inlined.
+                RecCmd::Nest { .. } => {}
                 RecCmd::DrawImage { state, dpi, bitmap, offset, source, interpolation, composite } => {
                     let m = device_of(state, *dpi);
                     sink.draw_image(bitmap, ap(&m, offset[0], offset[1]), *source, *interpolation, *composite);
                 }
                 // Gradient/bitmap/image brush fills carry a re-realizable `def`; the vector (print) sink
                 // reconstructs the brush from it. A brush with no def (image/COLR ramp) is skipped.
-                RecCmd::FillRectBrush { state, dpi, rect, brush } => {
+                RecCmd::FillRectBrush { state, dpi, rect, brush, .. } => {
                     if let Some(def) = &brush.def {
                         let m = device_of(state, *dpi);
                         let (a, b, c, d) = (ap(&m, rect[0], rect[1]), ap(&m, rect[2], rect[1]), ap(&m, rect[2], rect[3]), ap(&m, rect[0], rect[3]));
@@ -173,6 +175,7 @@ impl CommandList {
                 // The FFI `ID2D1CommandSink` forwarder re-expresses these (brush strokes, nested
                 // lists, effect draws); not re-expressed as a solid-colour sink primitive.
                 RecCmd::StrokeGeomBrush { .. }
+                | RecCmd::Realization { .. }
                 | RecCmd::LineBrush { .. }
                 | RecCmd::DrawImageList { .. }
                 | RecCmd::DrawEffect { .. }

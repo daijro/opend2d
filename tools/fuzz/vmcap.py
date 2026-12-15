@@ -52,6 +52,20 @@ FONTS25 = ["arial", "arialbd", "arialbi", "ariali", "ariblk", "bahnschrift", "ca
            "consolai", "consolaz", "cour", "georgia", "georgiai", "impact", "LeelawUI", "lucon", "malgun", "pala",
            "segoeui", "segoeuib", "segoeuii", "segoeuiz", "seguiemj", "tahoma", "times", "timesbd", "timesbi", "timesi",
            "trebuc", "verdana"]
+# Full (text parity): every face file the text generators' families and their fallback chains resolve to on the
+# reference machine, every weight and style, collections (.ttc, named with their extension) included, so the cold
+# collection matches what a stock Windows machine offers: no real bold or italic face turns into a simulation and
+# fallback finds the same families. The round-25 set comes first, in its order. Each must also be in ref/windows/Fonts.
+FONTS_FULL = ["arial", "arialbd", "arialbi", "ariali", "ariblk", "bahnschrift", "calibri", "comic", "consola",
+           "consolab", "consolai", "consolaz", "cour", "georgia", "georgiai", "impact", "LeelawUI", "lucon",
+           "malgun", "pala", "segoeui", "segoeuib", "segoeuii", "segoeuiz", "seguiemj", "tahoma", "times", "timesbd",
+           "timesbi", "timesi", "trebuc", "verdana", "LeelUIsl", "LeelaUIb", "Nirmala.ttc", "YuGothB.ttc",
+           "YuGothL.ttc", "YuGothM.ttc", "YuGothR.ttc", "calibrib", "calibrii", "calibril", "calibrili", "calibriz",
+           "cambria.ttc", "comicbd", "comici", "comicz", "courbd", "courbi", "couri", "ebrima", "ebrimabd",
+           "georgiab", "georgiaz", "malgunbd", "malgunsl", "monbaiti", "msjh.ttc", "msjhbd.ttc", "msjhl.ttc",
+           "msyh.ttc", "msyhbd.ttc", "msyhl.ttc", "palab", "palabi", "palai", "segoeuil", "segoeuisl", "seguibl",
+           "seguibli", "seguihis", "seguili", "seguisb", "seguisbi", "seguisli", "seguisym", "tahomabd", "trebucbd",
+           "trebucbi", "trebucit", "verdanab", "verdanai", "verdanaz"]
 FONT_SRC = os.environ.get("D2D_VM_FONTS", r"C:\Windows\Fonts")
 CHUNK = 50  # scenes per remote render call, so no single call runs too long
 
@@ -85,16 +99,29 @@ def faces_of(capture_dir):
     return [n[:-4] if n.endswith(".ttf") else n for n in names]
 
 
+def _file(face):
+    """A face's file name: its explicit extension (a collection's .ttc), else .ttf."""
+    return face if face.lower().endswith((".ttf", ".ttc", ".otf")) else face + ".ttf"
+
+
+def _stem(face):
+    return _file(face).rsplit(".", 1)[0]
+
+
+def _ext(face):
+    return "." + _file(face).rsplit(".", 1)[1]
+
+
 def _cold_fonts(faces):
     """Build the cold-bumped faces on the reference machine; return the env value listing them."""
     srcs = "; ".join(
-        f"[IO.File]::WriteAllBytes('{RBASE}\\fonts\\{f}_c.ttf', "
-        f"[IO.File]::ReadAllBytes('{FONT_SRC}\\{f}.ttf') + $z)"
+        f"[IO.File]::WriteAllBytes('{RBASE}\\fonts\\{_stem(f)}_c{_ext(f)}', "
+        f"[IO.File]::ReadAllBytes('{FONT_SRC}\\{_file(f)}') + $z)"
         for f in faces
     )
     run_retry(rf"New-Item -ItemType Directory -Force {RBASE}\fonts | Out-Null; "
               rf"$z = New-Object byte[] 64; {srcs}; echo fontsbuilt")
-    return ";".join(f"{RBASE}\\fonts\\{f}_c.ttf" for f in faces)
+    return ";".join(f"{RBASE}\\fonts\\{_stem(f)}_c{_ext(f)}" for f in faces)
 
 
 def capture(exe_path, scenes_dir, out_dir, cold=False, faces=None):
@@ -125,7 +152,7 @@ def capture(exe_path, scenes_dir, out_dir, cold=False, faces=None):
     faces = faces or FONTS
     cold_env = _cold_fonts(faces) if cold else None
     if cold:
-        (out_dir / "cold-faces.txt").write_text("".join(f"{f}.ttf\n" for f in faces))
+        (out_dir / "cold-faces.txt").write_text("".join(f"{_file(f)}\n" for f in faces))
     run_retry(rf"cd {RBASE}; tar -xf scenes.tar -C in; (Get-ChildItem in\*.json).Count")
 
     prefix = f"$env:DWRITE_COLD_FONT='{cold_env}'; " if cold_env else ""

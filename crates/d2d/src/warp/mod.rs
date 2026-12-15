@@ -99,13 +99,20 @@ pub fn fill_triangle(buf: &mut PixelBuffer, v: [Vert; 3], blend: Blend, premul: 
 /// [`fill_triangle`] under a rasterizer cull mode: a triangle whose snapped setup area `cull` rejects
 /// draws nothing.
 pub(crate) fn fill_triangle_cull(buf: &mut PixelBuffer, v: [Vert; 3], blend: Blend, premul: bool, cull: Cull) {
-    let (fw, fh) = (buf.desc.width as f32, buf.desc.height as f32);
+    let vp = [0.0, 0.0, buf.desc.width as f32, buf.desc.height as f32];
+    fill_triangle_cull_vp(buf, v, blend, premul, cull, vp);
+}
+
+/// [`fill_triangle_cull`] drawn through the viewport `vp` (`[l, t, r, b]` in `buf`'s pixels) rather than one
+/// covering `buf`: WARP clips at the viewport's edges, so a draw into an atlas cell clips where the atlas begins.
+pub(crate) fn fill_triangle_cull_vp(buf: &mut PixelBuffer, v: [Vert; 3], blend: Blend, premul: bool, cull: Cull, vp: [f32; 4]) {
+    let [l, t, r, b] = vp;
     // A triangle crossing the target edge goes through WARP's frustum clip ([`clip_triangle`]); each fan
     // piece is set up keyed on its own first vertex (realize-stroke-normal-2's 120-dpi ellipse leaves
     // the target at x 96). One inside goes to setup whole, rotated by [`clip_rotation`].
-    if v.iter().any(|t| t.pos[0] < 0.0 || t.pos[0] > fw || t.pos[1] < 0.0 || t.pos[1] > fh) {
+    if v.iter().any(|q| q.pos[0] < l || q.pos[0] > r || q.pos[1] < t || q.pos[1] > b) {
         let tri: [[f32; 6]; 3] = v.map(|t| [t.pos[0], t.pos[1], t.rgba[0], t.rgba[1], t.rgba[2], t.rgba[3]]);
-        let fan = match clip_triangle(tri, [0.0, 0.0, fw, fh]) {
+        let fan = match clip_triangle(tri, vp) {
             Clipped::Rejected => return,
             Clipped::Inside => vec![tri],
             Clipped::Fan(f) => f,
@@ -116,11 +123,13 @@ pub(crate) fn fill_triangle_cull(buf: &mut PixelBuffer, v: [Vert; 3], blend: Ble
         }
         return;
     }
-    let o = clip_rotation([v[0].pos, v[1].pos, v[2].pos], fw, fh);
+    let (fw, fh) = (r - l, b - t);
+    let local = |q: [f32; 2]| [q[0] - l, q[1] - t];
+    let o = clip_rotation([local(v[0].pos), local(v[1].pos), local(v[2].pos)], fw, fh);
     // The position reaches setup through the VS's clip-space output and WARP's viewport transform, both
     // rounded in f32 (`x·(2/W) − 1`, then `·(W/2) + W/2`), as [`clip_triangle`]'s fan does: at W = 96 the
     // trip moves realize-stroke-normal-3's (74.1074, 29.5713) to subpixel x 18972, not 18971.
-    let v = v.map(|t| Vert { pos: viewport_round_trip(t.pos, fw, fh), ..t });
+    let v = v.map(|q| { let p = viewport_round_trip(local(q.pos), fw, fh); Vert { pos: [p[0] + l, p[1] + t], ..q } });
     fill_triangle_keyed(buf, v, blend, premul, o, cull);
 }
 
@@ -135,14 +144,22 @@ fn fill_triangle_keyed(buf: &mut PixelBuffer, v: [Vert; 3], blend: Blend, premul
     if area == 0 || !cull.keeps(area) {
         return;
     }
+    // The planes are set up and evaluated in the render target's own pixels ([`EVAL_ORIGIN`]).
+    let fo = EVAL_ORIGIN.with(|c| c.get());
     let plane: [[f32; 3]; 4] = core::array::from_fn(|k| {
-        plane::setup_triangle_attr(o.map(|i| p[i][0]), o.map(|i| p[i][1]), o.map(|i| v[i].rgba[k]))
+        plane::setup_triangle_attr(o.map(|i| p[i][0] - fo[0] * 256), o.map(|i| p[i][1] - fo[1] * 256), o.map(|i| v[i].rgba[k]))
     });
     cover_tri(p, area, w, h, |x, y| {
-        let (pxf, pyf) = (x as f32 + 0.5, y as f32 + 0.5);
+        let (pxf, pyf) = ((x as i64 - fo[0]) as f32 + 0.5, (y as i64 - fo[1]) as f32 + 0.5);
         let rgba: [f32; 4] = std::array::from_fn(|k| (pxf * plane[k][0] + (pyf * plane[k][1] + plane[k][2])).clamp(0.0, 1.0));
         blend_px(buf, x, y, rgba, blend, premul);
     });
+}
+
+thread_local! {
+    /// The render target's origin in the buffer's pixels while a draw goes into a frame the buffer holds at an offset (a
+    /// composite's atlas, the paint-tree bitmap): WARP sets up and evaluates a triangle's planes in the target's pixels.
+    pub(crate) static EVAL_ORIGIN: std::cell::Cell<[i64; 2]> = const { std::cell::Cell::new([0, 0]) };
 }
 
 /// A device position through the VS's clip-space output and WARP's viewport transform, as setup sees
@@ -218,10 +235,8 @@ pub(crate) fn visit_triangle_brush_cov(
     mut visit: impl FnMut(usize, usize, f32),
 ) {
     // The same clip, rotation and viewport round trip as [`fill_triangle`] (r16 21008's source-over
-    // radial realization at the target's left edge needs the fan). A COPY draw keeps its triangles whole:
-    // recap 9448's COPY radial realization matches native only unclipped at x 127.
-    // ponytail: native's COPY realization takes a path whose viewport holds the whole mesh (not ported);
-    // port it if a COPY seed needs that viewport's own round trip.
+    // radial realization at the target's left edge needs the fan; so does r22 27012's COPY stroke
+    // realization, whose A8 tile clips like any other). `clip` false keeps the triangles whole.
     let (fw, fh) = (w as f32, h as f32);
     if clip && pos.iter().any(|q| q[0] < 0.0 || q[0] > fw || q[1] < 0.0 || q[1] > fh) {
         let tri: [[f32; 3]; 3] = core::array::from_fn(|i| [pos[i][0], pos[i][1], cov[i]]);
@@ -283,49 +298,25 @@ pub(crate) fn composite_cov(buf: &mut PixelBuffer, x: usize, y: usize, s: [f32; 
     buf.data[i..i + 4].copy_from_slice(&out.map(|v| v.clamp(0, 255) as u8));
 }
 
-/// WARP's viewport frustum clip of one triangle `[x, y, attrs…]` (device px, w = 1) against the
-/// viewport `[l, t, r, b]`, fanned from the first vertex of the clipped polygon. The same arithmetic as the transform
-/// sampler's clip: positions map to clip space (`x·2/(r−l) − (r+l)/(r−l)`, y flipped), Sutherland–Hodgman
-/// over w, w+x, w−x, w−y, w+y interpolating from the inside endpoint (differences in f32, the
-/// multiply/divide/add in f64), then back through the viewport. `N ≤ 9`.
-pub(crate) fn viewport_clip<const N: usize>(tri: [[f32; N]; 3], [l, t, r, b]: [f32; 4]) -> Vec<[[f32; N]; 3]> {
-    // [x_clip, y_clip, w, attrs…]
-    let mut poly: Vec<[f32; 10]> = tri.iter().map(|v| {
-        let mut o = [0.0; 10];
-        o[0] = v[0] * (2.0 / (r - l)) + (-(r + l) / (r - l));
-        o[1] = v[1] * (-2.0 / (b - t)) + ((b + t) / (b - t));
-        o[2] = 1.0;
-        o[3..N + 1].copy_from_slice(&v[2..N]);
-        o
-    }).collect();
-    // WARP's clipper first rotates the triangle (cyclically, through its rotation table) to start at
-    // its min clip-space x vertex, ties to the min clip y (the bottom-most); the fan then starts there.
-    let first = if poly[0][0] > poly[1][0] || (poly[1][0] == poly[0][0] && poly[0][1] > poly[1][1]) { 1 } else { 0 };
-    let first = if poly[first][0] > poly[2][0] || (poly[2][0] == poly[first][0] && poly[first][1] > poly[2][1]) { 2 } else { first };
-    poly.rotate_left(first);
-    let dist = |v: &[f32; 10], plane: usize| match plane { 0 => v[2], 1 => v[0] + v[2], 2 => v[2] - v[0], 3 => v[2] - v[1], _ => v[1] + v[2] };
-    for plane in 0..5 {
-        let mut out = Vec::new();
-        for i in 0..poly.len() {
-            let (a, c) = (poly[i], poly[(i + 1) % poly.len()]);
-            let (da, dc) = (dist(&a, plane), dist(&c, plane));
-            if da >= 0.0 { out.push(a); }
-            if (da >= 0.0) != (dc >= 0.0) {
-                let (a, c, da, dc) = if da >= 0.0 { (a, c, da, dc) } else { (c, a, dc, da) };
-                out.push(core::array::from_fn(|k| ((c[k] - a[k]) as f64 * da as f64 / (da - dc) as f64 + a[k] as f64) as f32));
-            }
+/// [`clip_triangle`]'s result as the triangles setup receives: none when rejected, the fan when clipped, and an
+/// all-inside triangle with its own positions, started at the clipper's rotation (the min clip-space x vertex, ties
+/// to the min clip-space y), as the clipper passes it on.
+pub(crate) fn clip_fan<const N: usize>(tri: [[f32; N]; 3], vp: [f32; 4]) -> Vec<[[f32; N]; 3]> {
+    match clip_triangle(tri, vp) {
+        Clipped::Rejected => Vec::new(),
+        Clipped::Fan(f) => f,
+        Clipped::Inside => {
+            let [l, t, r, b] = vp;
+            let cx = |v: &[f32; N]| v[0] * (2.0 / (r - l)) + (-(r + l) / (r - l));
+            let cy = |v: &[f32; N]| v[1] * (-2.0 / (b - t)) + ((b + t) / (b - t));
+            let after = |a: &[f32; N], c: &[f32; N]| cx(a) > cx(c) || (cx(c) == cx(a) && cy(a) > cy(c));
+            let first = if after(&tri[0], &tri[1]) { 1 } else { 0 };
+            let first = if after(&tri[first], &tri[2]) { 2 } else { first };
+            let mut t = tri;
+            t.rotate_left(first);
+            vec![t]
         }
-        poly = out;
     }
-    let back = |v: [f32; 10]| {
-        let rw = 1.0 / v[2];
-        let mut o = [0.0; N];
-        o[0] = (v[0] * rw) * ((r - l) * 0.5) + (r + l) * 0.5;
-        o[1] = (v[1] * rw) * ((t - b) * 0.5) + (b + t) * 0.5;
-        for k in 2..N { o[k] = v[k + 1] * rw; }
-        o
-    };
-    (1..poly.len().saturating_sub(1)).map(|i| [back(poly[0]), back(poly[i]), back(poly[i + 1])]).collect()
 }
 
 /// SSE-style scalar max: `dst > src ? dst : src` — the SECOND operand whenever either is NaN (not
@@ -358,14 +349,45 @@ pub(crate) enum Clipped<const N: usize> {
 /// `(c−a)·d_a/(d_a−d_c) + a` with the difference in f32 and the multiply/divide in f64, later planes'
 /// distances too), and the clipped vertices' screen mapping (`x' = w > sse_max(x,−w) ? sse_max(−w,x) : w`,
 /// then `x'/w·(r−l)/2 + (r+l)/2`). `N ≤ 9`.
-pub(crate) fn clip_triangle<const N: usize>(tri: [[f32; N]; 3], [l, t, r, b]: [f32; 4]) -> Clipped<N> {
+pub(crate) fn clip_triangle<const N: usize>(tri: [[f32; N]; 3], vp: [f32; 4]) -> Clipped<N> {
+    clip_triangle_in(tri, vp, false, false, false)
+}
+
+/// [`clip_triangle`] of a triangle whose positions are already the vertex shader's clip-space `x, y` (w = 1), as the VS
+/// wrote them, a vertex far off the viewport keeping its own f32 rounding rather than the device position's, and whose
+/// attributes are perspective-mode inputs: WARP's clipper interpolates those as the positions, the differences in f32 and
+/// the rest in f64, rounded once (texcoords far off the viewport, ~1e8, lose whole texels in f32: r47 47415's vignette
+/// quad at ±1442756352). The other inputs, as [`clip_triangle`] interpolates them, take `v_a + t·(v_c − v_a)` in f32.
+pub(crate) fn clip_triangle_clip_space<const N: usize>(tri: [[f32; N]; 3], vp: [f32; 4]) -> Clipped<N> {
+    clip_triangle_in(tri, vp, true, true, false)
+}
+
+/// [`clip_triangle_clip_space`] of a perspective triangle `[x, y, w, attrs…]` in clip space: the clipped vertices come back as
+/// `[x, y, 1/w, attrs·(1/w)…]` in viewport pixels, the inputs WARP interpolates for a perspective-correct read.
+pub(crate) fn clip_triangle_homogeneous<const N: usize>(tri: [[f32; N]; 3], vp: [f32; 4]) -> Clipped<N> {
+    clip_triangle_in(tri, vp, true, true, true)
+}
+
+/// [`clip_triangle`] of a triangle in device pixels whose attributes are perspective-mode inputs, interpolated as
+/// [`clip_triangle_clip_space`] interpolates them (VM INT3 trace of WARP's triangle setup on r46 46960's gradient mesh: a
+/// vertex clipped at the target's left edge carries the colour `(c − a)·d_a/(d_a − d_c) + a` rounded once from f64 in
+/// all four channels, where the f32 `a + t·(c − a)` was a few ulps off and rounded the pixel's green a level low).
+pub(crate) fn clip_triangle_perspective<const N: usize>(tri: [[f32; N]; 3], vp: [f32; 4]) -> Clipped<N> {
+    clip_triangle_in(tri, vp, false, true, false)
+}
+
+fn clip_triangle_in<const N: usize>(tri: [[f32; N]; 3], [l, t, r, b]: [f32; 4], clip_space: bool, attr_f64: bool, homogeneous: bool) -> Clipped<N> {
     // [x_clip, y_clip, w, attrs…] and the four x/y plane distances (indices 2..=5 as native's).
     let vert = |v: &[f32; N]| {
         let mut o = [0.0f32; 10];
-        o[0] = v[0] * (2.0 / (r - l)) + (-(r + l) / (r - l));
-        o[1] = v[1] * (-2.0 / (b - t)) + ((b + t) / (b - t));
-        o[2] = 1.0;
-        o[3..N + 1].copy_from_slice(&v[2..N]);
+        o[0] = if clip_space { v[0] } else { v[0] * (2.0 / (r - l)) + (-(r + l) / (r - l)) };
+        o[1] = if clip_space { v[1] } else { v[1] * (-2.0 / (b - t)) + ((b + t) / (b - t)) };
+        if homogeneous {
+            o[2..N].copy_from_slice(&v[2..N]);
+        } else {
+            o[2] = 1.0;
+            o[3..N + 1].copy_from_slice(&v[2..N]);
+        }
         let d = [0.0, 0.0, o[2] + o[0], o[2] - o[0], o[2] - o[1], o[1] + o[2]];
         (o, d)
     };
@@ -386,11 +408,12 @@ pub(crate) fn clip_triangle<const N: usize>(tri: [[f32; N]; 3], [l, t, r, b]: [f
     poly.rotate_left(first);
     // Interpolate from vertex `a` (distance `d_a`) toward `c`: the clip-space position (and the plane
     // distances) as `(v_c − v_a)·d_a/(d_a − d_c) + v_a` rounded once from f64, the attributes in f32 as
-    // `v_a + t·(v_c − v_a)` with `t = d_a/(d_a − d_c)` (the clipped vertices WARP sets up carry exactly these).
+    // `v_a + t·(v_c − v_a)` with `t = d_a/(d_a − d_c)` (the clipped vertices WARP sets up carry exactly these), or as the
+    // positions under `attr_f64` ([`clip_triangle_clip_space`]).
     let interp = |a: &([f32; 10], [f32; 6]), c: &([f32; 10], [f32; 6]), da: f32, dc: f32, plane: usize| {
         let lerp = |va: f32, vc: f32| ((vc - va) as f64 * da as f64 / (da - dc) as f64 + va as f64) as f32;
         let t = da / (da - dc);
-        let attr = |va: f32, vc: f32| va + t * (vc - va);
+        let attr = |va: f32, vc: f32| if attr_f64 { lerp(va, vc) } else { va + t * (vc - va) };
         let mut o = (core::array::from_fn(|k| if k >= 3 { attr(a.0[k], c.0[k]) } else { lerp(a.0[k], c.0[k]) }), a.1);
         for k in plane + 1..6 {
             if or & (1 << k) != 0 {
@@ -433,8 +456,15 @@ pub(crate) fn clip_triangle<const N: usize>(tri: [[f32; N]; 3], [l, t, r, b]: [f
         let mut o = [0.0; N];
         o[0] = (rw * clamp(v[0])) * ((r - l) * 0.5) + (r + l) * 0.5;
         o[1] = (rw * clamp(v[1])) * ((t - b) * 0.5) + (b + t) * 0.5;
-        for k in 2..N {
-            o[k] = v[k + 1] * rw;
+        if homogeneous {
+            o[2] = rw;
+            for k in 3..N {
+                o[k] = v[k] * rw;
+            }
+        } else {
+            for k in 2..N {
+                o[k] = v[k + 1] * rw;
+            }
         }
         o
     };
@@ -567,26 +597,33 @@ pub(crate) fn visit_triangle_cov(w: usize, h: usize, pos: [[f32; 2]; 3], cov: [f
         let tl = if ccw { top_left(a[0], a[1], b[0], b[1]) } else { top_left(b[0], b[1], a[0], a[1]) };
         if tl { 0 } else { -1 }
     });
-    // Attribute plane via WARP's attribute-plane setup ([`plane`]); the per-pixel
-    // value is then WARP's pixel loop's **fused** `fma(xc, dadx, fma(yc, dady, c0))` at the sample
-    // centre. The fusion is what makes a feather-rim pixel byte-exact: separate f32 multiply-adds
-    // accumulate ~6 ULP and round the true 0.9 coverage one A8 step low (229 vs native 230), while the
-    // two-FMA form lands either side of the 0.9 tie exactly as WARP does. `mul_add` is a single-rounded
-    // fma on every target (hardware or libm), so the mask is identical on native and wasm.
-    let [dadx, dady, c0] = plane::setup_triangle_attr([p[0][0], p[1][0], p[2][0]], [p[0][1], p[1][1], p[2][1]], cov);
+    // Attribute plane via WARP's attribute-plane setup ([`plane`]); the ink mask kernel then evaluates it at the
+    // pixel centre with separate f32 multiplies and adds, the row term `yc·dady + c0` once per row and
+    // `xc·dadx + row` per pixel (JIT of the A8 mask draw: mulps/addps, no fused multiply-add), times the
+    // reciprocal of a constant 1/w plane (exactly 1 here). WARP sets the triangle up from its leftmost vertex, the
+    // vertices kept in their cyclic order, the later of two tied for leftmost first (VM INT3 of r47 47823's ink mask
+    // draw: every one of 2048 setups so; its disc feather triangle's coverage 170.5003 from the strip's first vertex
+    // is native's 170 from the leftmost; 1 px to 0).
+    let mx = p.iter().map(|q| q[0]).min().unwrap_or(0);
+    let mut r = (0..3).find(|&i| p[i][0] == mx).unwrap_or(0);
+    if p[(r + 1) % 3][0] == mx {
+        r = (r + 1) % 3;
+    }
+    let o = [r, (r + 1) % 3, (r + 2) % 3];
+    let [dadx, dady, c0] = plane::setup_triangle_attr(o.map(|i| p[i][0]), o.map(|i| p[i][1]), o.map(|i| cov[i]));
     let minx = (p.iter().map(|q| q[0]).min().unwrap() >> 8).max(0);
     let maxx = ((p.iter().map(|q| q[0]).max().unwrap() + 255) >> 8).min(wi);
     let miny = (p.iter().map(|q| q[1]).min().unwrap() >> 8).max(0);
     let maxy = ((p.iter().map(|q| q[1]).max().unwrap() + 255) >> 8).min(hi);
     for y in miny..maxy {
         let sy = y * 256 + 128;
-        let row = (y as f32 + 0.5).mul_add(dady, c0);
+        let row = (y as f32 + 0.5) * dady + c0;
         for x in minx..maxx {
             let sx = x * 256 + 128;
             if (0..3).any(|i| e(i, sx, sy) + bias[i] < 0) {
                 continue;
             }
-            visit(x as usize, y as usize, (x as f32 + 0.5).mul_add(dadx, row).clamp(0.0, 1.0));
+            visit(x as usize, y as usize, ((x as f32 + 0.5) * dadx + row).clamp(0.0, 1.0));
         }
     }
 }
@@ -645,18 +682,6 @@ mod tests {
         let _ = linear_attr_axis(1e30, -1e30, 1e-20, -1e-20); // every term extreme
     }
 
-    // The v2-ink start-cap rim triangle: its coverage at pixel (17,70) is the exact 0.9 tie, which the
-    // JIT pixel loop's fused FMA rounds up to A8 230 (native). A naive `c0 + x·dadx + y·dady` with
-    // separate multiply-adds drifts ~6 ULP low and quantises to 229 — the one-step regression this
-    // guards. (The whole scene is gated by `v2-ink` in conformance/passing.txt.)
-    #[test]
-    fn feather_rim_09_tie_rounds_up() {
-        let (w, h) = (20usize, 72usize);
-        let mut mask = vec![0.0f32; w * h];
-        fill_triangle_cov(&mut mask, w, h, [[17.6903, 70.9567], [16.5, 70.0], [17.5, 70.0]], [1.0, 0.0, 1.0]);
-        let c8 = (mask[70 * w + 17] * 255.0).round_ties_even() as i32;
-        assert_eq!(c8, 230, "feather-rim coverage must quantise to the native A8 step (fused FMA eval)");
-    }
 
     // Texel at a given device pixel from the 16.16 DDA.
     fn at(base: i32, step: i32, px: i32) -> (i32, i32) {

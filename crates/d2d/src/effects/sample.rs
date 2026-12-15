@@ -60,6 +60,24 @@ pub fn sample_linear_sel(cx: f32, cy: f32, rx: bool, ry: bool, fetch: impl Fn(i3
     bilin_v128_at(x0, wx, y0, wy, fetch).map(|res| (res >> 7).clamp(0, 255) as f32 / 255.0)
 }
 
+/// A custom pixel shader's LINEAR `sample` of a UNORM8 input at texel-space `(cx, cy)`, as WARP's JIT computes it:
+/// the Q8 address per axis ([`axis`], or [`axis_round`] where `rx`/`ry`), then each column's two texels lerped by the
+/// row weight to `value·128` first (`((c − a)·wy + (a << 8)) >> 1`), and the two columns by the column weight with a
+/// floored 16-bit high multiply. The integer pipeline a pure-copy shader compiles to truncates that to the byte
+/// (`trunc`); any other shader takes it as a float ([`crate::sampling::norm_v128`]) and its 8-bit store rounds (WARP
+/// JIT; a 0/255 checker and +0.3/+0.6-texel taps of eight bitmap sizes, 49 k samples, all exact).
+pub fn sample_linear_yfirst(cx: f32, cy: f32, rx: bool, ry: bool, trunc: bool, fetch: impl Fn(i32, i32) -> [i32; 4]) -> [f32; 4] {
+    let (x0, wx) = if rx { axis_round(cx) } else { axis(cx) };
+    let (y0, wy) = if ry { axis_round(cy) } else { axis(cy) };
+    let (c00, c10, c01, c11) = (fetch(x0, y0), fetch(x0 + 1, y0), fetch(x0, y0 + 1), fetch(x0 + 1, y0 + 1));
+    core::array::from_fn(|k| {
+        let left = ((c01[k] - c00[k]) * wy + (c00[k] << 8)) >> 1;
+        let right = ((c11[k] - c10[k]) * wy + (c10[k] << 8)) >> 1;
+        let v = left + ((((wx as i64) << 8) * (right - left) as i64) >> 16) as i32;
+        if trunc { (v >> 7).clamp(0, 255) as f32 / 255.0 } else { crate::sampling::norm_v128(v) }
+    })
+}
+
 /// Linear-`sample` premultiplied RGBA at texel-space `(cx, cy)`, reproducing WARP's effect-shader
 /// `sample` kernel in its operation order (byte-identical on a captured affine readback). `fetch(x, y)` returns the premultiplied
 /// UNORM8 channels of texel `(x, y)` as `i32`, with the caller's extend/border already applied
@@ -138,10 +156,9 @@ pub fn sample_linear_f32(cx: f32, cy: f32, fetch: impl Fn(i32, i32) -> [f32; 4])
 pub fn sample_linear_f32_sel(cx: f32, cy: f32, rx: bool, ry: bool, fetch: impl Fn(i32, i32) -> [f32; 4]) -> [f32; 4] {
     let (x0, wx) = if rx { axis_round(cx) } else { axis(cx) };
     let (y0, wy) = if ry { axis_round(cy) } else { axis(cy) };
-    let (fx, fy) = (wx as f32 / 256.0, wy as f32 / 256.0);
-    let (c00, c10, c01, c11) = (fetch(x0, y0), fetch(x0 + 1, y0), fetch(x0, y0 + 1), fetch(x0 + 1, y0 + 1));
-    let (w00, w10, w01, w11) = ((1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy);
-    core::array::from_fn(|k| c00[k] * w00 + c10[k] * w10 + c01[k] * w01 + c11[k] * w11)
+    // WARP lerps each column's two texels first, then across, as its float blit does (VM, Koh's Chromatic Aberration:
+    // a weighted sum of the four texels is an ulp off on 8882 of 16384 px).
+    crate::sampling::bilinear_f32((x0, wx), (y0, wy), fetch)
 }
 
 #[cfg(test)]

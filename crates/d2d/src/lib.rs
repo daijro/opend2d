@@ -45,6 +45,7 @@ pub mod text;
 
 
 // Phase 1A: state, lifecycle and the public API.
+pub(crate) mod batch;
 pub mod command;
 /// `ID2D1CommandList::Stream` replay (ffirects agent).
 pub mod command_stream;
@@ -52,6 +53,7 @@ pub mod context;
 pub mod factory;
 pub mod resource;
 pub mod state;
+pub(crate) mod tiling;
 
 pub use command::CommandList;
 pub use context::{bitmap_target, BrushImage, DeviceContext, PixelBrush};

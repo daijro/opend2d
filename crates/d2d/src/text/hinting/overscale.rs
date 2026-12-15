@@ -336,15 +336,16 @@ fn phase_shift(
 /// Native's GDI-classic x-overscale post-pass. Squeezes `x` (current x, one
 /// per glyph-zone point incl. phantoms) in place using the link memory and the global `overscale`
 /// (16.16). `org_x` is the scaled original x; `last` is the last real contour point index (phantoms
-/// follow at `last+1..=last+4`). Returns each point's cached shift (unused by the renderer).
-pub fn execute_phase_control(x: &mut [i32], org_x: &[i32], links: &mut [LinkRec], overscale: i32, last: i32) {
+/// follow at `last+1..=last+4`). Returns each point's cached shift (SHC adds its reference's).
+pub fn execute_phase_control(x: &mut [i32], org_x: &[i32], links: &mut [LinkRec], overscale: i32, last: i32) -> Vec<i32> {
     let npts = (last + 5).max(0) as usize;
     if npts == 0 || npts > x.len() {
-        return;
+        return Vec::new();
     }
     let has_broken = links[..npts].iter().any(|l| l.flags & 1 != 0);
     let mut shift = vec![0i32; npts];
     for p in 0..npts as i32 {
         phase_shift(x, org_x, links, &mut shift, overscale, has_broken, last, p);
     }
+    shift
 }

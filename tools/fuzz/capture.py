@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 r"""Capture native oracles for the differential diff.
 
-    tools/fuzz/capture.py <scenes_dir> <out_dir> [--cold] [--faces=r25|a,b,c]
+    tools/fuzz/capture.py <scenes_dir> <out_dir> [--cold] [--faces=r25|full|a,b,c]
 
 *scenes_dir* holds generated scenes ``fz-<seed>.json`` (write them with the generator, e.g.
 ``cargo run -q -p harness --bin fuzz-gen -- <scenes_dir> <count> <start-seed>``). This renders each one
@@ -24,9 +24,10 @@ import vmcap
 
 def main(argv):
     cold = "--cold" in argv
-    # --faces=r25 (the round-25 set) or --faces=a,b,c (face file stems): the cold collection's faces.
+    # --faces=r25 (the round-25 set), --faces=full (every face, text parity) or --faces=a,b,c (face file stems,
+    # a collection with its .ttc): the cold collection's faces.
     faces = next((a.split("=", 1)[1] for a in argv if a.startswith("--faces=")), None)
-    faces = vmcap.FONTS25 if faces == "r25" else faces.split(",") if faces else None
+    faces = vmcap.FONTS25 if faces == "r25" else vmcap.FONTS_FULL if faces == "full" else faces.split(",") if faces else None
     argv = [a for a in argv if a != "--cold" and not a.startswith("--faces=")]
     if len(argv) != 2:
         print(__doc__)

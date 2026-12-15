@@ -75,6 +75,8 @@ pub(crate) struct ContextObj {
     /// `DrawText`/`DrawGlyphRun` rejects ≥ 2^15 under a GDI measuring mode), so the em-reject guard is
     /// skipped while this is set.
     in_layout_draw: std::cell::Cell<bool>,
+    /// Inside DrawPaintGlyphRun: its run's monochrome glyphs do not draw.
+    paint_only: std::cell::Cell<bool>,
     /// Scratch memory DC + DIB section live between `ID2D1GdiInteropRenderTarget::GetDC` and `ReleaseDC`.
     #[cfg(windows)]
     gdi: RefCell<Option<GdiScratch>>,
@@ -203,6 +205,7 @@ impl ContextObj {
                 tileSize: D2D_SIZE_U { width: 1024, height: 1024 },
             }),
             in_layout_draw: std::cell::Cell::new(false),
+            paint_only: std::cell::Cell::new(false),
             #[cfg(windows)]
             gdi: RefCell::new(None),
         }
@@ -333,6 +336,8 @@ fn read_params(p: &IDWriteRenderingParams) -> RenderingParams {
             no_snap: false,
             // Set per draw by the device context, like the blend.
             raster_clip: None,
+            clip_px: None,
+            paint_only: false,
         }
     }
 }
@@ -516,6 +521,20 @@ fn brush_props(p: *const D2D1_BRUSH_PROPERTIES) -> (f32, Option<[f32; 6]>) {
 }
 
 /// The authored brush transform the facade echoes back (identity when no `D2D1_BRUSH_PROPERTIES`).
+/// The core brush of an image brush: it realizes its image (bitmap, command list or effect output) over `source` and samples
+/// that as a bitmap brush (`DeviceContext::create_image_brush`). Shared by `CreateImageBrush` and a brush rebuilt after a setter.
+pub(crate) fn image_pixel_brush(dc: &mut d2d::DeviceContext, img: &ID2D1Image, source: &D2D_RECT_F, extend: [u32; 2], interp: u32, opacity: f32, transform: Option<[f32; 6]>) -> WResult<d2d::PixelBrush> {
+    let source = rectf(source);
+    if let Ok(l) = img.cast_object_ref::<CommandListObj>() {
+        return Ok(dc.create_image_brush(d2d::BrushImage::CommandList(&l.list.clone()), source, extend, interp, opacity, transform));
+    }
+    match super::image::image_target_of(img) {
+        Some(DrawTarget::Bitmap(b)) => Ok(dc.create_image_brush(d2d::BrushImage::Bitmap(&b), source, extend, interp, opacity, transform)),
+        Some(DrawTarget::Effect(e, _)) => Ok(dc.create_image_brush(d2d::BrushImage::Effect(&e), source, extend, interp, opacity, transform)),
+        None => Err(windows_core::Error::from(E_NOTIMPL)),
+    }
+}
+
 fn brush_mx(p: *const D2D1_BRUSH_PROPERTIES) -> Matrix3x2 {
     if p.is_null() { Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 } } else { unsafe { &*p }.transform }
 }
@@ -535,27 +554,19 @@ fn mesh_patch(p: &D2D1_GRADIENT_MESH_PATCH) -> MeshPatch {
     }
 }
 
-/// Recover a `GeometryObj` and return its core geometry.
-fn geom_of(g: Ref<ID2D1Geometry>) -> Option<Geometry> {
-    g.as_ref()?.cast_object_ref::<GeometryObj>().ok().map(|o| o.geometry())
-}
-
 /// The intrinsic DIP bounds of an `ID2D1Image` for `GetImage{Local,World}Bounds`: a bitmap's pixel
 /// rect scaled to DIPs, an effect's finite output bounds, or the empty rect for an infinite image
 /// (Flood/Border/Tile output, a command list) — as native returns `(0,0,0,0)` for an infinite image.
 fn image_bounds_dip(img: Ref<ID2D1Image>) -> WResult<[f32; 4]> {
-    match image_target(img) {
-        Some(DrawTarget::Bitmap(b)) => Ok([0.0, 0.0, b.width as f32 * 96.0 / b.dpi.0, b.height as f32 * 96.0 / b.dpi.1]),
-        Some(DrawTarget::Effect(e, _)) => Ok(e.intrinsic_bounds().unwrap_or([0.0; 4])),
-        None => Ok([0.0; 4]),
-    }
+    Ok(target_bounds_dip(&image_target(img)))
 }
 
-fn stroke_of(s: Ref<ID2D1StrokeStyle>) -> StrokeStyle {
-    s.as_ref()
-        .and_then(|s| s.cast_object_ref::<StrokeStyleObj>().ok())
-        .map(|o| o.style.clone())
-        .unwrap_or_default()
+fn target_bounds_dip(t: &Option<DrawTarget>) -> [f32; 4] {
+    match t {
+        Some(DrawTarget::Bitmap(b)) => [0.0, 0.0, b.width as f32 * 96.0 / b.dpi.0, b.height as f32 * 96.0 / b.dpi.1],
+        Some(DrawTarget::Effect(e, _)) => e.intrinsic_bounds().unwrap_or([0.0; 4]),
+        None => [0.0; 4],
+    }
 }
 
 impl ContextObj {
@@ -613,18 +624,18 @@ impl ContextObj {
         self.guard_draw(|| {
             let mut ctx = self.inner.borrow_mut();
             if let Ok(s) = b.cast_object_ref::<SolidBrushObj>() {
-                // Rebuild the core brush from the facade's *current* colour/opacity so a post-creation
-                // SetColor/SetOpacity reaches the fill (and the recorded command) — native does.
-                let (cc, op) = s.current();
-                let brush = ctx.dc.create_solid_color_brush(col(&cc), Some(op));
+                // The brush's *current* state reaches the fill (and the recorded command), as native's does.
+                let brush = s.live(&ctx.dc);
                 match geom {
                     Geometry::Rect(r) if rect_fastpath => ctx.dc.fill_rectangle(r, &brush),
                     g => ctx.dc.fill_geometry(&g, &brush),
                 }
             } else if let Ok(p) = b.cast_object_ref::<PixelBrushObj>() {
+                let brush = p.live(&mut ctx.dc);
                 match geom {
-                    Geometry::Rect(r) => ctx.dc.fill_rectangle_brush(r, &p.brush),
-                    g => ctx.dc.fill_geometry_brush(&g, &p.brush),
+                    Geometry::Rect(r) if rect_fastpath => ctx.dc.fill_rectangle_call_brush(r, &brush),
+                    Geometry::Rect(r) => ctx.dc.fill_rectangle_brush(r, &brush),
+                    g => ctx.dc.fill_geometry_brush(&g, &brush),
                 }
             }
         });
@@ -643,9 +654,11 @@ impl ContextObj {
         self.guard_draw(|| {
             let mut ctx = self.inner.borrow_mut();
             if let Ok(s) = b.cast_object_ref::<SolidBrushObj>() {
-                ctx.dc.fill_opacity_mask(src, &s.brush, content, dest, source);
+                let brush = s.live(&ctx.dc);
+                ctx.dc.fill_opacity_mask(src, &brush, content, dest, source);
             } else if let Ok(p) = b.cast_object_ref::<PixelBrushObj>() {
-                ctx.dc.fill_opacity_mask_brush(src, &p.brush, content, dest, source);
+                let brush = p.live(&mut ctx.dc);
+                ctx.dc.fill_opacity_mask_brush(src, &brush, content, dest, source);
             }
         });
     }
@@ -656,9 +669,11 @@ impl ContextObj {
         self.guard_draw(|| {
             let mut ctx = self.inner.borrow_mut();
             if let Ok(s) = b.cast_object_ref::<SolidBrushObj>() {
-                ctx.dc.draw_geometry(&geom, &s.brush, width, &style);
+                let brush = s.live(&ctx.dc);
+                ctx.dc.draw_geometry(&geom, &brush, width, &style);
             } else if let Ok(p) = b.cast_object_ref::<PixelBrushObj>() {
-                ctx.dc.draw_geometry_brush(&geom, &p.brush, width, &style);
+                let brush = p.live(&mut ctx.dc);
+                ctx.dc.draw_geometry_brush(&geom, &brush, width, &style);
             }
         });
     }
@@ -669,11 +684,26 @@ impl ContextObj {
     #[allow(clippy::too_many_arguments)]
     fn push_layer(&self, bounds: D2D_RECT_F, mask: &Option<ID2D1Geometry>, mask_aa: D2D1_ANTIALIAS_MODE, t: &Matrix3x2, opacity: f32, brush: &Option<ID2D1Brush>, options: u32) {
         self.guard_draw(|| {
-            let mask_geom = mask.as_ref().and_then(|g| g.cast_object_ref::<GeometryObj>().ok()).map(|o| o.geometry());
             let mut ctx = self.inner.borrow_mut();
+            let mask_obj = mask.as_ref().and_then(|g| g.cast_object_ref::<GeometryObj>().ok());
             let brush_obj = brush.as_ref().and_then(|b| b.cast_object_ref::<PixelBrushObj>().ok());
-            let solid = brush.as_ref().and_then(|b| b.cast_object_ref::<SolidBrushObj>().ok()).map(|s| s.brush.as_pixel_brush());
-            ctx.dc.push_layer(rectf(&bounds), mask_geom.as_ref(), mask_aa.0 as u32, Some([t.M11, t.M12, t.M21, t.M22, t.M31, t.M32]), opacity, brush_obj.map(|o| &o.brush).or(solid.as_ref()), options);
+            let solid_obj = brush.as_ref().and_then(|b| b.cast_object_ref::<SolidBrushObj>().ok());
+            // In d2d1's order the core latches WRONG_STATE for a not-in-draw push first; only once in draw
+            // do we reject a mask geometry or opacity brush from another factory (WRONG_FACTORY). The layer
+            // still pushes (the foreign mask dropped) so the layer stack stays balanced — the latched error
+            // discards the frame anyway.
+            let in_draw = ctx.dc.is_in_draw();
+            let foreign = |f: &Option<ID2D1Factory>| f.as_ref().is_some_and(|f| f.as_raw() != self.factory.as_raw());
+            let mask_f = mask_obj.as_ref().is_some_and(|o| foreign(&o.owning_factory()));
+            let brush_f = brush_obj.as_ref().is_some_and(|o| foreign(&o.factory))
+                || solid_obj.as_ref().is_some_and(|o| foreign(&o.factory));
+            if in_draw && (mask_f || brush_f) {
+                ctx.dc.latch_error(windows_core::HRESULT(0x8899_0012u32 as i32));
+            }
+            let mask_geom = if in_draw && mask_f { None } else { mask_obj.map(|o| o.geometry()) };
+            let solid = solid_obj.map(|s| s.live(&ctx.dc).as_pixel_brush());
+            let pixel = brush_obj.map(|o| o.live(&mut ctx.dc));
+            ctx.dc.push_layer(rectf(&bounds), mask_geom.as_ref(), mask_aa.0 as u32, Some([t.M11, t.M12, t.M21, t.M22, t.M31, t.M32]), opacity, pixel.as_ref().or(solid.as_ref()), options);
         });
     }
 
@@ -726,7 +756,8 @@ impl ContextObj {
         let flow = unsafe { fmt.GetFlowDirection() }.0 as u8;
         let (mut lm, mut ls, mut lb) = (DWRITE_LINE_SPACING_METHOD(0), 0.0f32, 0.0f32);
         let _ = unsafe { fmt.GetLineSpacing(&mut lm, &mut ls, &mut lb) };
-        let tf = TextFormat { em, base_rtl: rtl != 0, align: align as u8, wrap: wrap as u8, para, flow, line_spacing: (lm.0 as u8, ls, lb) };
+        let tab = unsafe { fmt.GetIncrementalTabStop() };
+        let tf = TextFormat { em, base_rtl: rtl != 0, align: align as u8, wrap: wrap as u8, para, flow, line_spacing: (lm.0 as u8, ls, lb), tab };
         // Native's DrawText resolves system font fallback (CJK/Thai/Arabic → a covering family); drive
         // the core's fallback path with our system collection as the candidate loader, so a complex
         // script renders its glyphs, not tofu. `locale` steers Han unification.
@@ -783,9 +814,11 @@ impl ContextObj {
                 ctx.dc.push_text_clip([o[0], o[1], o[0] + w, o[1] + h])
             });
             if let Ok(sb) = b.cast_object_ref::<SolidBrushObj>() {
-                ctx.dc.draw_text_fallback(&text, bytes, idx, &locale, &tf, m, r, &sb.brush, &params, options.0 & 4 != 0, sims, &coords, shaper_vars, &[], None, &[], &[], &[], &[], load);
+                let live = sb.live(&ctx.dc);
+                ctx.dc.draw_text_fallback(&text, bytes, idx, &locale, &tf, m, r, &live, &params, options.0 & 4 != 0, sims, &coords, shaper_vars, &[], None, &[], &[], &[], &[], load);
             } else if let Ok(pb) = b.cast_object_ref::<PixelBrushObj>() {
-                ctx.dc.draw_text_fallback_brush(&text, bytes, idx, &locale, &tf, m, r, &pb.brush, &params, options.0 & 4 != 0, sims, &coords, shaper_vars, &[], None, &[], &[], &[], &[], load);
+                let live = pb.live(&mut ctx.dc);
+                ctx.dc.draw_text_fallback_brush(&text, bytes, idx, &locale, &tf, m, r, &live, &params, options.0 & 4 != 0, sims, &coords, shaper_vars, &[], None, &[], &[], &[], &[], load);
             }
             if let Some(layer) = clip {
                 ctx.dc.pop_text_clip(layer);
@@ -851,6 +884,7 @@ impl ContextObj {
             Err(_) => Vec::new(),
         };
         let coords = d2d::text::variations::normalized_from_dwrite(bytes, idx, &axis_vals);
+        let coords_fixed = d2d::text::variations::normalized_from_dwrite_fixed(bytes, idx, &axis_vals);
         let gr = GlyphRun {
             font_data: bytes,
             face_index: idx,
@@ -865,21 +899,26 @@ impl ContextObj {
             no_snap: true,
             simulations: sims,
             coords: &coords,
+            coords_fixed: &coords_fixed,
         };
         self.guard_draw(|| {
             let mut ctx = self.inner.borrow_mut();
             let mut params = ctx.text_params;
             params.rasterizer = face_rasterizer(face);
-            // A colour palette means `DrawPaintGlyphRun` (COLRv1 paint tree); its own palette colours apply,
-            // not the brush, so the colour path stays solid-only. A plain run takes any brush.
+            params.paint_only = self.paint_only.get();
+            // A colour palette means `DrawPaintGlyphRun` (COLRv1 paint tree); its own palette colours apply, the
+            // brush where a paint takes the foreground.
             if let Ok(sb) = b.cast_object_ref::<SolidBrushObj>() {
+                let brush = sb.live(&ctx.dc);
                 match palette {
-                    Some(p) => { ctx.dc.draw_color_glyph_run(&gr, &sb.brush, p, &params); }
-                    None => { ctx.dc.draw_glyph_run(&gr, &sb.brush, &params); }
+                    Some(p) => { ctx.dc.draw_color_glyph_run(&gr, &brush, p, &params); }
+                    None => { ctx.dc.draw_glyph_run(&gr, &brush, &params); }
                 }
             } else if let Ok(pb) = b.cast_object_ref::<PixelBrushObj>() {
-                if palette.is_none() {
-                    ctx.dc.draw_glyph_run_brush(&gr, &pb.brush, &params);
+                let brush = pb.live(&mut ctx.dc);
+                match palette {
+                    Some(p) => { ctx.dc.draw_color_glyph_run_with_brush(&gr, &brush, p, &params); }
+                    None => { ctx.dc.draw_glyph_run_brush(&gr, &brush, &params); }
                 }
             }
         });
@@ -948,6 +987,26 @@ impl ContextObj {
             }
         }
         true
+    }
+
+    /// Return D2DERR_WRONG_FACTORY directly (the `Create*` call's own HRESULT, not a deferred draw
+    /// error) when `rf` is not this context's factory — the resource-identity check a `Create*` that
+    /// takes another resource makes before using it, as native does. `check_factory` is the draw-call
+    /// (latch-deferred) sibling.
+    fn require_factory(&self, rf: &Option<ID2D1Factory>) -> WResult<()> {
+        if rf.as_ref().is_some_and(|rf| rf.as_raw() != self.factory.as_raw()) {
+            return Err(windows_core::Error::from(windows_core::HRESULT(0x8899_0012u32 as i32)));
+        }
+        Ok(())
+    }
+
+    /// The stroke style for a draw, or `None` (having latched WRONG_FACTORY) when it is from another
+    /// factory — the caller then bails. A missing or non-ours style is the default, as `stroke_of` gives.
+    fn checked_stroke(&self, s: Ref<ID2D1StrokeStyle>) -> Option<StrokeStyle> {
+        match s.as_ref().and_then(|s| s.cast_object_ref::<StrokeStyleObj>().ok()) {
+            Some(o) => self.check_factory(&o.factory).then(|| o.style.clone()),
+            None => Some(StrokeStyle::default()),
+        }
     }
 
     fn draw_bitmap(&self, bitmap: Ref<ID2D1Bitmap>, dest: *const D2D_RECT_F, opacity: f32, interp: u32, source: *const D2D_RECT_F) {
@@ -1181,26 +1240,36 @@ impl ID2D1RenderTarget_Impl for ContextObj_Impl {
         Ok(MeshObj::new(self.factory_iface()).into())
     }
     fn DrawLine(&self, p0: &Vector2, p1: &Vector2, b: Ref<ID2D1Brush>, w: f32, s: Ref<ID2D1StrokeStyle>) {
-        let style = s.as_ref().and_then(|s| s.cast_object_ref::<StrokeStyleObj>().ok()).map(|o| o.style.clone());
+        let sobj = s.as_ref().and_then(|s| s.cast_object_ref::<StrokeStyleObj>().ok());
+        // A stroke style from another factory is WRONG_FACTORY.
+        if !self.check_factory(&sobj.as_ref().and_then(|o| o.factory.clone())) {
+            return;
+        }
+        let style = sobj.map(|o| o.style.clone());
         let Some(brush) = b.as_ref() else { return self.latch_invalid() };
         self.guard_draw(|| {
             let mut ctx = self.inner.borrow_mut();
             if let Ok(sb) = brush.cast_object_ref::<SolidBrushObj>() {
-                ctx.dc.draw_line(vec2(p0), vec2(p1), &sb.brush, w, style.as_ref());
+                let live = sb.live(&ctx.dc);
+                ctx.dc.draw_line(vec2(p0), vec2(p1), &live, w, style.as_ref());
             } else if let Ok(pb) = brush.cast_object_ref::<PixelBrushObj>() {
-                ctx.dc.draw_line_brush(vec2(p0), vec2(p1), &pb.brush, w, style.as_ref());
+                let live = pb.live(&mut ctx.dc);
+                ctx.dc.draw_line_brush(vec2(p0), vec2(p1), &live, w, style.as_ref());
             }
         });
     }
     fn DrawRectangle(&self, rect: *const D2D_RECT_F, brush: Ref<ID2D1Brush>, width: f32, style: Ref<ID2D1StrokeStyle>) {
-        let (rect, style) = (rectf(unsafe { &*rect }), stroke_of(style));
+        let rect = rectf(unsafe { &*rect });
+        let Some(style) = self.checked_stroke(style) else { return };
         let Some(b) = brush.as_ref() else { return self.latch_invalid() };
         self.guard_draw(|| {
             let mut ctx = self.inner.borrow_mut();
             if let Ok(s) = b.cast_object_ref::<SolidBrushObj>() {
-                ctx.dc.draw_rectangle(rect, &s.brush, width, &style);
+                let live = s.live(&ctx.dc);
+                ctx.dc.draw_rectangle(rect, &live, width, &style);
             } else if let Ok(p) = b.cast_object_ref::<PixelBrushObj>() {
-                ctx.dc.draw_rectangle_brush(rect, &p.brush, width, &style);
+                let live = p.live(&mut ctx.dc);
+                ctx.dc.draw_rectangle_brush(rect, &live, width, &style);
             }
         });
     }
@@ -1209,7 +1278,8 @@ impl ID2D1RenderTarget_Impl for ContextObj_Impl {
     }
     fn DrawRoundedRectangle(&self, rr: *const D2D1_ROUNDED_RECT, brush: Ref<ID2D1Brush>, width: f32, style: Ref<ID2D1StrokeStyle>) {
         let r = unsafe { &*rr };
-        self.draw(Geometry::Rounded { rect: rectf(&r.rect), radius: [r.radiusX, r.radiusY] }, brush, width, stroke_of(style));
+        let Some(style) = self.checked_stroke(style) else { return };
+        self.draw(Geometry::Rounded { rect: rectf(&r.rect), radius: [r.radiusX, r.radiusY] }, brush, width, style);
     }
     fn FillRoundedRectangle(&self, rr: *const D2D1_ROUNDED_RECT, brush: Ref<ID2D1Brush>) {
         let r = unsafe { &*rr };
@@ -1217,7 +1287,8 @@ impl ID2D1RenderTarget_Impl for ContextObj_Impl {
     }
     fn DrawEllipse(&self, ellipse: *const D2D1_ELLIPSE, brush: Ref<ID2D1Brush>, width: f32, style: Ref<ID2D1StrokeStyle>) {
         let e = unsafe { &*ellipse };
-        self.draw(Geometry::Ellipse { center: [e.point.X, e.point.Y], radius: [e.radiusX, e.radiusY] }, brush, width, stroke_of(style));
+        let Some(style) = self.checked_stroke(style) else { return };
+        self.draw(Geometry::Ellipse { center: [e.point.X, e.point.Y], radius: [e.radiusX, e.radiusY] }, brush, width, style);
     }
     fn FillEllipse(&self, ellipse: *const D2D1_ELLIPSE, brush: Ref<ID2D1Brush>) {
         let e = unsafe { &*ellipse };
@@ -1228,7 +1299,8 @@ impl ID2D1RenderTarget_Impl for ContextObj_Impl {
         if !self.check_factory(&obj.owning_factory()) {
             return;
         }
-        self.draw(obj.geometry(), brush, width, stroke_of(style));
+        let Some(style) = self.checked_stroke(style) else { return };
+        self.draw(obj.geometry(), brush, width, style);
     }
     fn FillGeometry(&self, geometry: Ref<ID2D1Geometry>, brush: Ref<ID2D1Brush>, _opacity: Ref<ID2D1Brush>) {
         let Some(obj) = geometry.as_ref().and_then(|g| g.cast_object_ref::<GeometryObj>().ok()) else { return self.latch_invalid() };
@@ -1244,6 +1316,10 @@ impl ID2D1RenderTarget_Impl for ContextObj_Impl {
         if !self.inner.borrow_mut().dc.aliased_draw_check() {
             return;
         }
+        // Native rejects a mesh from another factory (WRONG_FACTORY, after the state/aliased check).
+        if !self.check_factory(&mesh.factory) {
+            return;
+        }
         let Some(brush) = b.as_ref() else { return self.latch_invalid() };
         // Each triangle is filled on its own (so overlapping triangles double-cover), as native does.
         // Native's FillMesh rasterizes each triangle like a D3D triangle (1/256 snap + top-left), not
@@ -1253,12 +1329,14 @@ impl ID2D1RenderTarget_Impl for ContextObj_Impl {
         self.guard_draw(|| {
             let mut ctx = self.inner.borrow_mut();
             if let Ok(s) = brush.cast_object_ref::<SolidBrushObj>() {
+                let live = s.live(&ctx.dc);
                 for t in &tris {
-                    ctx.dc.fill_mesh_solid(t, &s.brush);
+                    ctx.dc.fill_mesh_solid(t, &live);
                 }
             } else if let Ok(p) = brush.cast_object_ref::<PixelBrushObj>() {
+                let live = p.live(&mut ctx.dc);
                 for t in &tris {
-                    ctx.dc.fill_mesh_brush(t, &p.brush);
+                    ctx.dc.fill_mesh_brush(t, &live);
                 }
             }
         });
@@ -1301,6 +1379,7 @@ impl ID2D1RenderTarget_Impl for ContextObj_Impl {
     }
     fn SetTextRenderingParams(&self, p: Ref<IDWriteRenderingParams>) {
         let mut c = self.inner.borrow_mut();
+        c.dc.note_text_rendering_params(p.as_ref().is_some());
         c.text_params = p.as_ref().map(read_params).unwrap_or_else(system_text_params);
         c.text_params_obj = p.as_ref().cloned();
     }
@@ -1550,23 +1629,10 @@ impl ID2D1DeviceContext_Impl for ContextObj_Impl {
     }
     fn CreateImageBrush(&self, image: Ref<ID2D1Image>, imageprops: *const D2D1_IMAGE_BRUSH_PROPERTIES, brushprops: *const D2D1_BRUSH_PROPERTIES) -> WResult<ID2D1ImageBrush> {
         let img = image.as_ref().ok_or(windows_core::Error::from(E_NOTIMPL))?.clone();
-        let target = image_target(image);
         let ip = unsafe { &*imageprops };
         let (opacity, transform) = brush_props(brushprops);
-        let (source, extend, interp) = (rectf(&ip.sourceRectangle), [ip.extendModeX.0 as u32, ip.extendModeY.0 as u32], ip.interpolationMode.0 as u32);
-        // The brush realizes its image (bitmap, command list or effect output) over sourceRectangle
-        // and samples that as a bitmap brush (`DeviceContext::create_image_brush`).
-        let list = img.cast_object_ref::<CommandListObj>().ok().map(|l| l.list.clone());
-        let brush = if let Some(list) = list {
-            self.inner.borrow_mut().dc.create_image_brush(d2d::BrushImage::CommandList(&list), source, extend, interp, opacity, transform)
-        } else {
-            let mut ctx = self.inner.borrow_mut();
-            match target {
-                Some(DrawTarget::Bitmap(b)) => ctx.dc.create_image_brush(d2d::BrushImage::Bitmap(&b), source, extend, interp, opacity, transform),
-                Some(DrawTarget::Effect(e, _)) => ctx.dc.create_image_brush(d2d::BrushImage::Effect(&e), source, extend, interp, opacity, transform),
-                None => return Err(windows_core::Error::from(E_NOTIMPL)),
-            }
-        };
+        let (extend, interp) = ([ip.extendModeX.0 as u32, ip.extendModeY.0 as u32], ip.interpolationMode.0 as u32);
+        let brush = image_pixel_brush(&mut self.inner.borrow_mut().dc, &img, &ip.sourceRectangle, extend, interp, opacity, transform)?;
         let params = BrushParams::Image {
             extend: [ip.extendModeX, ip.extendModeY],
             interp: ip.interpolationMode,
@@ -1611,8 +1677,11 @@ impl ID2D1DeviceContext_Impl for ContextObj_Impl {
         true.into()
     }
     fn GetImageLocalBounds(&self, i: Ref<ID2D1Image>) -> WResult<D2D_RECT_F> {
-        let dip = image_bounds_dip(i)?;
-        let b = self.inner.borrow().dc.image_local_bounds(dip);
+        let target = image_target(i);
+        let dip = target_bounds_dip(&target);
+        // A bitmap's local bounds are its DIP size as it is (VM: a 16x11 bitmap at 120 dpi reads 16 by 11).
+        let dc = &self.inner.borrow().dc;
+        let b = if matches!(target, Some(DrawTarget::Bitmap(_))) && dc.get_unit_mode() == 0 { dip } else { dc.image_local_bounds(dip) };
         Ok(D2D_RECT_F { left: b[0], top: b[1], right: b[2], bottom: b[3] })
     }
     fn GetImageWorldBounds(&self, i: Ref<ID2D1Image>) -> WResult<D2D_RECT_F> {
@@ -1648,6 +1717,7 @@ impl ID2D1DeviceContext_Impl for ContextObj_Impl {
             no_snap: false,
             simulations: sims,
             coords: &[],
+            coords_fixed: &[],
         };
         let ctx = self.inner.borrow();
         let mut params = ctx.text_params;
@@ -1807,7 +1877,10 @@ fn empty_geometry() -> d2d::geometry::Geometry {
 // Geometry realizations (DC1) are not implemented — no passing scene uses them.
 impl ID2D1DeviceContext1_Impl for ContextObj_Impl {
     fn CreateFilledGeometryRealization(&self, g: Ref<ID2D1Geometry>, t: f32) -> WResult<ID2D1GeometryRealization> {
-        let geom = geom_of(g).ok_or(windows_core::Error::from(E_NOTIMPL))?;
+        // A geometry from another factory is WRONG_FACTORY, checked before the geometry is used.
+        let gobj = g.as_ref().and_then(|g| g.cast_object_ref::<GeometryObj>().ok()).ok_or(windows_core::Error::from(E_NOTIMPL))?;
+        self.require_factory(&gobj.owning_factory())?;
+        let geom = gobj.geometry();
         if d2d::geometry::realization::realization_clips_empty(&geom, None) {
             return Ok(RealizationObj { geom: empty_geometry(), stroke: None, tolerance: t, factory: Some(self.factory_iface()) }.into());
         }
@@ -1817,13 +1890,21 @@ impl ID2D1DeviceContext1_Impl for ContextObj_Impl {
         Ok(RealizationObj { geom: geom.realized(), stroke: None, tolerance: t, factory: Some(self.factory_iface()) }.into())
     }
     fn CreateStrokedGeometryRealization(&self, g: Ref<ID2D1Geometry>, t: f32, w: f32, s: Ref<ID2D1StrokeStyle>) -> WResult<ID2D1GeometryRealization> {
-        let geom = geom_of(g).ok_or(windows_core::Error::from(E_NOTIMPL))?;
+        // A geometry from another factory is WRONG_FACTORY, checked before the geometry is used.
+        let gobj = g.as_ref().and_then(|g| g.cast_object_ref::<GeometryObj>().ok()).ok_or(windows_core::Error::from(E_NOTIMPL))?;
+        self.require_factory(&gobj.owning_factory())?;
+        let geom = gobj.geometry();
+        // A stroke style from another factory is WRONG_FACTORY, checked before the style is used.
+        let st_obj = s.as_ref().and_then(|s| s.cast_object_ref::<StrokeStyleObj>().ok());
+        if let Some(o) = st_obj.as_ref() {
+            self.require_factory(&o.factory)?;
+        }
+        let st = st_obj.as_ref().map(|o| o.style.clone()).unwrap_or_default();
         // A NaN width bakes an empty realization before the geometry is looked at: S_OK even for a geometry
         // whose width-1 realization is BAD_NUMBER (r17 22090: the same rounded rect at width 0.99 is BAD).
         if w.is_nan() {
-            return Ok(RealizationObj { geom, stroke: Some((0.0, stroke_of(s))), tolerance: t, factory: Some(self.factory_iface()) }.into());
+            return Ok(RealizationObj { geom, stroke: Some((0.0, st)), tolerance: t, factory: Some(self.factory_iface()) }.into());
         }
-        let st = stroke_of(s);
         if d2d::geometry::realization::realization_clips_empty(&geom, Some((w, &st))) {
             return Ok(RealizationObj { geom: empty_geometry(), stroke: Some((0.0, st)), tolerance: t, factory: Some(self.factory_iface()) }.into());
         }
@@ -1838,15 +1919,21 @@ impl ID2D1DeviceContext1_Impl for ContextObj_Impl {
     fn DrawGeometryRealization(&self, g: Ref<ID2D1GeometryRealization>, b: Ref<ID2D1Brush>) {
         let Some(r) = g.as_ref().and_then(|g| g.cast_object_ref::<RealizationObj>().ok()) else { return self.latch_invalid() };
         let Some(b) = b.as_ref() else { return self.latch_invalid() };
+        // A realization from another factory is WRONG_FACTORY.
+        if !self.check_factory(&r.factory) {
+            return;
+        }
         // A filled realization bakes native's feather mesh; a stroked one re-rasters. The core's
         // `draw_geometry_realization` does both — not the ordinary fill/stroke AA path. A gradient/
         // bitmap/image brush can't ride the baked flat-colour mesh, so it re-rasters (native's
         // intermediate path) via `draw_geometry_realization_brush`.
         let mut ctx = self.inner.borrow_mut();
         if let Ok(sb) = b.cast_object_ref::<SolidBrushObj>() {
-            ctx.dc.draw_geometry_realization(&r.geom, r.stroke.as_ref(), r.tolerance, &sb.brush);
+            let live = sb.live(&ctx.dc);
+            ctx.dc.draw_geometry_realization(&r.geom, r.stroke.as_ref(), r.tolerance, &live);
         } else if let Ok(pb) = b.cast_object_ref::<PixelBrushObj>() {
-            ctx.dc.draw_geometry_realization_brush(&r.geom, r.stroke.as_ref(), r.tolerance, &pb.brush);
+            let live = pb.live(&mut ctx.dc);
+            ctx.dc.draw_geometry_realization_brush(&r.geom, r.stroke.as_ref(), r.tolerance, &live);
         }
     }
 }
@@ -1909,7 +1996,7 @@ impl ID2D1DeviceContext2_Impl for ContextObj_Impl {
                 }
             }
         }
-        let lut = self.inner.borrow().dc.create_lookup_table3d([ext[0], ext[1], ext[2]], data).map_err(windows_core::Error::from)?;
+        let lut = self.inner.borrow().dc.create_lookup_table3d([ext[0], ext[1], ext[2]], data, p.0 as u32).map_err(windows_core::Error::from)?;
         Ok(LutObj { lut, factory: Some(self.factory_iface()) }.into())
     }
     fn CreateImageSourceFromDxgi(&self, s: *const Option<windows::Win32::Graphics::Dxgi::IDXGISurface>, sc: u32, _cs: windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_TYPE, _o: D2D1_IMAGE_SOURCE_FROM_DXGI_OPTIONS) -> WResult<ID2D1ImageSource> {
@@ -1944,19 +2031,33 @@ impl ID2D1DeviceContext2_Impl for ContextObj_Impl {
     fn DrawInk(&self, i: Ref<ID2D1Ink>, b: Ref<ID2D1Brush>, s: Ref<ID2D1InkStyle>) {
         let Some(ink) = i.as_ref().and_then(|i| i.cast_object_ref::<InkObj>().ok()) else { return self.latch_invalid() };
         let Some(b) = b.as_ref() else { return self.latch_invalid() };
+        // An ink from another factory is WRONG_FACTORY.
+        if !self.check_factory(&ink.factory) {
+            return;
+        }
         let so = s.as_ref().and_then(|s| s.cast_object_ref::<InkStyleObj>().ok());
+        // An ink style from another factory is WRONG_FACTORY.
+        if !self.check_factory(&so.as_ref().and_then(|o| o.factory.clone())) {
+            return;
+        }
         let style = so.as_ref().map(|o| *o.style.borrow()); // InkStyle is Copy; snapshot out of the cell
         let mut ctx = self.inner.borrow_mut();
         // A gradient/bitmap/image brush can't use the ISM fast path's per-colour gamma LUT, so it
         // takes the AsGeometry path (`draw_ink_brush`) — the same outline fill with a per-pixel source.
         if let Ok(sb) = b.cast_object_ref::<SolidBrushObj>() {
-            ctx.dc.draw_ink(&ink.ink.borrow(), &sb.brush, style.as_ref());
+            let live = sb.live(&ctx.dc);
+            ctx.dc.draw_ink(&ink.ink.borrow(), &live, style.as_ref());
         } else if let Ok(pb) = b.cast_object_ref::<PixelBrushObj>() {
-            ctx.dc.draw_ink_brush(&ink.ink.borrow(), &pb.brush, style.as_ref());
+            let live = pb.live(&mut ctx.dc);
+            ctx.dc.draw_ink_brush(&ink.ink.borrow(), &live, style.as_ref());
         }
     }
     fn DrawGradientMesh(&self, mesh: Ref<ID2D1GradientMesh>) {
         if let Some(m) = mesh.as_ref().and_then(|m| m.cast_object_ref::<GradientMeshObj>().ok()) {
+            // A gradient mesh from another factory is WRONG_FACTORY.
+            if !self.check_factory(&m.factory) {
+                return;
+            }
             self.inner.borrow_mut().dc.draw_gradient_mesh(&m.mesh);
         }
     }
@@ -1980,7 +2081,25 @@ impl ID2D1DeviceContext3_Impl for ContextObj_Impl {
             return;
         }
         let Some(sb) = batch.as_ref().and_then(|b| b.cast_object_ref::<SpriteBatchObj>().ok()) else { return self.latch_invalid() };
-        let Some(src) = bitmap.as_ref().and_then(|b| b.cast_object_ref::<BitmapObj>().ok()).and_then(|o| o.src_clone()) else { return self.latch_invalid() };
+        // A sprite batch or its bitmap from another factory is WRONG_FACTORY (another device, same
+        // factory → WRONG_RESOURCE_DOMAIN, as DrawBitmap), after the state/aliased check above.
+        if !self.check_factory(&sb.factory) {
+            return;
+        }
+        let Some(bmp) = bitmap.as_ref().and_then(|b| b.cast_object_ref::<BitmapObj>().ok()) else { return self.latch_invalid() };
+        match bmp.domain_ids {
+            Some((f, d)) => {
+                if !self.inner.borrow_mut().dc.check_draw_domain(f, d) {
+                    return;
+                }
+            }
+            None => {
+                if !self.check_factory(&bmp.factory) {
+                    return;
+                }
+            }
+        }
+        let Some(src) = bmp.src_clone() else { return self.latch_invalid() };
         let sprites = sb.sprites.borrow().clone();
         let mut ctx = self.inner.borrow_mut();
         let core = ctx.dc.create_sprite_batch(sprites);
@@ -2034,6 +2153,7 @@ impl ID2D1DeviceContext4_Impl for ContextObj_Impl {
             no_snap: true,
             simulations: 0,
             coords: &[],
+            coords_fixed: &[],
         };
         self.guard_draw(|| {
             let mut ctx = self.inner.borrow_mut();
@@ -2066,8 +2186,8 @@ impl ID2D1DeviceContext4_Impl for ContextObj_Impl {
             .as_ref()
             .and_then(|br| br.cast_object_ref::<SolidBrushObj>().ok())
             .map(|s| {
-                let c = s.brush.color();
-                [c[0], c[1], c[2], c[3] * s.brush.opacity()]
+                let (c, o) = s.current();
+                [c.r, c.g, c.b, c.a * o]
             })
             .unwrap_or([0.0, 0.0, 0.0, 1.0]);
         let gr = GlyphRun {
@@ -2082,6 +2202,7 @@ impl ID2D1DeviceContext4_Impl for ContextObj_Impl {
             no_snap: true,
             simulations: 0,
             coords: &[],
+            coords_fixed: &[],
         };
         self.guard_draw(|| {
             let mut ctx = self.inner.borrow_mut();
@@ -2156,8 +2277,8 @@ impl ID2D1DeviceContext4_Impl for ContextObj_Impl {
                 .as_ref()
                 .and_then(|br| br.cast_object_ref::<SolidBrushObj>().ok())
                 .map(|s| {
-                    let cc = s.brush.color();
-                    [cc[0], cc[1], cc[2], cc[3] * s.brush.opacity()]
+                    let (cc, o) = s.current();
+                    [cc.r, cc.g, cc.b, cc.a * o]
                 })
                 .unwrap_or([0.0, 0.0, 0.0, 1.0]);
             let glyphs = [Glyph { id: gi, advance: 0.0, offset: [0.0, 0.0] }];
@@ -2173,6 +2294,7 @@ impl ID2D1DeviceContext4_Impl for ContextObj_Impl {
                 no_snap: true,
                 simulations: 0,
                 coords: &[],
+                coords_fixed: &[],
             };
             // Record the placed SVG glyph into a fresh command list (identity transform, so the list is
             // in DIP space at the baseline origin), then hand it back to draw under `world`.
@@ -2250,7 +2372,9 @@ impl ID2D1DeviceContext7_Impl for ContextObj_Impl {
         DWRITE_PAINT_FEATURE_LEVEL_COLR_V1
     }
     fn DrawPaintGlyphRun(&self, o: &Vector2, g: *const DWRITE_GLYPH_RUN, b: Ref<ID2D1Brush>, palette: u32, m: DWRITE_MEASURING_MODE) {
+        self.paint_only.set(true);
         self.draw_glyph_run(o, g, b, m, Some(palette));
+        self.paint_only.set(false);
     }
     fn DrawGlyphRunWithColorSupport(&self, o: &Vector2, g: *const DWRITE_GLYPH_RUN, _d: *const DWRITE_GLYPH_RUN_DESCRIPTION, b: Ref<ID2D1Brush>, _st: Ref<ID2D1SvgGlyphStyle>, palette: u32, m: DWRITE_MEASURING_MODE, _snap: D2D1_COLOR_BITMAP_GLYPH_SNAP_OPTION) {
         self.draw_glyph_run(o, g, b, m, Some(palette));

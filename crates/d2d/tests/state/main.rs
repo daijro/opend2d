@@ -404,6 +404,7 @@ fn glyph_run_replay_equals_direct() {
         no_snap: false,
         simulations: 0,
         coords: &[],
+        coords_fixed: &[],
     };
 
     let scene = |dc: &mut DeviceContext, record: bool| {
@@ -446,7 +447,7 @@ fn glyph_run_rejects_params_that_conflict_with_text_aa() {
     let dev = Factory::new(false).create_device();
     let glyphs = [Glyph { id: 1, advance: 24.0, offset: [0.0, 0.0] }];
     let hr = |aa: u32, mode: u32, em: f32, scale: f32| {
-        let run = GlyphRun { font_data: font, face_index: 0, em_size: em, glyphs: &glyphs, baseline_origin: [4.0, 12.0], measuring_mode: 0, is_sideways: false, bidi_level: 0, no_snap: false, simulations: 0, coords: &[] };
+        let run = GlyphRun { font_data: font, face_index: 0, em_size: em, glyphs: &glyphs, baseline_origin: [4.0, 12.0], measuring_mode: 0, is_sideways: false, bidi_level: 0, no_snap: false, simulations: 0, coords: &[], coords_fixed: &[] };
         let mut dc = ctx(&dev, 16, 16);
         let brush = dc.create_solid_color_brush([0.0, 0.0, 0.0, 1.0], None);
         dc.begin_draw();

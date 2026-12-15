@@ -65,8 +65,8 @@ impl IDWriteFactory_Impl for FactoryObj_Impl {
         let loader = l.as_ref().ok_or(E_NOTIMPL)?;
         fontfile::file_from_loader(unsafe { core::slice::from_raw_parts(k as *const u8, ks as usize) }, loader)
     }
-    fn CreateFontFace(&self, _t: DWRITE_FONT_FACE_TYPE, n: u32, f: *const Option<IDWriteFontFile>, i: u32, _s: DWRITE_FONT_SIMULATIONS) -> WResult<IDWriteFontFace> {
-        fontfile::make_font_face(n, f, i)
+    fn CreateFontFace(&self, _t: DWRITE_FONT_FACE_TYPE, n: u32, f: *const Option<IDWriteFontFile>, i: u32, s: DWRITE_FONT_SIMULATIONS) -> WResult<IDWriteFontFace> {
+        fontfile::make_font_face(n, f, i, s.0 as u16)
     }
     fn CreateRenderingParams(&self) -> WResult<IDWriteRenderingParams> {
         default_rendering_params()
@@ -138,10 +138,11 @@ impl IDWriteFactory_Impl for FactoryObj_Impl {
     fn CreateTextAnalyzer(&self) -> WResult<IDWriteTextAnalyzer> {
         Ok(textanalyzer::analyzer())
     }
-    fn CreateNumberSubstitution(&self, _m: DWRITE_NUMBER_SUBSTITUTION_METHOD, _l: &PCWSTR, _i: BOOL) -> WResult<IDWriteNumberSubstitution> {
-        // The interface is opaque (no methods); the analyzer treats digits as-is, so the config is
-        // not acted on. ponytail: carry method/locale here if a number-substitution scene needs it.
-        Ok(misc::number_substitution())
+    fn CreateNumberSubstitution(&self, m: DWRITE_NUMBER_SUBSTITUTION_METHOD, l: &PCWSTR, _i: BOOL) -> WResult<IDWriteNumberSubstitution> {
+        // The interface is opaque (no methods); the method and locale are kept for the analyzer's
+        // `AnalyzeNumberSubstitution` ([`d2d::text::numsub`]).
+        let locale = if l.0.is_null() { String::new() } else { String::from_utf16_lossy(unsafe { l.as_wide() }) };
+        Ok(misc::number_substitution(m.0 as u32, locale))
     }
     fn CreateGlyphRunAnalysis(&self, g: *const DWRITE_GLYPH_RUN, p: f32, t: *const DWRITE_MATRIX, r: DWRITE_RENDERING_MODE, m: DWRITE_MEASURING_MODE, bx: f32, by: f32) -> WResult<IDWriteGlyphRunAnalysis> {
         // The pre-F2 overload: no grid-fit/antialias args (grid-fit default; ClearType unless the
@@ -187,7 +188,7 @@ impl IDWriteFactory2_Impl for FactoryObj_Impl {
         Ok(fonts::fallback_builder(self.fonts()))
     }
     fn TranslateColorGlyphRun(&self, bx: f32, by: f32, g: *const DWRITE_GLYPH_RUN, _d: *const DWRITE_GLYPH_RUN_DESCRIPTION, m: DWRITE_MEASURING_MODE, _w: *const DWRITE_MATRIX, c: u32) -> WResult<IDWriteColorGlyphRunEnumerator> {
-        colorrun::create(bx, by, g, c, m)
+        colorrun::create(bx, by, g, c, m, None)
     }
     fn CreateCustomRenderingParams(&self, gamma: f32, enhancedcontrast: f32, grayscaleenhancedcontrast: f32, cleartypelevel: f32, pixelgeometry: DWRITE_PIXEL_GEOMETRY, renderingmode: DWRITE_RENDERING_MODE, gridfitmode: DWRITE_GRID_FIT_MODE) -> WResult<IDWriteRenderingParams2> {
         let p: IDWriteRenderingParams3 = ParamsObj::new(gamma, enhancedcontrast, grayscaleenhancedcontrast, cleartypelevel, pixelgeometry.0, renderingmode.0, gridfitmode.0).into();
@@ -231,8 +232,8 @@ impl IDWriteFactory3_Impl for FactoryObj_Impl {
 }
 
 impl IDWriteFactory4_Impl for FactoryObj_Impl {
-    fn TranslateColorGlyphRun(&self, baselineorigin: &windows_numerics::Vector2, glyphrun: *const DWRITE_GLYPH_RUN, _glyphrundescription: *const DWRITE_GLYPH_RUN_DESCRIPTION, _desiredglyphimageformats: DWRITE_GLYPH_IMAGE_FORMATS, measuringmode: DWRITE_MEASURING_MODE, _worldanddpitransform: *const DWRITE_MATRIX, colorpaletteindex: u32) -> WResult<IDWriteColorGlyphRunEnumerator1> {
-        Ok(colorrun::create(baselineorigin.X, baselineorigin.Y, glyphrun, colorpaletteindex, measuringmode)?.cast()?)
+    fn TranslateColorGlyphRun(&self, baselineorigin: &windows_numerics::Vector2, glyphrun: *const DWRITE_GLYPH_RUN, _glyphrundescription: *const DWRITE_GLYPH_RUN_DESCRIPTION, desiredglyphimageformats: DWRITE_GLYPH_IMAGE_FORMATS, measuringmode: DWRITE_MEASURING_MODE, _worldanddpitransform: *const DWRITE_MATRIX, colorpaletteindex: u32) -> WResult<IDWriteColorGlyphRunEnumerator1> {
+        Ok(colorrun::create(baselineorigin.X, baselineorigin.Y, glyphrun, colorpaletteindex, measuringmode, Some(desiredglyphimageformats))?.cast()?)
     }
     // Off-Windows (the shim binding, where the FFI conformance runs) the glyphOrigins out-array is
     // passed through and filled for every glyph. On Windows, windows-rs 0.61.3 models the array as a
@@ -414,6 +415,7 @@ fn own_advances(run: &DWRITE_GLYPH_RUN, measuring: u32, xf: &[f64; 6]) -> Option
         no_snap: true,
         simulations: unsafe { face.GetSimulations() }.0 as u32,
         coords: &[],
+        coords_fixed: &[],
     };
     Some(d2d::text::own_advances(&core, xf))
 }

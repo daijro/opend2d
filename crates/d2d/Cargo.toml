@@ -33,6 +33,7 @@ rustybuzz = "0.20.1"
 unicode-bidi = "0.3.18"
 unicode-script = "0.5.8"
 unicode-linebreak = "0.1.5"
+unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 # WIC TIFF Deflate (COMPRESSION_DEFLATE/ADOBE_DEFLATE); already in the tree via png.
 flate2 = "1.1.10"
 # Deterministic (pure-Rust) libm for the handful of std transcendentals d2d's CPU path uses only in
@@ -42,15 +43,20 @@ flate2 = "1.1.10"
 libm = "=0.2.16"
 
 # WIC JPEG-XR *encode* as wmphoto.dll does it: a vendored, patched copy of jpegxr-pure-rs (BSD-3, a
-# translation of Microsoft's JXRLib). Two byte-parity fixes + a thin raw-codestream entry live in
-# crates/vendor/jpegxr-pure-rs (see its README). Excluded from the workspace, so its C-linking dev-dep
-# is never built. Non-wasm only: it uses std::fs/libc and WIC encode is a native-only path.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# translation of Microsoft's JXRLib). Two byte-parity fixes, a thin raw-codestream entry and
+# in-memory streams live in crates/vendor/jpegxr-pure-rs (see its README). Excluded from the
+# workspace, so its C-linking dev-dep is never built. Every target, wasm32 included: the encode path
+# touches no file system.
 jpegxr-pure-rs = { path = "../vendor/jpegxr-pure-rs" }
 
 [features]
 # Phase 4A: run the wasm32 conformance test in a headless browser instead of Node.
 conformance-browser = []
+# Text-raster diagnostic tool (OFF by default, never in a prod build): D2D_INJECT_CONTOURS swaps each
+# glyph's hinted output for native's captured fsc contour, to split a hinting residual from a raster one.
+# Enabled only for the conformance harness (`--features inject-contours`); see crates/d2d/src/text/mod.rs
+# `inject_contours` and the two-scale-gdi-hinting-gap work.
+inject-contours = []
 
 [dev-dependencies]
 # Reuse the harness's scene parser to drive oracle-conformance pixel tests (phases 1A/1B).

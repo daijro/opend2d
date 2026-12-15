@@ -114,6 +114,25 @@ pub fn normalize_tolerance(tol: f32) -> f32 {
     if tol <= 0.0 { DEFAULT_TOLERANCE } else { tol.max(1e-6) }
 }
 
+/// The flattening tolerance a stroked geometry realization uses for its rails, given the outline's
+/// larger-extent `floor` (`ext·3e-12`). A **NaN** tolerance flattens the rails COARSELY — native's
+/// stroked-realization feather defaults a NaN tolerance to the 0.25 flattening default (a VM sweep
+/// renders a NaN-tolerance realization byte-identical to tol 0.25, and native's own COM Widen at NaN
+/// emits a compact ~11306-segment outline, not the ~1.5M vertices a fine flatten gives). A **non-positive**
+/// tolerance instead keeps the fine `floor` — r26 31456 (tol 0.0) and 31855 (tol -1.0) are stroked
+/// realizations that match native byte-exact at the floor — matching the scanner's own
+/// `maxsd(tol, ext·3e-12)`, which keeps the extent term for 0/negative but NOT for NaN. A positive
+/// tolerance uses itself, no finer than the floor. (NaN is therefore distinct from 0/negative here.)
+fn realization_rail(tolerance: f32, floor: f64) -> f64 {
+    if tolerance.is_nan() {
+        DEFAULT_TOLERANCE as f64
+    } else if tolerance as f64 > floor {
+        tolerance as f64
+    } else {
+        floor
+    }
+}
+
 /// Whether `CreateStrokedGeometryRealization` bakes an empty realization: it widens at create time in
 /// DIP space (identity transform) with the realization's flattening `tolerance`, and the pen voids when
 /// its radius² falls under `(0.004·tol)²` ([`stroke::PenShape`]). r13 18223's 0.76 DIP stroke draws up to
@@ -170,7 +189,7 @@ impl Figure {
     }
 
     /// The flags a closed figure's closing edge (and its corner at the start) takes.
-    fn close_flags(&self) -> u32 {
+    pub(crate) fn close_flags(&self) -> u32 {
         let n = self.segments.len();
         self.seg_flags.get(n).or_else(|| self.seg_flags.get(n.wrapping_sub(1))).copied().unwrap_or(0)
     }
@@ -985,9 +1004,15 @@ impl Geometry {
         use crate::pixels::Seg;
         // The cut takes the mask's lines and curves as they are: the strip clipper flattens only a curve that
         // crosses the rect, and passes the others through for the fill to flatten (r27 32360, 32923).
+        // Only filled figures cut: a group's or a transformed path's hollow figure stays out of the mask, as a path's does (VM
+        // probes g3c/mk3, mk4: a layer masked by a group of a path with a hollow open figure masks as the path does; r47 47333).
         let prims: Vec<(Point, Vec<Prim>)> = match self {
             Geometry::Path { figures, .. } => figures.iter().filter(|f| f.filled && !f.has_nonfinite()).map(|f| figure_prims(f, m)).collect(),
-            _ => self.prims_per_figure(m).into_iter().map(|(s, p, _, _)| (s, p)).collect(),
+            _ => {
+                let mut figs = Vec::new();
+                self.fill_figures(m, &mut figs);
+                figs.into_iter().filter(|f| f.3).map(|(s, p, _, _)| (s, p)).collect()
+            }
         };
         let figures = prims
             .into_iter()
@@ -2466,7 +2491,7 @@ impl Geometry {
         let (w, h) = (r as f64 - l as f64, b as f64 - t as f64);
         let ext = if w > h { w } else { h } + width.abs() as f64;
         let floor = if ext.is_finite() { ext } else { 1.0 } * 3e-12;
-        let rail = if tolerance as f64 > floor { tolerance as f64 } else { floor };
+        let rail = realization_rail(tolerance, floor);
         self.widen_inner(width, style, &IDENTITY, [1.0, 1.0], normalize_tolerance(tolerance), Some(rail as f32), None, None, None)
     }
 
@@ -2508,8 +2533,11 @@ impl Geometry {
         let void = if raw.is_some() {
             style.pen_dashes().is_none() && self.stroke_nonfinite_voids()
         } else {
+            // A dashed rect or rounded rect with a non-finite side keeps the dashes of its finite edges: the dasher drops a
+            // segment of no finite length (VM: r46 46644's dashed rounded rect and rect with a +inf left edge dash their
+            // right edge; stroked solid, both draw nothing).
             self.widen_overflow_rejects(width, hairline)
-                || (self.any_nonfinite() && self.stroke_overflows_by(transform, device_limit, false, true))
+                || (self.any_nonfinite() && self.stroke_overflows_by(transform, device_limit, false, style.pen_dashes().is_none()))
                 || (style.pen_dashes().is_none() && self.stroke_nonfinite_voids())
         };
         if void {
@@ -2559,7 +2587,9 @@ impl Geometry {
         // A figure split at unstroked segments: its first run's direction (the closing corner turns
         // onto it) and its deferred start-cap figure, which `Widen` streams after the figure's last run.
         let (mut first_dir, mut pending_cap) = (None, None);
-        for ((start, prims, closed, round_pts), lines) in self.widen_figures_f64(transform, device_limit) {
+        // A dashed draw keeps a rounded rect or ellipse with a non-finite position, as `Widen` does: the dasher lays the dashes
+        // of its finite edges (VM: r46 46644's dashed rounded rect with a +inf left edge; stroked solid it draws nothing).
+        for ((start, prims, closed, round_pts), lines) in self.widen_figures_f64(transform, if dashed { f32::INFINITY } else { device_limit }) {
             // FORCE_ROUND_LINE_JOIN vertices (device space), as f64 for the wideners, at the positions the
             // f64 line ends give them.
             let force_pts: Vec<[f64; 2]> = match &lines {
@@ -2579,7 +2609,7 @@ impl Geometry {
             if dashed {
                 // The dasher: split the figure into dashes, each widened as its own open
                 // sub-stroke with the dash cap. See `dash`; forced-round vertices keep their round joins.
-                pieces.extend(dash::widen_dashed(start, &prims, lines.as_ref(), closed, &pen, style, &force_pts, tol as f64 * 6.0));
+                pieces.extend(dash::widen_dashed(start, &prims, lines.as_ref(), closed, &pen, style, &force_pts, tol as f64 * 6.0, &mut err));
             } else if prims.iter().any(|p| matches!(p, Prim::Cubic(..))) {
                 // Native widens the curve skeleton directly (double-precision flattening + offset along
                 // the analytic tangent), not a pre-flattened chord polyline. Prims are already in device
@@ -3078,7 +3108,7 @@ fn sub(a: Point, b: Point) -> Point {
 /// (or `(1−t)/t` when the start difference dominates), and each root's point is the f32 Bernstein sum
 /// in native's order, lowering the minimum or else raising the maximum. The end points are the
 /// caller's (the current point and `p3`).
-fn cubic_axis_extrema(p0: f32, p1: f32, p2: f32, p3: f32, path: bool, lo: &mut f32, hi: &mut f32) -> bool {
+pub(crate) fn cubic_axis_extrema(p0: f32, p1: f32, p2: f32, p3: f32, path: bool, lo: &mut f32, hi: &mut f32) -> bool {
     // A path's bounds calculator skips on ordered compares only, so a NaN difference goes on to the
     // solver; the compact shapes' bounds skip it.
     let (d0, d2) = (p1 - p0, p3 - p2);
@@ -3127,6 +3157,21 @@ fn cubic_axis_extrema(p0: f32, p1: f32, p2: f32, p3: f32, path: bool, lo: &mut f
 #[cfg(test)]
 mod point_and_segment_tests {
     use super::*;
+
+    // Guard for the stroked-realization rail rule: a NaN flattening tolerance flattens COARSELY (native
+    // defaults it to the 0.25 flattening default — makes P1's NaN realization finish and match native's
+    // render byte-exact; a fine NaN flatten explodes to ~1.5M vertices and never settles), while 0 and
+    // NEGATIVE keep the fine floor (r26 31456 tol 0.0 and 31855 tol -1.0 match native byte-exact there).
+    // NaN must stay distinct from 0/negative.
+    #[test]
+    fn realization_rail_nan_is_coarse_but_zero_and_negative_are_fine() {
+        let floor = 5.4e-11_f64; // a representative ext·3e-12
+        assert_eq!(realization_rail(f32::NAN, floor), DEFAULT_TOLERANCE as f64, "NaN -> 0.25 coarse");
+        assert_eq!(realization_rail(0.0, floor), floor, "0.0 -> fine floor (r26 31456)");
+        assert_eq!(realization_rail(-1.0, floor), floor, "negative -> fine floor (r26 31855)");
+        assert_eq!(realization_rail(0.25, floor), 0.25, "positive above floor -> itself");
+        assert_eq!(realization_rail(1e-12, floor), floor, "positive below floor -> floor");
+    }
 
     // Under an identity transform a shape's points pass through untouched: a −0 keeps its sign and an
     // infinite coordinate does not turn its partner NaN (`0·inf`), as native's sink chain leaves them.

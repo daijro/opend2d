@@ -402,7 +402,8 @@ pub(crate) struct LayoutObj {
     fmt_ranges: RefCell<Vec<(u32, u32, FmtAttr)>>,
     ul_ranges: RefCell<Vec<(u32, u32, bool)>>,
     stk_ranges: RefCell<Vec<(u32, u32, bool)>>,
-    drawing_effect: RefCell<Option<windows_core::IUnknown>>,
+    /// `SetDrawingEffect` calls in order, `(start, length, effect)` in UTF-16 units; a later call wins where they overlap.
+    effects: RefCell<Vec<(u32, u32, Option<windows_core::IUnknown>)>>,
     inline_object: RefCell<Option<IDWriteInlineObject>>,
     typography: RefCell<Option<IDWriteTypography>>,
     // IDWriteTextLayout1-4 layout-wide settings (stored whole-layout, like the fields above; native
@@ -440,7 +441,7 @@ pub(crate) fn make_layout(fmt: Ref<IDWriteTextFormat>, text: &str, max_w: f32, m
     }
     let font = shaping::Font::from_bytes((*fo.bytes).clone(), fo.index).ok_or(E_NOTIMPL)?;
     let (lm, ls, lb, lead, gap) = fo.line.get();
-    let tf = layout::TextFormat { em: fo.em, base_rtl: fo.base_rtl(), align: fo.align.get() as u8, wrap: fo.wrap.get() as u8, para: fo.para.get() as u8, flow: fo.flow.get() as u8, line_spacing: (lm as u8, ls, lb) };
+    let tf = layout::TextFormat { em: fo.em, base_rtl: fo.base_rtl(), align: fo.align.get() as u8, wrap: fo.wrap.get() as u8, para: fo.para.get() as u8, flow: fo.flow.get() as u8, line_spacing: (lm as u8, ls, lb), tab: fo.tab.get() };
     // Native CreateTextLayout rejects a negative maxHeight with E_INVALIDARG; a negative maxWidth it
     // tolerates (clamped to 0 = everything overflows). Match that asymmetry.
     if max_h < 0.0 {
@@ -478,7 +479,7 @@ pub(crate) fn make_layout(fmt: Ref<IDWriteTextFormat>, text: &str, max_w: f32, m
         fmt_ranges: RefCell::new(Vec::new()),
         ul_ranges: RefCell::new(Vec::new()),
         stk_ranges: RefCell::new(Vec::new()),
-        drawing_effect: RefCell::new(None),
+        effects: RefCell::new(Vec::new()),
         inline_object: RefCell::new(None),
         typography: RefCell::new(None),
         pair_kerning: Cell::new(false),
@@ -722,6 +723,40 @@ impl LayoutObj {
 
     /// Effective decoration bool at a position (base off, then each covering `SetUnderline`/
     /// `SetStrikethrough` in call order — a later `false` clears an earlier `true`).
+    /// The `SetDrawingEffect` call that holds at UTF-16 position `pos` (the last covering it), if any.
+    fn effect_index(&self, pos: u32) -> Option<usize> {
+        self.effects.borrow().iter().rposition(|(p, l, _)| pos >= *p && pos < p.saturating_add(*l))
+    }
+
+    /// The drawing effects as byte ranges with ids (1 + the index of the holding call) for the core layout, so its runs split
+    /// where the effect changes; positions whose effect is null take none.
+    fn effect_ranges(&self) -> Vec<(usize, usize, u32)> {
+        let fx = self.effects.borrow();
+        let n = self.text_u16_len;
+        // An effect is its object: calls setting the same one share the first such call's id, so its runs do not split.
+        let raw = |k: usize| fx[k].2.as_ref().map(|u| u.as_raw());
+        let id_at = |pos: u32| self.effect_index(pos).filter(|&k| fx[k].2.is_some()).map(|k| (0..=k).find(|&j| raw(j) == raw(k)).unwrap_or(k));
+        let mut out = Vec::new();
+        let mut p = 0u32;
+        while p < n {
+            let k = id_at(p);
+            let mut q = p + 1;
+            while q < n && id_at(q) == k {
+                q += 1;
+            }
+            if let Some(k) = k {
+                out.push((self.utf16_to_byte(p), self.utf16_to_byte(q), k as u32 + 1));
+            }
+            p = q;
+        }
+        out
+    }
+
+    /// The effect object a run or decoration with effect id `id` passes its renderer callback.
+    fn effect_object(&self, id: u32) -> Option<windows_core::IUnknown> {
+        if id == 0 { None } else { self.effects.borrow().get(id as usize - 1).and_then(|e| e.2.clone()) }
+    }
+
     fn eff_bool(&self, ranges: &[(u32, u32, bool)], pos: u32) -> bool {
         let mut v = false;
         for (p, l, b) in ranges {
@@ -896,7 +931,7 @@ impl LayoutObj {
             clusterMap: g.clusters.as_ptr(),
             textPosition: g.text_pos,
         };
-        let r = unsafe { renderer.DrawGlyphRun(Some(ctx), ox + g.x, oy + g.y, DWRITE_MEASURING_MODE(self.measuring as i32), &run, &desc, None) };
+        let r = unsafe { renderer.DrawGlyphRun(Some(ctx), ox + g.x, oy + g.y, DWRITE_MEASURING_MODE(self.measuring as i32), &run, &desc, self.effect_object(g.effect).as_ref()) };
         let _ = ManuallyDrop::into_inner(run.fontFace);
         r
     }
@@ -906,7 +941,7 @@ impl LayoutObj {
     /// model (`FontSpan`s + decoration byte ranges) so each run carries its own face and em and the
     /// decorations their geometry; otherwise the cached single-format layout is used.
     fn emit_runs(&self, r: &IDWriteTextRenderer, ctx: *const c_void, ox: f32, oy: f32) -> WResult<()> {
-        if self.fmt_ranges.borrow().is_empty() && self.ul_ranges.borrow().is_empty() && self.stk_ranges.borrow().is_empty() {
+        if self.fmt_ranges.borrow().is_empty() && self.ul_ranges.borrow().is_empty() && self.stk_ranges.borrow().is_empty() && self.effects.borrow().is_empty() {
             let lay = self.layout.borrow();
             for run in &lay.runs {
                 if let Run::Glyph(g) = run {
@@ -916,8 +951,9 @@ impl LayoutObj {
             return Ok(());
         }
         let (spans, ul, stk) = self.build_spans();
-        let font_spans: Vec<layout::FontSpan> = spans.iter().map(|(s, e, _, _, sims, _, f, em)| layout::FontSpan { start: *s, end: *e, font: f, em: *em, bold: sims & 1 != 0 }).collect();
-        let opts = layout::LayoutOpts { fonts: &font_spans, underline: &ul, strikethrough: &stk, trimming: self.trimming.get(), measuring: self.measuring, pixels_per_dip: self.ppd, base_bold_delta_du: self.bold_delta_du, ..Default::default() };
+        let font_spans: Vec<layout::FontSpan> = spans.iter().map(|(s, e, _, _, sims, _, f, em)| layout::FontSpan { start: *s, end: *e, font: f, em: *em, bold: sims & 1 != 0, oblique: sims & 2 != 0, fallback: false, typographic_alias: false }).collect();
+        let effects = self.effect_ranges();
+        let opts = layout::LayoutOpts { fonts: &font_spans, underline: &ul, strikethrough: &stk, trimming: self.trimming.get(), measuring: self.measuring, pixels_per_dip: self.ppd, base_bold_delta_du: self.bold_delta_du, effects: &effects, ..Default::default() };
         let laid = layout::layout_ex(&self.font, &self.tf.get(), &self.text, self.max_w, self.max_h, &opts);
         for run in &laid.runs {
             if let Run::Glyph(g) = run {
@@ -936,10 +972,10 @@ impl LayoutObj {
             let (bx, by) = (ox + d.x, oy + d.y - d.offset);
             if d.strike {
                 let s = DWRITE_STRIKETHROUGH { width: d.width, thickness: d.thickness, offset: d.offset, readingDirection: DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, flowDirection: DWRITE_FLOW_DIRECTION_TOP_TO_BOTTOM, localeName: PCWSTR::null(), measuringMode: mode };
-                unsafe { r.DrawStrikethrough(Some(ctx), bx, by, &s, None) }?;
+                unsafe { r.DrawStrikethrough(Some(ctx), bx, by, &s, self.effect_object(d.effect).as_ref()) }?;
             } else {
                 let u = DWRITE_UNDERLINE { width: d.width, thickness: d.thickness, offset: d.offset, runHeight: 0.0, readingDirection: DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, flowDirection: DWRITE_FLOW_DIRECTION_TOP_TO_BOTTOM, localeName: PCWSTR::null(), measuringMode: mode };
-                unsafe { r.DrawUnderline(Some(ctx), bx, by, &u, None) }?;
+                unsafe { r.DrawUnderline(Some(ctx), bx, by, &u, self.effect_object(d.effect).as_ref()) }?;
             }
         }
         Ok(())
@@ -1096,8 +1132,8 @@ impl IDWriteTextLayout_Impl for LayoutObj_Impl {
         self.stk_ranges.borrow_mut().push((r.startPosition, r.length, s.as_bool()));
         Ok(())
     }
-    fn SetDrawingEffect(&self, e: Ref<windows_core::IUnknown>, _r: &DWRITE_TEXT_RANGE) -> WResult<()> {
-        *self.drawing_effect.borrow_mut() = e.as_ref().cloned();
+    fn SetDrawingEffect(&self, e: Ref<windows_core::IUnknown>, r: &DWRITE_TEXT_RANGE) -> WResult<()> {
+        self.effects.borrow_mut().push((r.startPosition, r.length, e.as_ref().cloned()));
         Ok(())
     }
     fn SetInlineObject(&self, o: Ref<IDWriteInlineObject>, _r: &DWRITE_TEXT_RANGE) -> WResult<()> {
@@ -1163,9 +1199,10 @@ impl IDWriteTextLayout_Impl for LayoutObj_Impl {
         self.put_stored_range(r, self.uniform_range(p, |q| self.eff_bool(&stk, q)));
         Ok(())
     }
-    fn GetDrawingEffect(&self, _p: u32, e: windows_core::OutRef<windows_core::IUnknown>, r: *mut DWRITE_TEXT_RANGE) -> WResult<()> {
-        self.put_range(r);
-        e.write(self.drawing_effect.borrow().clone())
+    fn GetDrawingEffect(&self, p: u32, e: windows_core::OutRef<windows_core::IUnknown>, r: *mut DWRITE_TEXT_RANGE) -> WResult<()> {
+        self.put_stored_range(r, self.uniform_range(p, |q| self.effect_index(q)));
+        let fx = self.effects.borrow();
+        e.write(self.effect_index(p).and_then(|k| fx[k].2.clone()))
     }
     fn GetInlineObject(&self, _p: u32, o: windows_core::OutRef<IDWriteInlineObject>, r: *mut DWRITE_TEXT_RANGE) -> WResult<()> {
         self.put_range(r);
@@ -1228,20 +1265,25 @@ impl IDWriteTextFormat_Impl for LayoutObj_Impl {
     }
     fn SetFlowDirection(&self, f: DWRITE_FLOW_DIRECTION) -> WResult<()> {
         self.flow.set(f.0 as u32);
+        self.tf.set(layout::TextFormat { flow: f.0 as u8, ..self.tf.get() });
+        self.relayout();
         Ok(())
     }
     fn SetIncrementalTabStop(&self, t: f32) -> WResult<()> {
         self.tab.set(t);
+        self.tf.set(layout::TextFormat { tab: t, ..self.tf.get() });
+        self.relayout();
         Ok(())
     }
     fn SetTrimming(&self, o: *const DWRITE_TRIMMING, s: Ref<IDWriteInlineObject>) -> WResult<()> {
+        let upright_sign = super::fonts::upright_sign(&self.fonts, &self.locale, self.weight, self.style != 0);
         self.trimming.set(unsafe { o.as_ref() }.map(|t| layout::Trimming {
             granularity: t.granularity.0 as u8,
             delimiter: t.delimiter,
             delimiter_count: t.delimiterCount,
             ellipsis: s.as_ref().is_some(),
             // ponytail: the layout's own format stands in for the sign's (the usual case).
-            upright_sign: super::fonts::upright_sign(&self.fonts, &self.locale, self.weight, self.style != 0),
+            upright_sign,
             sign: None,
         }));
         self.relayout();
@@ -1321,18 +1363,26 @@ pub(crate) struct EllipsisObj {
     index: u32,
     family: String,
     em: f32,
+    sims: u16,
 }
 
 /// `CreateEllipsisTrimmingSign(textFormat)`: a "…" inline object in the format's font/size, the sign
-/// a layout draws when a line is trimmed (`SetTrimming`).
+/// a layout draws when a line is trimmed (`SetTrimming`). It keeps the format face's simulations: a bold one
+/// widens the sign's glyph and both draw on the simulated face (VM: Impact weight 700 measures and draws
+/// (1133 + 41)·em/upem with the bold simulation, its italic draws oblique at the regular width).
 pub(crate) fn make_ellipsis(fmt: Ref<IDWriteTextFormat>) -> WResult<IDWriteInlineObject> {
     let fo = fmt.as_ref().ok_or(E_NOTIMPL)?.cast_object_ref::<FormatObj>().map_err(|_| windows_core::Error::from(E_NOTIMPL))?;
-    Ok(EllipsisObj { source: fo.source.clone(), bytes: fo.bytes.clone(), index: fo.index, family: fo.family.clone(), em: fo.em }.into())
+    Ok(EllipsisObj { source: fo.source.clone(), bytes: fo.bytes.clone(), index: fo.index, family: fo.family.clone(), em: fo.em, sims: fo.sims }.into())
 }
 
 impl EllipsisObj {
     fn font(&self) -> Option<shaping::Font> {
         shaping::Font::from_bytes((*self.bytes).clone(), self.index)
+    }
+
+    /// The bold simulation's design-unit widening of the sign's glyph `id`: round(upem/50) on an inked glyph.
+    fn bold_du(&self, font: &shaping::Font, id: u16) -> i32 {
+        if self.sims & DWRITE_FONT_SIMULATIONS_BOLD.0 as u16 != 0 && font.has_outline(id) { (font.upm as f32 / 50.0).round() as i32 } else { 0 }
     }
 }
 
@@ -1342,11 +1392,11 @@ impl IDWriteInlineObject_Impl for EllipsisObj_Impl {
         let glyphs = shaping::shape(&font, "\u{2026}", false, None, None);
         let scale = self.em / font.upm as f32;
         let ids: Vec<u16> = glyphs.iter().map(|g| g.id).collect();
-        let advances: Vec<f32> = glyphs.iter().map(|g| g.advance as f32 * scale).collect();
+        let advances: Vec<f32> = glyphs.iter().enumerate().map(|(i, g)| (g.advance + if i == 0 { self.bold_du(&font, g.id) } else { 0 }) as f32 * scale).collect();
         let offsets: Vec<DWRITE_GLYPH_OFFSET> = glyphs.iter().map(|g| DWRITE_GLYPH_OFFSET { advanceOffset: g.dx as f32 * scale, ascenderOffset: g.dy as f32 * scale }).collect();
         let clusters = vec![0u16; 1];
         let text_u16: Vec<u16> = "\u{2026}".encode_utf16().collect();
-        let face3: IDWriteFontFace7 = FaceObj { bytes: self.bytes.clone(), index: self.index, family: self.family.clone(), source: self.source.clone(), sims: 0, axis_values: Vec::new() }.into();
+        let face3: IDWriteFontFace7 = FaceObj { bytes: self.bytes.clone(), index: self.index, family: self.family.clone(), source: self.source.clone(), sims: self.sims, axis_values: Vec::new() }.into();
         let face: IDWriteFontFace = face3.cast()?;
         let run = DWRITE_GLYPH_RUN {
             fontFace: ManuallyDrop::new(Some(face)),
@@ -1366,7 +1416,13 @@ impl IDWriteInlineObject_Impl for EllipsisObj_Impl {
     fn GetMetrics(&self) -> WResult<DWRITE_INLINE_OBJECT_METRICS> {
         // The sign's width is the font's horizontal-ellipsis advance; DirectWrite reports height and
         // baseline 0 for it (the line it sits on supplies the vertical metrics).
-        let width = self.font().map(|f| layout::ellipsis_width(&f, &layout::TextFormat { em: self.em, base_rtl: false, align: 0, wrap: 0, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0) })).unwrap_or(0.0);
+        let width = self
+            .font()
+            .map(|f| {
+                let bold = shaping::shape(&f, "\u{2026}", false, None, None).first().map_or(0, |g| self.bold_du(&f, g.id));
+                layout::ellipsis_width_bold(&f, &layout::TextFormat { em: self.em, base_rtl: false, align: 0, wrap: 0, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0), tab: 0.0 }, bold)
+            })
+            .unwrap_or(0.0);
         Ok(DWRITE_INLINE_OBJECT_METRICS { width, height: 0.0, baseline: 0.0, supportsSideways: false.into() })
     }
     fn GetOverhangMetrics(&self) -> WResult<DWRITE_OVERHANG_METRICS> {
@@ -1400,10 +1456,14 @@ mod layout_tests {
     }
 
     fn layout4() -> IDWriteTextLayout4 {
+        layout_text("Ab")
+    }
+
+    fn layout_text(text: &str) -> IDWriteTextLayout4 {
         let bytes = Arc::new(std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../d2d/src/text/color/testdata/colrtest.ttf")).unwrap());
         let font = shaping::Font::from_bytes((*bytes).clone(), 0).unwrap();
-        let tf = layout::TextFormat { em: 16.0, base_rtl: false, align: 0, wrap: 0, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0) };
-        let laid = layout::layout_ex(&font, &tf, "Ab", 1000.0, 1000.0, &layout::LayoutOpts::default());
+        let tf = layout::TextFormat { em: 16.0, base_rtl: false, align: 0, wrap: 0, para: 0, flow: 0, line_spacing: (0, 0.0, 0.0), tab: 0.0 };
+        let laid = layout::layout_ex(&font, &tf, text, 1000.0, 1000.0, &layout::LayoutOpts::default());
         LayoutObj {
             layout: RefCell::new(laid),
             font,
@@ -1411,11 +1471,11 @@ mod layout_tests {
             reading: Cell::new(0),
             flow: Cell::new(0),
             tab: Cell::new(16.0 * 4.0),
-            text: "Ab".into(),
+            text: text.into(),
             max_w: 1000.0,
             max_h: 1000.0,
             trimming: Cell::new(None),
-            text_u16_len: 2,
+            text_u16_len: text.encode_utf16().count() as u32,
             source: FontSource::Bytes(bytes.clone()),
             bytes,
             index: 0,
@@ -1432,7 +1492,7 @@ mod layout_tests {
             fmt_ranges: RefCell::new(Vec::new()),
             ul_ranges: RefCell::new(Vec::new()),
             stk_ranges: RefCell::new(Vec::new()),
-            drawing_effect: RefCell::new(None),
+            effects: RefCell::new(Vec::new()),
             inline_object: RefCell::new(None),
             typography: RefCell::new(None),
             pair_kerning: Cell::new(false),
@@ -1509,6 +1569,8 @@ mod layout_tests {
     struct CapRenderer {
         ems: std::rc::Rc<RefCell<Vec<f32>>>,
         underlines: std::rc::Rc<std::cell::Cell<u32>>,
+        /// Whether each glyph run came with a drawing effect.
+        effects: std::rc::Rc<RefCell<Vec<bool>>>,
     }
     impl IDWritePixelSnapping_Impl for CapRenderer_Impl {
         fn IsPixelSnappingDisabled(&self, _c: *const c_void) -> WResult<BOOL> {
@@ -1523,8 +1585,9 @@ mod layout_tests {
         }
     }
     impl IDWriteTextRenderer_Impl for CapRenderer_Impl {
-        fn DrawGlyphRun(&self, _c: *const c_void, _x: f32, _y: f32, _m: DWRITE_MEASURING_MODE, run: *const DWRITE_GLYPH_RUN, _d: *const DWRITE_GLYPH_RUN_DESCRIPTION, _e: Ref<windows_core::IUnknown>) -> WResult<()> {
+        fn DrawGlyphRun(&self, _c: *const c_void, _x: f32, _y: f32, _m: DWRITE_MEASURING_MODE, run: *const DWRITE_GLYPH_RUN, _d: *const DWRITE_GLYPH_RUN_DESCRIPTION, e: Ref<windows_core::IUnknown>) -> WResult<()> {
             self.ems.borrow_mut().push(unsafe { (*run).fontEmSize });
+            self.effects.borrow_mut().push(e.as_ref().is_some());
             Ok(())
         }
         fn DrawUnderline(&self, _c: *const c_void, _x: f32, _y: f32, _u: *const DWRITE_UNDERLINE, _e: Ref<windows_core::IUnknown>) -> WResult<()> {
@@ -1576,7 +1639,7 @@ mod layout_tests {
             // Draw emits the 'b' run at em 32, the 'A' run at the base 16, and an underline for 'b'.
             let ems = std::rc::Rc::new(RefCell::new(Vec::new()));
             let uls = std::rc::Rc::new(std::cell::Cell::new(0u32));
-            let cap: IDWriteTextRenderer = CapRenderer { ems: ems.clone(), underlines: uls.clone() }.into();
+            let cap: IDWriteTextRenderer = CapRenderer { ems: ems.clone(), underlines: uls.clone(), effects: Default::default() }.into();
             l.Draw(None, &cap, 0.0, 0.0).unwrap();
             let got = ems.borrow();
             assert!(got.contains(&32.0), "per-range em 32 not emitted: {got:?}");
@@ -1585,9 +1648,59 @@ mod layout_tests {
         }
     }
 
+    /// `SetDrawingEffect` over a range holds only there: the getter reads it back by position, and `Draw` hands it to that
+    /// range's run alone.
+    #[test]
+    fn drawing_effect_reaches_its_range_only() {
+        let l = layout4(); // text "Ab"
+        unsafe {
+            let effects = std::rc::Rc::new(RefCell::new(Vec::new()));
+            let cap: IDWriteTextRenderer = CapRenderer { ems: Default::default(), underlines: Default::default(), effects: effects.clone() }.into();
+            let fx: windows_core::IUnknown = cap.cast().unwrap();
+            l.SetDrawingEffect(&fx, DWRITE_TEXT_RANGE { startPosition: 1, length: 1 }).unwrap();
+            let (mut r, mut e) = (DWRITE_TEXT_RANGE::default(), None::<windows_core::IUnknown>);
+            l.GetDrawingEffect(0, &mut e, Some(&mut r)).unwrap();
+            assert!(e.is_none());
+            l.GetDrawingEffect(1, &mut e, Some(&mut r)).unwrap();
+            assert!(e.is_some());
+            assert_eq!((r.startPosition, r.length), (1, 1));
+            l.Draw(None, &cap, 0.0, 0.0).unwrap();
+            assert_eq!(*effects.borrow(), [false, true]);
+        }
+    }
+
+    /// An effect is its object: the same one set by two calls over adjacent ranges gives one run, as one call would.
+    #[test]
+    fn same_drawing_effect_from_two_calls_is_one_run() {
+        let l = layout4(); // text "Ab"
+        unsafe {
+            let effects = std::rc::Rc::new(RefCell::new(Vec::new()));
+            let cap: IDWriteTextRenderer = CapRenderer { ems: Default::default(), underlines: Default::default(), effects: effects.clone() }.into();
+            let fx: windows_core::IUnknown = cap.cast().unwrap();
+            l.SetDrawingEffect(&fx, DWRITE_TEXT_RANGE { startPosition: 0, length: 1 }).unwrap();
+            l.SetDrawingEffect(&fx, DWRITE_TEXT_RANGE { startPosition: 1, length: 1 }).unwrap();
+            l.Draw(None, &cap, 0.0, 0.0).unwrap();
+            assert_eq!(*effects.borrow(), [true]);
+        }
+    }
+
     /// The inherited IDWriteTextFormat setters on the LAYOUT re-lay the string (Paint.NET sets alignment
     /// after CreateTextLayout, then draws): SetTextAlignment/ParagraphAlignment move the ink, and every
     /// Set*/Get* round-trips. "Ab" in a 1000-px box, so centre/trailing shift the metrics' left far.
+    #[test]
+    fn incremental_tab_stop_relayouts() {
+        let l = layout_text("A\tb");
+        unsafe {
+            let bl: IDWriteTextLayout = l.cast().unwrap();
+            let width = || { let mut m = DWRITE_TEXT_METRICS::default(); bl.GetMetrics(&mut m).unwrap(); m.widthIncludingTrailingWhitespace };
+            // The tab ends at the next multiple of the stop: four ems (64) by default, 100 once set.
+            let before = width();
+            l.SetIncrementalTabStop(100.0).unwrap();
+            let after = width();
+            assert!((after - before - 36.0).abs() < 1e-3, "tab stop 64 -> 100 must widen the line by 36: {before} -> {after}");
+        }
+    }
+
     #[test]
     fn layout_format_setters_relayout_and_roundtrip() {
         let l = layout4();

@@ -80,6 +80,7 @@ impl DeviceContext {
     // add a depth buffer in `warp` when one needs it. Edge extend modes / antialiased edges and
     // recording into a command list are likewise unexercised and skipped.
     pub fn draw_gradient_mesh(&mut self, mesh: &GradientMesh) {
+        let _a = self.api(24, 0, None);
         // The shared draw gate: a latched error leaves it a silent no-op, as every other draw.
         if !self.ready_to_draw() {
             return;
@@ -105,11 +106,17 @@ impl DeviceContext {
         let tu = tess_number(&[dev(pr, r * 4), dev(pr, r * 4 + 1), dev(pr, r * 4 + 2), dev(pr, r * 4 + 3)]);
         let tv = tess_number(&[dev(pc, c), dev(pc, c + 4), dev(pc, c + 8), dev(pc, c + 12)]);
         let (tu, tv) = (tu as usize, tv as usize);
+        let viewport = self.list_viewport;
         let Some(mut buf) = self.take_target() else {
             return;
         };
+        // Played off the fast path into a list's intermediate, the mesh draws into the frame atlas: its viewport is the atlas's
+        // 512 pixels from the intermediate's device origin, which its clip and its vertex shader's clip-space round trip take
+        // (VM DDIs of r47 47727's page list holding a BOUNDED_SOURCE_COPY DrawImage: the meshes drawn into a 512x512 target
+        // under a 48x64 scissor, two pixels a level above the target viewport's round trip).
+        let vp = viewport.unwrap_or([0.0, 0.0, buf.desc.width as f32, buf.desc.height as f32]);
         for patch in &mesh.patches {
-            draw_patch(&mut buf, patch, &m, tu, tv, blend);
+            draw_patch(&mut buf, patch, &m, tu, tv, blend, vp);
         }
         self.set_target_bitmap(buf);
     }
@@ -117,7 +124,7 @@ impl DeviceContext {
 
 /// Tessellate and draw one patch through the gradient-mesh vertex shader (`mesh_vs`), reproducing
 /// native's canonical vertex/index buffers (vertex, index and border generation) and its premultiplied source-over compositing in triangle-index order.
-fn draw_patch(buf: &mut PixelBuffer, patch: &MeshPatch, m: &[f64; 6], tu: usize, tv: usize, blend: Blend) {
+fn draw_patch(buf: &mut PixelBuffer, patch: &MeshPatch, m: &[f64; 6], tu: usize, tv: usize, blend: Blend, vp: [f32; 4]) {
     // Device-space control points, row-major point[row*4+col], as 4 rows of x and of y (VS inputs).
     let dev: Vec<[f32; 2]> = patch.points.iter().map(|&p| apply(m, p)).collect();
     let mut xr = [[0f32; 4]; 4];
@@ -150,13 +157,13 @@ fn draw_patch(buf: &mut PixelBuffer, patch: &MeshPatch, m: &[f64; 6], tu: usize,
             (Vert { pos, rgba }, mask)
         })
         .collect();
-    // A triangle that crosses the target edge goes through WARP's own frustum clip (`warp::clip_triangle`,
-    // in WARP's operation order: each set plane from the inside vertex, NaN-reject codes, the
+    // A triangle that crosses the target edge goes through WARP's own frustum clip (`warp::clip_triangle_perspective`,
+    // the colour and mask perspective-mode inputs; in WARP's operation order: each set plane from the inside vertex, NaN-reject codes, the
     // SSE-style max screen clamp) before rasterizing, so the clip-edge pixels match native; fully-inside triangles
-    // go straight through unchanged (keeps interiors exact). The generic `viewport_clip` lost all precision
+    // go straight through unchanged (keeps interiors exact). A clip that recomputes each plane's distances lost all precision
     // between ±3e31 vertices: r13 18538's patch 1 (3.4e32 control points) painted 784 px of slivers that
     // native's clipper leaves above the target (traced: clipped, never reaching triangle setup).
-    let (fw, fh) = (buf.desc.width as f32, buf.desc.height as f32);
+    let (fw, fh) = (vp[2] - vp[0], vp[3] - vp[1]);
     for &[a, b, c] in &tris {
         let v = [shaded[a], shaded[b], shaded[c]];
         // A non-finite vertex position (an overflow control point drives the extrude's `0·inf` to NaN)
@@ -165,13 +172,13 @@ fn draw_patch(buf: &mut PixelBuffer, patch: &MeshPatch, m: &[f64; 6], tu: usize,
         if v.iter().any(|(t, _)| !t.pos[0].is_finite() || !t.pos[1].is_finite()) {
             continue;
         }
-        let crosses = v.iter().any(|(t, _)| t.pos[0] < 0.0 || t.pos[0] > fw || t.pos[1] < 0.0 || t.pos[1] > fh);
+        let crosses = v.iter().any(|(t, _)| t.pos[0] < vp[0] || t.pos[0] > vp[2] || t.pos[1] < vp[1] || t.pos[1] > vp[3]);
         if crosses {
             let tri7: [[f32; 7]; 3] = core::array::from_fn(|i| {
                 let (t, m) = v[i];
                 [t.pos[0], t.pos[1], t.rgba[0], t.rgba[1], t.rgba[2], t.rgba[3], m]
             });
-            let fan = match warp::clip_triangle(tri7, [0.0, 0.0, fw, fh]) {
+            let fan = match warp::clip_triangle_perspective(tri7, vp) {
                 warp::Clipped::Rejected => continue,
                 warp::Clipped::Inside => vec![tri7],
                 warp::Clipped::Fan(f) => f,
@@ -182,8 +189,9 @@ fn draw_patch(buf: &mut PixelBuffer, patch: &MeshPatch, m: &[f64; 6], tu: usize,
                 fill_mesh_tri(buf, [p.0, q.0, r.0], [p.1, q.1, r.1], blend, 0);
             }
         } else {
-            let o = warp::clip_rotation([v[0].0.pos, v[1].0.pos, v[2].0.pos], fw, fh);
-            let rt = |t: Vert| Vert { pos: warp::viewport_round_trip(t.pos, fw, fh), ..t };
+            let rel = |p: [f32; 2]| [p[0] - vp[0], p[1] - vp[1]];
+            let o = warp::clip_rotation([rel(v[0].0.pos), rel(v[1].0.pos), rel(v[2].0.pos)], fw, fh);
+            let rt = |t: Vert| { let q = warp::viewport_round_trip(rel(t.pos), fw, fh); Vert { pos: [q[0] + vp[0], q[1] + vp[1]], ..t } };
             fill_mesh_tri(buf, [rt(v[0].0), rt(v[1].0), rt(v[2].0)], [v[0].1, v[1].1, v[2].1], blend, o[0]);
         }
     }

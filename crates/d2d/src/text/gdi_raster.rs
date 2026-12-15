@@ -1,33 +1,24 @@
-//! DirectWrite's **GDI bitmap render target** rasteriser — `IDWriteBitmapRenderTarget::DrawGlyphRun`
-//! onto a top-down BGRA32 DIB, byte-exact with DirectWrite.
+//! DirectWrite's **GDI bitmap render target** — `IDWriteBitmapRenderTarget::DrawGlyphRun` onto a top-down BGRA32 DIB,
+//! byte-exact with DirectWrite (VM fixture `gdi_raster_native.jsonl`: gamma 1.0 to 3.0, contrast, coloured ink, every
+//! rendering mode, rotated, quarter-turned, scaled and sheared transforms, pixels per DIP, RGB, BGR and flat geometry).
 //!
-//! This is a *distinct* pipeline from `IDWriteGlyphRunAnalysis::CreateAlphaTexture` + the Direct2D
-//! text blend (`text::raster` + `text::blend`). DirectWrite's bitmap render target builds a
-//! glyph-run analysis and draws it, which for a **grayscale** target runs the grayscale path:
+//! The target builds a glyph-run analysis of the run at its transform and resolved rendering mode, the baseline taken as
+//! given, and composites that coverage ([`super::glyph_run_analysis_texture`]), a distinct blend from Direct2D's:
 //!
-//! * **Coverage** is an **8 horizontal × 1 vertical** sub-sample mask per device pixel (per the
-//!   texture-type table `[8·aa + mode]`: grayscale NATURAL / GDI_* → 8×1; NATURAL_SYMMETRIC → 4×4),
-//!   popcounted 0..8. That is a different oversample from the 4×4 `raster::grayscale`,
-//!   so we scan the *same* hinted outline through the shared scan converter at 8×1
-//!   ([`raster::coverage_bitmap`]) and popcount each pixel's row of 8.
-//! * **Alpha curve** (per sub-sample count `n`):
-//!   `c = n/8`, contrast `a = (k+1)c/(kc+1)` (grayscale enhanced-contrast `k`, after the light-on-dark
-//!   ramp), then the gamma parabola `a += ((i·g0+g1)a + (i·g2+g3))·(1−a)·a` with the fg intensity
-//!   `i = (2G+R+B)/1020` and the gamma ratios (gamma 2.2 → row 11), then
-//!   `round(a·256)` (truncate, tie → up). Count 8 (full) writes the opaque fg directly.
-//! * **Composite**: straight-alpha `(dst·(256−a) + fg·a)/256`
-//!   per channel, packed (bias `0x7F007F`) — *not* the premultiplied source-over `text::blend` uses.
-//!
-//! ClearType (the 6×1 path) is a separate follow-up; grayscale is wired here.
+//! * **Grayscale**: the coverage as its sub-sample count (8×1, or 4×4 natural symmetric) through the GDI alpha curve
+//!   ([`alpha_table`]: contrast, then the gamma parabola of DirectWrite's gamma-ratio rows) and a straight-alpha composite
+//!   ([`gray_blend`]); full coverage writes the opaque ink.
+//! * **ClearType**: each colour channel blends its subpixel's coverage (blue and red swapped under BGR geometry, the green
+//!   one's under flat) through the GDI gamma and enhanced-contrast tables, the destination's alpha kept; the GDI-compatible
+//!   modes at gamma 1.2 with no enhanced contrast.
+//! * Outline and aliased runs draw through the Direct2D text core over the DIB, its alpha kept.
 
-use super::raster::{self, dropout_mode};
 use super::{GlyphRun, RenderingParams, recommended_rendering_mode};
 use skrifa::FontRef;
 
 // D2D1_TEXT_ANTIALIAS_MODE values the bitmap render target resolves to (see `text::render_glyph_run`).
 const AA_CLEARTYPE: u32 = 1;
 const AA_GRAYSCALE: u32 = 2;
-const AA_ALIASED: u32 = 3;
 
 // DWRITE_RENDERING_MODE values the mode→hinting mapping branches on.
 const MODE_ALIASED: u32 = 1;
@@ -36,17 +27,26 @@ const MODE_GDI_NATURAL: u32 = 3;
 const MODE_NATURAL_SYMMETRIC: u32 = 5;
 const MODE_OUTLINE: u32 = 6;
 
-/// The 4 gamma-parabola coefficients for `gamma`,
-/// or `None` for gamma ≤ ~1.05 (identity — no parabola). Row = `trunc((gamma−1.05)·10)`, clamped 11.
-///
-/// Only row 11 (gamma 2.2, the single gamma every GDI scene pins) is baked, read from the native
-/// table; it is a distinct set from the Direct2D blend's gamma-2.2 row.
-// ponytail: other gamma rows read from the native table when a scene uses a gamma other than 2.2 / 1.0.
+/// The 4 gamma-parabola coefficients for `gamma`, or `None` for gamma ≤ ~1.05 (identity — no parabola): row
+/// `trunc((gamma−1.05)·10)` of DirectWrite's table, clamped to 11 (gamma 2.2 and over). A distinct set from the Direct2D
+/// blend's gamma rows.
 fn gamma_ratios(gamma: f32) -> Option<[f32; 4]> {
-    if ((gamma - 1.05) * 10.0) as i32 <= 0 {
-        return None;
-    }
-    Some([0.20310020, -1.3864021, 1.9850283, -0.35011005])
+    const ROWS: [[u32; 4]; 12] = [
+        [0x3c87fcb9, 0xbda5460b, 0x3e640b78, 0xbd99ce07],
+        [0x3d0f5c29, 0xbe343958, 0x3edd70a4, 0xbe0c49ba],
+        [0x3d5e69ad, 0xbe906f69, 0x3f2154ca, 0xbe401a37],
+        [0x3d9758e2, 0xbecae7d5, 0x3f511340, 0xbe6a3055],
+        [0x3dbf1412, 0xbf041f21, 0x3f7e1b09, 0xbe85f06f],
+        [0x3de594af, 0xbf23b646, 0x3f94538f, 0xbe934d6a],
+        [0x3e051eb8, 0xbf43d07d, 0x3fa86f69, 0xbe9db22d],
+        [0x3e166cf4, 0xbf641f21, 0x3fbb7176, 0xbea594af],
+        [0x3e269ad4, 0xbf822d0e, 0x3fcd73eb, 0xbeab5dcc],
+        [0x3e358e22, 0xbf922d0e, 0x3fde872b, 0xbeaf6944],
+        [0x3e436113, 0xbfa1f213, 0x3feeb852, 0xbeb1f8a1],
+        [0x3e4ff972, 0xbfb1758e, 0x3ffe17c2, 0xbeb3404f],
+    ];
+    let row = ((gamma - 1.05) * 10.0) as i32;
+    (row > 0).then(|| ROWS[row.min(11) as usize].map(f32::from_bits))
 }
 
 /// The light-on-dark contrast adjustment: the enhanced-contrast
@@ -133,12 +133,6 @@ fn ec_table(k: f32) -> [u16; 256] {
     t
 }
 
-/// `g_AlphaNormalizationTable6x1[0..=6]`: a flat 6-box coverage count → normalized coverage
-/// `round(count·255/6)` (`= {0,43,85,128,170,213,255}`).
-fn norm6(count: u32) -> u16 {
-    ((count * 255 + 3) / 6) as u16
-}
-
 /// One ClearType channel composite: gamma-space blend `inv[(w·fwd[fg] + 128 + (256−w)·fwd[dst]) >> 8]`,
 /// `w` the EC-corrected coverage weight. The dst alpha byte is left untouched (ClearType is RGB-only).
 #[inline]
@@ -147,164 +141,124 @@ fn ct_blend(dst_ch: u32, fg_ch: u32, w: u32, g: &[u8; 512]) -> u32 {
     g[idx] as u32
 }
 
-/// The ClearType path with **flat** pixel geometry: the GDI bitmap render target's
-/// *default*. Coverage is a 6-horizontal × 1-vertical sub-sample count per pixel; flat geometry makes
-/// the three colour sub-pixels share that count, so the blend composites an equal weight onto B/G/R
-/// through the ClearType gamma + enhanced-contrast tables (RGB only, dst alpha preserved).
-fn draw_cleartype_flat(dib: &mut [u32], width: u32, height: u32, dt: &[f64; 6], run: &GlyphRun, color: u32, params: &RenderingParams) -> bool {
+/// Composite the run's glyph-run analysis texture onto the DIB, as the bitmap render target draws the analysis it builds
+/// ([`super::glyph_run_analysis_texture`] at the target's transform and resolved rendering mode): `pixel(texel, dst)`
+/// for every pixel with coverage, `texel` one byte grayscale or three ClearType. Returns the texture's bounds, the black
+/// box, or `None` for a run the analysis does not take here (outline, aliased).
+#[allow(clippy::too_many_arguments)]
+fn composite(dib: &mut [u32], width: u32, height: u32, dt: &[f64; 6], run: &GlyphRun, aa: u32, params: &RenderingParams, pixel: impl Fn(&[u8], u32) -> u32) -> Option<[i32; 4]> {
+    let font = FontRef::from_index(run.font_data, run.face_index).ok()?;
+    let mode = recommended_rendering_mode(run, dt, aa, params);
+    if mode == MODE_OUTLINE || mode == MODE_ALIASED {
+        return None;
+    }
+    // ClearType below level 1 moves the red and blue subpixels one sample toward the green one, level 0 two; the
+    // GDI-compatible modes keep level 1.
+    let level = if matches!(mode, MODE_GDI_CLASSIC | MODE_GDI_NATURAL) { 1.0 } else { params.cleartype_level };
+    let _shift = super::raster::CtShift::set(if level >= 1.0 { 0 } else if level <= 0.0 { 2 } else { 1 });
+    // The analysis takes the baseline as given, unsnapped (as CreateGlyphRunAnalysis does).
+    let tex = super::glyph_run_analysis_texture(dt, &GlyphRun { no_snap: true, ..*run }, &font, aa, mode, params.grid_fit);
+    let bpp = if aa == AA_CLEARTYPE { 3 } else { 1 };
+    let w = tex.width();
+    for y in tex.top.max(0)..tex.bottom.min(height as i32) {
+        for x in tex.left.max(0)..tex.right.min(width as i32) {
+            let o = ((y - tex.top) * w + (x - tex.left)) as usize * bpp;
+            let t = &tex.data[o..o + bpp];
+            if t.iter().all(|&v| v == 0) {
+                continue;
+            }
+            let i = y as usize * width as usize + x as usize;
+            dib[i] = pixel(t, dib[i]);
+        }
+    }
+    Some(if w > 0 && tex.height() > 0 { [tex.left, tex.top, tex.right, tex.bottom] } else { [0; 4] })
+}
+
+/// The ClearType path: each colour channel composites its own subpixel's coverage (blue and red swapped under BGR
+/// geometry, their mean under flat) through the GDI ClearType gamma and enhanced-contrast tables (RGB only, dst alpha
+/// preserved).
+fn draw_cleartype(dib: &mut [u32], width: u32, height: u32, dt: &[f64; 6], run: &GlyphRun, color: u32, params: &RenderingParams) -> Option<[i32; 4]> {
     let (fg_r, fg_g, fg_b) = (color & 0xFF, (color >> 8) & 0xFF, (color >> 16) & 0xFF);
-    let gamma = gamma_table(params.gamma);
+    // The GDI-compatible modes blend as GDI's ClearType does, at gamma 1.2 with no enhanced contrast, whatever the params
+    // say (VM: Arial 'Hamburg 0' GDI classic and GDI natural, params gamma 1.0 to 3.0, white and coloured ink: 20 of 20).
+    let gdi = matches!(recommended_rendering_mode(run, dt, AA_CLEARTYPE, params), MODE_GDI_CLASSIC | MODE_GDI_NATURAL);
+    let gamma = gamma_table(if gdi { 1.2 } else { params.gamma });
     // ClearType enhanced contrast, light-on-dark-adjusted (0 for white — which drops out below).
-    let k = light_on_dark(params.enhanced_contrast, fg_r as f32 / 255.0, fg_g as f32 / 255.0, fg_b as f32 / 255.0);
+    let k = light_on_dark(if gdi { 0.0 } else { params.enhanced_contrast }, fg_r as f32 / 255.0, fg_g as f32 / 255.0, fg_b as f32 / 255.0);
     let ec = ec_table(k);
-    composite(dib, width, height, dt, run, AA_CLEARTYPE, params, 6, |count, d| {
-        let w = ec[norm6(count) as usize] as u32;
-        let out_b = ct_blend(d & 0xFF, fg_b, w, &gamma);
-        let out_g = ct_blend((d >> 8) & 0xFF, fg_g, w, &gamma);
-        let out_r = ct_blend((d >> 16) & 0xFF, fg_r, w, &gamma);
+    let geometry = params.pixel_geometry;
+    composite(dib, width, height, dt, run, AA_CLEARTYPE, params, |t, d| {
+        let (r, g, b) = match geometry {
+            0 => {
+                let m = t[1] as u32;
+                (m, m, m)
+            }
+            2 => (t[2] as u32, t[1] as u32, t[0] as u32),
+            _ => (t[0] as u32, t[1] as u32, t[2] as u32),
+        };
+        let out_b = ct_blend(d & 0xFF, fg_b, ec[b as usize] as u32, &gamma);
+        let out_g = ct_blend((d >> 8) & 0xFF, fg_g, ec[g as usize] as u32, &gamma);
+        let out_r = ct_blend((d >> 16) & 0xFF, fg_r, ec[r as usize] as u32, &gamma);
         (d & 0xFF000000) | (out_r << 16) | (out_g << 8) | out_b
     })
 }
 
-/// Snap the baseline origin (DIPs) to the device pixel grid perpendicular to the baseline, as
-/// `DrawGlyphRun` does (mirrors `text::snap_baseline`): axis-aligned snaps device y, rotated unsnapped.
-fn snap_baseline(origin: [f32; 2], dt: &[f64; 6], no_snap: bool) -> [f32; 2] {
-    if no_snap || dt[1] != 0.0 || dt[2] != 0.0 || dt[3] == 0.0 {
-        return origin;
-    }
-    let dev_y = dt[1] * origin[0] as f64 + dt[3] * origin[1] as f64 + dt[5];
-    [origin[0], (((dev_y + 0.5).floor() - dt[5]) / dt[3]) as f32]
-}
-
-/// Quantize a device pen x to the mode's sub-pixel phase grid.
-fn quantize_phase(x: f64, symmetric: bool) -> f64 {
-    let base = x.floor();
-    let phases = if symmetric { 4.0 } else { 1.0 };
-    base + ((x - base) * phases).round() / phases
-}
-
-/// Grid-fit the run through DirectWrite's TrueType hinting interpreter and lay the hinted outlines out
-/// in device space — the same hinted quadratic contours `text::render_glyph_run` scan-converts, so the
-/// covered-pixel *shape* matches; we then resolve them at the GDI 8×1 oversample. Mirrors
-/// `text::hinted_contours`. Returns the contours and the dropout-control mode word.
-fn hinted_contours(dt: &[f64; 6], run: &GlyphRun, font: &FontRef, mode: u32, aa: u32) -> Option<(Vec<(Vec<[f64; 2]>, Vec<bool>)>, u16)> {
-    use super::hinting;
-    let scale = dt[0].abs().max(dt[3].abs());
-    let device_em = (run.em_size as f64 * scale).round();
-    let hmode = match (mode, aa) {
-        (MODE_GDI_CLASSIC, _) => hinting::Mode::GdiClassic,
-        (MODE_GDI_NATURAL, _) => hinting::Mode::GdiNatural,
-        (_, AA_ALIASED) => hinting::Mode::Aliased,
-        (_, AA_CLEARTYPE) => hinting::Mode::ClearType,
-        _ => hinting::Mode::Grayscale,
-    };
-    let symmetric = mode == MODE_NATURAL_SYMMETRIC;
-    let cfg = hinting::Config {
-        rasterizer: hinting::Rasterizer::FontCache,
-        mode: hmode,
-        symmetric,
-        bgr: false,
-        is_rotated: dt[1] != 0.0 || dt[2] != 0.0,
-        is_stretched: (dt[0].abs() - dt[3].abs()).abs() > 1e-6,
-        em_y: None,
-        axes_swapped: false, // ponytail: DIB path renders unrotated; pass dt[0] == 0.0 if a rotated DIB scene appears
-        version: 42,
-        gdi_render: false,
-        cleartype: false,
-        subpixel_advance: false, // DIB raster path is byte-exact as-is
-        grid_fit: true,          // GDI DIB raster always grid-fits (GDI-compatible hinting)
-    };
-    let inst = hinting::Instance::new(font, device_em, cfg)?;
-    let subpixel = !matches!(hmode, hinting::Mode::Aliased | hinting::Mode::GdiClassic);
-    let origin = snap_baseline(run.baseline_origin, dt, run.no_snap);
-    let mut out: Vec<(Vec<[f64; 2]>, Vec<bool>)> = Vec::new();
-    let mut pen_x = origin[0] as f64;
-    let origin_y = origin[1] as f64;
-    for glyph in run.glyphs {
-        let gx = pen_x + glyph.offset[0] as f64;
-        let gy = origin_y - glyph.offset[1] as f64;
-        let pen_dev_x = dt[0] * gx + dt[2] * gy + dt[4];
-        let pen_dev_y = dt[1] * gx + dt[3] * gy + dt[5];
-        let py = pen_dev_y.round();
-        let px = if subpixel { quantize_phase(pen_dev_x, symmetric) } else { pen_dev_x.round() };
-        if let Some(h) = inst.hint(glyph.id) {
-            let mut s = 0usize;
-            for &e in &h.contour_ends {
-                let e = e as usize;
-                if e >= s && e < h.points.len() {
-                    let pts = h.points[s..=e].iter().map(|p| [px + p.x as f64 / 64.0, py - p.y as f64 / 64.0]).collect();
-                    out.push((pts, h.on_curve[s..=e].to_vec()));
-                }
-                s = e + 1;
-            }
-        }
-        pen_x += glyph.advance as f64;
-    }
-    let (enabled, scan_type) = inst.scan_control();
-    Some((out, dropout_mode(enabled, scan_type)))
-}
-
-/// Scan-convert the run's hinted outline at `sx`×1 (the GDI DIB oversample) and composite each covered
-/// pixel onto the DIB via `pixel(count, dst) -> new_dst`, `count` the pixel's `sx`-sub-sample popcount
-/// (1..sx). Shared by the ClearType (6×1) and grayscale (8×1) paths. Returns false if the run needs a
-/// path not wired here (outline / aliased).
-fn composite(dib: &mut [u32], width: u32, height: u32, dt: &[f64; 6], run: &GlyphRun, aa: u32, params: &RenderingParams, sx: i32, pixel: impl Fn(u32, u32) -> u32) -> bool {
-    let Ok(font) = FontRef::from_index(run.font_data, run.face_index) else { return false };
-    let mode = recommended_rendering_mode(run, dt, aa, params);
-    if mode == MODE_OUTLINE || mode == MODE_ALIASED {
-        return false;
-    }
-    let Some((contours, mode_word)) = hinted_contours(dt, run, &font, mode, aa) else { return false };
-    let Some((bounds, bits)) = raster::coverage_bitmap(&contours, mode_word, sx, 1) else { return true };
-    let (l, t, r, b) = (bounds[0], bounds[1], bounds[2], bounds[3]);
-    let ow = ((r - l) * sx) as usize;
-    for row in 0..(b - t) {
-        let dy = t + row;
-        if dy < 0 || dy >= height as i32 {
-            continue;
-        }
-        for cx in 0..(r - l) {
-            let dx = l + cx;
-            if dx < 0 || dx >= width as i32 {
-                continue;
-            }
-            let o = row as usize * ow + (cx * sx) as usize;
-            let count = bits[o..o + sx as usize].iter().filter(|&&v| v).count() as u32;
-            if count == 0 {
-                continue;
-            }
-            let i = dy as usize * width as usize + dx as usize;
-            dib[i] = pixel(count, dib[i]);
-        }
-    }
-    true
-}
-
-/// The grayscale path: the run's 8×1 grayscale coverage composited with the
-/// GDI alpha curve + straight-alpha composite (opaque fg = `0xFF<<24 | R<<16 | G<<8 | B`).
-fn draw_grayscale(dib: &mut [u32], width: u32, height: u32, dt: &[f64; 6], run: &GlyphRun, color: u32, params: &RenderingParams) -> bool {
+/// The grayscale path: the analysis' coverage as its sub-sample count (8×1, or 4×4 natural symmetric), composited
+/// with the GDI alpha curve + straight-alpha composite (opaque fg = `0xFF<<24 | R<<16 | G<<8 | B`).
+fn draw_grayscale(dib: &mut [u32], width: u32, height: u32, dt: &[f64; 6], run: &GlyphRun, color: u32, params: &RenderingParams) -> Option<[i32; 4]> {
     let (rr, gg, bb) = (color & 0xFF, (color >> 8) & 0xFF, (color >> 16) & 0xFF);
     let fg = 0xFF000000 | (rr << 16) | (gg << 8) | bb;
     let k = light_on_dark(params.grayscale_contrast, rr as f32 / 255.0, gg as f32 / 255.0, bb as f32 / 255.0);
-    let table = alpha_table(k, params.gamma, color, 8);
-    composite(dib, width, height, dt, run, AA_GRAYSCALE, params, 8, |count, dst| {
-        if count >= 8 { fg } else { gray_blend(dst, fg, table[count as usize - 1] as u32) }
+    let n = if recommended_rendering_mode(run, dt, AA_GRAYSCALE, params) == MODE_NATURAL_SYMMETRIC { 16 } else { 8 };
+    let table = alpha_table(k, params.gamma, color, n);
+    composite(dib, width, height, dt, run, AA_GRAYSCALE, params, |t, dst| {
+        let count = (t[0] as u32 * n + 127) / 255;
+        match count {
+            0 => dst,
+            c if c >= n => fg,
+            c => gray_blend(dst, fg, table[c as usize - 1] as u32),
+        }
     })
 }
 
 /// Composite one positioned glyph run onto a top-down BGRA32 DIB exactly as
 /// `IDWriteBitmapRenderTarget::DrawGlyphRun`. `color` is the text COLORREF (`0x00BBGGRR`); `grayscale`
-/// selects the grayscale target (the default) vs ClearType. Returns false if the run needs a path not
-/// yet wired here (ClearType, outline, aliased), so the caller can fall back.
-pub fn draw_glyph_run_gdi(dib: &mut [u32], width: u32, height: u32, dt: &[f64; 6], run: &GlyphRun, color: u32, grayscale: bool, params: &RenderingParams) -> bool {
+/// selects the grayscale target vs ClearType (the default). A run the GDI paths do not take (outline, aliased) draws
+/// through the Direct2D text core over the DIB with ignored alpha. Returns the black box, the device rect the run draws
+/// into (`[left, top, right, bottom]`, all zero for nothing).
+pub fn draw_glyph_run_gdi(dib: &mut [u32], width: u32, height: u32, dt: &[f64; 6], run: &GlyphRun, color: u32, grayscale: bool, params: &RenderingParams) -> [i32; 4] {
     if run.glyphs.is_empty() {
-        return true;
+        return [0; 4];
     }
-    if grayscale {
+    let drawn = if grayscale {
         draw_grayscale(dib, width, height, dt, run, color, params)
     } else {
-        draw_cleartype_flat(dib, width, height, dt, run, color, params)
+        draw_cleartype(dib, width, height, dt, run, color, params)
+    };
+    if let Some(b) = drawn {
+        return b;
     }
+    use d2d_types::abi::{D2D1_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM};
+    use d2d_types::contracts::{ImageDesc, PixelBuffer};
+    let mut buf = PixelBuffer {
+        desc: ImageDesc { width, height, format: DXGI_FORMAT_B8G8R8A8_UNORM, alpha_mode: D2D1_ALPHA_MODE_IGNORE, dpi_x: 96.0, dpi_y: 96.0 },
+        stride: width as usize * 4,
+        data: dib.iter().flat_map(|p| p.to_le_bytes()).collect(),
+    };
+    let fg = [(color & 0xFF) as f32 / 255.0, ((color >> 8) & 0xFF) as f32 / 255.0, ((color >> 16) & 0xFF) as f32 / 255.0, 1.0];
+    super::render_glyph_run(&mut buf, dt, run, fg, if grayscale { AA_GRAYSCALE } else { AA_CLEARTYPE }, params);
+    // The DIB's alpha stays as it was (VM: aliased mode over a cleared DIB leaves alpha 0 under the ink); the black box is
+    // the pixels the run changed.
+    let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+    for (i, (d, s)) in dib.iter_mut().zip(buf.data.as_chunks::<4>().0).enumerate() {
+        let v = (*d & 0xFF00_0000) | (u32::from_le_bytes(*s) & 0x00FF_FFFF);
+        if v != *d {
+            let (x, y) = ((i % width as usize) as i32, (i / width as usize) as i32);
+            b = [b[0].min(x), b[1].min(y), b[2].max(x + 1), b[3].max(y + 1)];
+        }
+        *d = v;
+    }
+    if b[2] > b[0] { b } else { [0; 4] }
 }
 
 #[cfg(test)]
@@ -326,7 +280,7 @@ mod tests {
         // Arial 'H'): counts 1/2/4/5 → 114/155/212/235, full → opaque white.
         let g = gamma_table(2.2);
         let ec = ec_table(0.0);
-        let grey = |count: u32| ct_blend(0, 255, ec[norm6(count) as usize] as u32, &g) as u8;
+        let grey = |count: u32| ct_blend(0, 255, ec[((count * 255 + 3) / 6) as usize] as u32, &g) as u8;
         assert_eq!([grey(1), grey(2), grey(4), grey(5), grey(6)], [114, 155, 212, 235, 255]);
     }
 
@@ -348,5 +302,48 @@ mod tests {
         // Gamma 1.0 → no parabola; white → ramp 0 so contrast drops out (identity curve × 256).
         let id = alpha_table(0.0, 1.0, 0xFFFFFF, 8);
         assert_eq!(id, vec![32, 64, 96, 128, 160, 192, 224]);
+    }
+
+    /// VM `IDWriteBitmapRenderTarget::DrawGlyphRun` (`gdi_raster_native.jsonl`, through the harness's analysis-dump):
+    /// Arial 'Hamburg 0' at em 16 on a cleared DIB under custom rendering params at gamma 1.0 to 3.0, ClearType and
+    /// grayscale, a coloured ink, enhanced and grayscale contrast 0, 0.5 and 2, every rendering mode, rotated,
+    /// quarter-turned, scaled and sheared transforms and 1.25 pixels per DIP, and Segoe UI and Times New Roman under other
+    /// levels and pixel geometries; the DIB's hash and the black box. Gated on `D2D_FONTS`.
+    #[test]
+    fn bitmap_render_target_matches_native() {
+        let Some(dir) = std::env::var_os("D2D_FONTS") else { return };
+        let (mut bad, mut ran) = (Vec::new(), 0);
+        for (n, line) in include_str!("gdi_raster_native.jsonl").lines().enumerate() {
+            let c: serde_json::Value = serde_json::from_str(line).unwrap();
+            let get = |k: &str, d: Vec<f64>| -> Vec<f64> { serde_json::from_value(c[k].clone()).unwrap_or(d) };
+            let file = match c["font"].as_str().unwrap() {
+                "Arial" => "arial.ttf",
+                "Segoe UI" => "segoeui.ttf",
+                _ => "times.ttf",
+            };
+            let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(file)) else { continue };
+            let ids: Vec<u16> = serde_json::from_value(c["ids"].clone()).unwrap();
+            let adv = get("adv", vec![]);
+            let glyphs: Vec<super::super::Glyph> = ids.iter().zip(&adv).map(|(&id, &a)| super::super::Glyph { id, advance: a as f32, offset: [0.0, 0.0] }).collect();
+            let size = get("size", vec![96.0, 40.0]);
+            let (w, h) = (size[0] as u32, size[1] as u32);
+            let ppd = c["ppd"].as_f64().unwrap_or(1.0);
+            let x = get("xf", vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            let dt = [x[0] * ppd, x[1] * ppd, x[2] * ppd, x[3] * ppd, x[4], x[5]];
+            let bl = get("baseline", vec![4.3, 26.6]);
+            let run = GlyphRun { font_data: &bytes, face_index: 0, em_size: c["em"].as_f64().unwrap() as f32, glyphs: &glyphs, baseline_origin: [bl[0] as f32, bl[1] as f32], measuring_mode: c["measuring"].as_u64().unwrap_or(0) as u32, is_sideways: false, bidi_level: 0, no_snap: false, simulations: 0, coords: &[], coords_fixed: &[] };
+            let p = get("params", vec![2.2, 1.0, 1.0, 0.0, 4.0]);
+            let params = RenderingParams { gamma: p[0] as f32, enhanced_contrast: p[1] as f32, grayscale_contrast: c["gray"].as_f64().unwrap_or(1.0) as f32, cleartype_level: p[2] as f32, pixel_geometry: p[3] as u32, rendering_mode: p[4] as u32, ..RenderingParams::default() };
+            let mut dib = vec![0u32; (w * h) as usize];
+            let bb = draw_glyph_run_gdi(&mut dib, w, h, &dt, &run, c["color"].as_u64().unwrap_or(0xFFFFFF) as u32, c["aa"].as_u64() == Some(1), &params);
+            let fnv = dib.iter().flat_map(|p| p.to_le_bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3));
+            let nonzero = dib.iter().filter(|&&v| v & 0xFF_FFFF != 0).count();
+            ran += 1;
+            let want_bb: [i32; 4] = serde_json::from_value(c["blackbox"].clone()).unwrap();
+            if format!("{fnv:016x}") != c["fnv"].as_str().unwrap() || bb != want_bb {
+                bad.push(format!("#{n} {} aa {} params {} gray {} color {} xf {} ppd {}: nonzero {nonzero} want {}, black box {bb:?} want {want_bb:?}", c["font"], c["aa"], c["params"], c["gray"], c["color"], c["xf"], c["ppd"], c["nonzero"]));
+            }
+        }
+        assert!(ran > 0 && bad.is_empty(), "{} of {ran} DIBs differ:\n{}", bad.len(), bad.join("\n"));
     }
 }

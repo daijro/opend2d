@@ -24,7 +24,6 @@ name = "jpegxr"
 path = "src/lib.rs"
 
 [dependencies]
-libc = "0.2"
 
 [dev-dependencies]
 original_jpegxr = { package = "jpegxr", version = "0.3.1" }

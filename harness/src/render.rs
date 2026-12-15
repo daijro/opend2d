@@ -5,7 +5,7 @@ use d2d_reference::*;
 #[cfg(feature = "native-detour")]
 #[path = "ink_flat_hook.rs"]
 mod ink_flat_hook;
-use std::{cell::RefCell, collections::HashMap, mem::ManuallyDrop, path::Path, rc::Rc};
+use std::{cell::{Cell, RefCell}, collections::HashMap, mem::ManuallyDrop, path::Path, rc::Rc};
 use windows::{
     core::{implement, s, w, Interface, GUID, HSTRING},
     Foundation::Numerics::Matrix3x2,
@@ -69,6 +69,67 @@ fn identity() -> Matrix3x2 {
 // IDWriteTextRenderer1 too: DirectWrite refuses a vertical reading direction (TEXTRENDERERINCOMPATIBLE)
 // unless the renderer takes orientation angles. A non-zero angle is recorded as `orientation`; an
 // unrotated run records exactly what the base methods do.
+// A cold capture's font fallback: the system fallback's choice, re-resolved in the cold collection when that collection holds the
+// family and the same font (weight, stretch, style and simulations). On a stock machine a format range falling back to a family the base also uses lands on the same system file, so
+// DirectWrite shapes across the boundary as one face; with only the system fallback, a cold capture's fallback took the system file
+// while its base took the bumped copy, two faces (r49 50450: no kern across a Malgun Gothic range that falls back to Ebrima), and its
+// fallback glyphs rasterized warm. Families the collection lacks keep the system's face.
+#[implement(IDWriteFontFallback)]
+struct ColdFallback {
+    sys: IDWriteFontFallback,
+    cold: IDWriteFontCollection,
+}
+
+impl IDWriteFontFallback_Impl for ColdFallback_Impl {
+    fn MapCharacters(
+        &self,
+        source: Option<&IDWriteTextAnalysisSource>,
+        position: u32,
+        length: u32,
+        base: Option<&IDWriteFontCollection>,
+        family: &windows::core::PCWSTR,
+        weight: DWRITE_FONT_WEIGHT,
+        style: DWRITE_FONT_STYLE,
+        stretch: DWRITE_FONT_STRETCH,
+        mapped_length: *mut u32,
+        mapped_font: *mut Option<IDWriteFont>,
+        scale: *mut f32,
+    ) -> windows::core::Result<()> {
+        unsafe {
+            self.sys.MapCharacters(source, position, length, base, *family, weight, style, stretch, mapped_length, mapped_font, scale)?;
+            let Some(font) = (*mapped_font).clone() else { return Ok(()) };
+            let names = font.GetFontFamily()?.GetFamilyNames()?;
+            let (mut index, mut exists) = (0u32, windows::Win32::Foundation::BOOL(0));
+            names.FindLocaleName(windows::core::w!("en-us"), &mut index, &mut exists)?;
+            if !exists.as_bool() {
+                index = 0;
+            }
+            let mut name = vec![0u16; names.GetStringLength(index)? as usize + 1];
+            names.GetString(index, &mut name)?;
+            let (mut at, mut found) = (0u32, windows::Win32::Foundation::BOOL(0));
+            self.cold.FindFamilyName(windows::core::PCWSTR(name.as_ptr()), &mut at, &mut found)?;
+            if found.as_bool() {
+                // The same font the system chose, simulations included: its weight, stretch and style matched in the cold family.
+                // A cold match that is another face (the system fallback slants a family's regular face for an italic request where
+                // the family's own italic would match) keeps the system's font.
+                let cand = self.cold.GetFontFamily(at)?.GetFirstMatchingFont(font.GetWeight(), font.GetStretch(), font.GetStyle())?;
+                if (cand.GetWeight(), cand.GetStretch(), cand.GetStyle(), cand.GetSimulations()) == (font.GetWeight(), font.GetStretch(), font.GetStyle(), font.GetSimulations()) {
+                    *mapped_font = Some(cand);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Give a cold-collection text format the [`ColdFallback`] over that collection.
+fn set_cold_fallback(factory: &IDWriteFactory, format: &IDWriteTextFormat, cold: Option<&IDWriteFontCollection>) -> windows::core::Result<()> {
+    let Some(cold) = cold else { return Ok(()) };
+    let sys = unsafe { factory.cast::<IDWriteFactory2>()?.GetSystemFontFallback()? };
+    let fallback: IDWriteFontFallback = ColdFallback { sys, cold: cold.clone() }.into();
+    unsafe { format.cast::<IDWriteTextFormat1>()?.SetFontFallback(&fallback) }
+}
+
 #[implement(IDWriteTextRenderer1)]
 struct GlyphCapture {
     runs: Rc<RefCell<Vec<serde_json::Value>>>,
@@ -127,6 +188,7 @@ impl IDWriteTextRenderer_Impl for GlyphCapture_Impl {
                 "offsets": off.iter().map(|o| [o.advanceOffset, o.ascenderOffset]).collect::<Vec<_>>(),
                 "clusters": cmap,
                 "text_pos": text_pos, "text": text, "font": family,
+                "sims": run.fontFace.as_ref().map_or(0, |f| f.GetSimulations().0),
             }));
         }
         Ok(())
@@ -474,6 +536,21 @@ fn get<'a, T>(map: &'a HashMap<String, T>, id: &str) -> Result<&'a T> {
     map.get(id)
         .with_context(|| format!("undefined resource {id:?}"))
 }
+/// Standard base64 of `data` (a captured XPS package in the oracle).
+fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        out.push(T[(n >> 18 & 63) as usize] as char);
+        out.push(T[(n >> 12 & 63) as usize] as char);
+        out.push(if c.len() > 1 { T[(n >> 6 & 63) as usize] as char } else { '=' });
+        out.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
 /// `"S_OK"` or the HRESULT (for SVG-DOM negative-test queries that record a call's result code).
 fn hr_str(r: windows::core::Result<()>) -> String {
     match r {
@@ -801,8 +878,40 @@ struct ShaderData {
     filter: D2D1_FILTER,
     resource_textures: Vec<ResourceTextureSpec>,
     precision: Option<u32>,
-    input_inflate: Option<i32>,
+    input_inflate: Option<[i32; 4]>,
     pixel_options: u32,
+    describe_inputs: bool,
+    inflate_at_prepare: bool,
+    /// Set by the effect's PrepareForRender; with `inflate_at_prepare`, the transform asks infinitely until then.
+    prepared: Rc<Cell<bool>>,
+    /// The effect context (from Initialize) and draw info (from SetDrawInfo) PrepareForRender creates and binds an
+    /// `at_prepare` resource texture with.
+    late: Rc<RefCell<(Option<ID2D1EffectContext>, Option<ID2D1DrawInfo>)>>,
+}
+
+/// CreateResourceTexture for a scene's resource texture spec.
+unsafe fn create_resource_texture(ctx: &ID2D1EffectContext, rt: &ResourceTextureSpec) -> windows::core::Result<ID2D1ResourceTexture> {
+    let extends: Vec<D2D1_EXTEND_MODE> = if rt.extend_modes.is_empty() {
+        vec![D2D1_EXTEND_MODE(0); rt.dimensions as usize]
+    } else {
+        rt.extend_modes.iter().map(|&m| D2D1_EXTEND_MODE(m as i32)).collect()
+    };
+    let props = D2D1_RESOURCE_TEXTURE_PROPERTIES {
+        extents: rt.extents.as_ptr(),
+        dimensions: rt.dimensions,
+        bufferPrecision: D2D1_BUFFER_PRECISION(rt.precision as i32),
+        channelDepth: D2D1_CHANNEL_DEPTH(rt.channel_depth as i32),
+        filter: D2D1_FILTER(rt.filter as i32),
+        extendModes: extends.as_ptr(),
+    };
+    // CreateResourceTexture needs the per-axis byte strides for 2-D/3-D textures (row then slab pitch, dimensions-1 of
+    // them); a null stride is only valid for a 1-D texture, so a 2-D resource texture (e.g. an ordered-dither threshold
+    // matrix) created with None fails and the effect renders nothing. strides[k] = Π(extents[0..=k]) · texel bytes.
+    let bpc = match rt.precision { 1 | 2 => 1u32, 3 | 4 => 2, _ => 4 };
+    let texel = bpc * if rt.channel_depth == 1 { 1 } else { 4 };
+    let strides: Vec<u32> = (0..(rt.dimensions as usize).saturating_sub(1)).map(|k| rt.extents[..=k].iter().product::<u32>() * texel).collect();
+    let strides_ptr = if strides.is_empty() { None } else { Some(strides.as_ptr()) };
+    ctx.CreateResourceTexture(None, &props, Some(&rt.data), strides_ptr)
 }
 
 thread_local! {
@@ -833,38 +942,22 @@ impl ID2D1EffectImpl_Impl for ShaderEffect_Impl {
             // are raw pointers read synchronously by the (copying) create call, so the backing Vecs
             // only need to outlive it.
             let mut textures: Vec<(u32, ID2D1ResourceTexture)> = Vec::new();
-            for rt in &self.data.resource_textures {
-                let extends: Vec<D2D1_EXTEND_MODE> = if rt.extend_modes.is_empty() {
-                    vec![D2D1_EXTEND_MODE(0); rt.dimensions as usize]
-                } else {
-                    rt.extend_modes.iter().map(|&m| D2D1_EXTEND_MODE(m as i32)).collect()
-                };
-                let props = D2D1_RESOURCE_TEXTURE_PROPERTIES {
-                    extents: rt.extents.as_ptr(),
-                    dimensions: rt.dimensions,
-                    bufferPrecision: D2D1_BUFFER_PRECISION(rt.precision as i32),
-                    channelDepth: D2D1_CHANNEL_DEPTH(rt.channel_depth as i32),
-                    filter: D2D1_FILTER(rt.filter as i32),
-                    extendModes: extends.as_ptr(),
-                };
-                // CreateResourceTexture needs the per-axis byte strides for 2-D/3-D textures (row then
-                // slab pitch, dimensions-1 of them); a null stride is only valid for a 1-D texture, so
-                // a 2-D resource texture (e.g. an ordered-dither threshold matrix) created with None
-                // fails and the effect renders nothing. strides[k] = Π(extents[0..=k]) · texel bytes.
-                let bpc = match rt.precision { 1 | 2 => 1u32, 3 | 4 => 2, _ => 4 };
-                let texel = bpc * if rt.channel_depth == 1 { 1 } else { 4 };
-                let strides: Vec<u32> = (0..rt.dimensions as usize - 1)
-                    .map(|k| rt.extents[..=k].iter().product::<u32>() * texel)
-                    .collect();
-                let strides_ptr = if strides.is_empty() { None } else { Some(strides.as_ptr()) };
-                let tex = ctx.CreateResourceTexture(None, &props, Some(&rt.data), strides_ptr)?;
-                textures.push((rt.index, tex));
+            for rt in self.data.resource_textures.iter().filter(|rt| !rt.at_prepare) {
+                textures.push((rt.index, create_resource_texture(ctx, rt)?));
             }
+            self.data.late.borrow_mut().0 = Some(ctx.clone());
             let node: ID2D1DrawTransform = ShaderTransform { data: self.data.clone(), textures }.into();
             graph.SetSingleTransformNode(&node)
         }
     }
     fn PrepareForRender(&self, _change: D2D1_CHANGE_TYPE) -> windows::core::Result<()> {
+        self.data.prepared.set(true);
+        let late = self.data.late.borrow();
+        if let (Some(ctx), Some(info)) = (&late.0, &late.1) {
+            for rt in self.data.resource_textures.iter().filter(|rt| rt.at_prepare) {
+                unsafe { info.SetResourceTexture(rt.index, &create_resource_texture(ctx, rt)?)? };
+            }
+        }
         Ok(())
     }
     fn SetGraph(&self, _graph: Option<&ID2D1TransformGraph>) -> windows::core::Result<()> {
@@ -888,13 +981,14 @@ impl ID2D1Transform_Impl for ShaderTransform_Impl {
     fn MapOutputRectToInputRects(&self, output: *const windows::Win32::Foundation::RECT, inputs: *mut windows::Win32::Foundation::RECT, count: u32) -> windows::core::Result<()> {
         unsafe {
             let o = *output;
-            let d = self.data.input_inflate.unwrap_or(0); // identity 1:1 draw transform unless inflated
+            let d = self.data.input_inflate.unwrap_or([0; 4]); // identity 1:1 draw transform unless inflated
+            let d = if self.data.inflate_at_prepare && !self.data.prepared.get() { [i32::MAX; 4] } else { d };
             for i in 0..count as usize {
                 *inputs.add(i) = windows::Win32::Foundation::RECT {
-                    left: o.left.saturating_sub(d),
-                    top: o.top.saturating_sub(d),
-                    right: o.right.saturating_add(d),
-                    bottom: o.bottom.saturating_add(d),
+                    left: o.left.saturating_sub(d[0]),
+                    top: o.top.saturating_sub(d[1]),
+                    right: o.right.saturating_add(d[2]),
+                    bottom: o.bottom.saturating_add(d[3]),
                 };
             }
         }
@@ -919,12 +1013,13 @@ impl ID2D1Transform_Impl for ShaderTransform_Impl {
 impl ID2D1DrawTransform_Impl for ShaderTransform_Impl {
     fn SetDrawInfo(&self, info: Option<&ID2D1DrawInfo>) -> windows::core::Result<()> {
         let info = info.unwrap();
+        self.data.late.borrow_mut().1 = Some(info.clone());
         unsafe {
             info.SetPixelShader(&self.data.guid, D2D1_PIXEL_OPTIONS(self.data.pixel_options as i32))?;
             if !self.data.cbuffer.is_empty() {
                 info.SetPixelShaderConstantBuffer(&self.data.cbuffer)?;
             }
-            for i in 0..self.data.inputs {
+            for i in (0..self.data.inputs).filter(|_| self.data.describe_inputs) {
                 info.SetInputDescription(i, D2D1_INPUT_DESCRIPTION { filter: self.data.filter, levelOfDetailCount: 0 })?;
             }
             for (index, tex) in &self.textures {
@@ -977,6 +1072,7 @@ struct GraphData {
     offset: [i32; 2],
     border: [u32; 2],
     bounds: [i32; 4],
+    passthrough: bool,
 }
 thread_local! {
     static PENDING_GRAPH: RefCell<Option<GraphData>> = const { RefCell::new(None) };
@@ -989,6 +1085,9 @@ impl ID2D1EffectImpl_Impl for GraphEffect_Impl {
     fn Initialize(&self, ctx: Option<&ID2D1EffectContext>, graph: Option<&ID2D1TransformGraph>) -> windows::core::Result<()> {
         let (ctx, graph) = (ctx.unwrap(), graph.unwrap());
         let b = self.data.bounds;
+        if self.data.passthrough {
+            return unsafe { graph.SetPassthroughGraph(0) };
+        }
         unsafe {
             // EffectContext device-capability getters (not graph-affecting; exercised for coverage).
             let _ = ctx.GetMaximumSupportedFeatureLevel(&[D3D_FEATURE_LEVEL_9_1, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_11_0]);
@@ -2221,6 +2320,39 @@ impl<'a> Runner<'a> {
                 put(&mut self.images, id, effect.GetOutput()?)?;
                 self.effects.insert(id.clone(), effect); // ffirects: keep the effect for the rect queries
             }
+            Op::Flush => {
+                self.dc.Flush(None, None)?;
+            }
+            Op::EndDraw => {
+                self.dc.EndDraw(None, None)?;
+                self.dc.BeginDraw();
+            }
+            Op::SetBrush { target, opacity, matrix: m, extend, interpolation } => {
+                let b = get(&self.brushes, target)?;
+                if let Some(o) = opacity {
+                    b.SetOpacity(*o);
+                }
+                if let Some(m) = m {
+                    b.SetTransform(&matrix(*m));
+                }
+                if let Ok(bb) = b.cast::<ID2D1BitmapBrush1>() {
+                    if let Some(e) = extend {
+                        bb.SetExtendModeX(D2D1_EXTEND_MODE(e[0] as i32));
+                        bb.SetExtendModeY(D2D1_EXTEND_MODE(e[1] as i32));
+                    }
+                    if let Some(i) = interpolation {
+                        bb.SetInterpolationMode1(D2D1_INTERPOLATION_MODE(*i as i32));
+                    }
+                } else if let Ok(ib) = b.cast::<ID2D1ImageBrush>() {
+                    if let Some(e) = extend {
+                        ib.SetExtendModeX(D2D1_EXTEND_MODE(e[0] as i32));
+                        ib.SetExtendModeY(D2D1_EXTEND_MODE(e[1] as i32));
+                    }
+                    if let Some(i) = interpolation {
+                        ib.SetInterpolationMode(D2D1_INTERPOLATION_MODE(*i as i32));
+                    }
+                }
+            }
             Op::SetProperty { target, index, value } => {
                 // Change an effect property between draws (ID2D1Properties::SetValue).
                 let effect = get(&self.effects, target)?;
@@ -2267,7 +2399,7 @@ impl<'a> Runner<'a> {
                 };
                 put(&mut self.color_contexts, id, cc)?;
             }
-            Op::RegisterShaderEffect { clsid, dxbc, cbuffer, cbuffer_bytes, inputs, filter, resource_textures, precision, input_inflate, pixel_options } => {
+            Op::RegisterShaderEffect { clsid, dxbc, cbuffer, cbuffer_bytes, inputs, filter, resource_textures, precision, input_inflate, pixel_options, describe_inputs, inflate_at_prepare } => {
                 let guid = GUID::from_u128(
                     u128::from_str_radix(&clsid.replace('-', ""), 16).context("invalid shader effect CLSID")?,
                 );
@@ -2277,15 +2409,15 @@ impl<'a> Runner<'a> {
                     cbuffer.iter().flat_map(|f| f.to_le_bytes()).collect()
                 };
                 PENDING_SHADER.with(|p| {
-                    *p.borrow_mut() = Some(ShaderData { guid, dxbc: dxbc.clone(), cbuffer: cb, inputs: *inputs, filter: D2D1_FILTER(*filter as i32), resource_textures: resource_textures.clone(), precision: *precision, input_inflate: *input_inflate, pixel_options: *pixel_options });
+                    *p.borrow_mut() = Some(ShaderData { guid, dxbc: dxbc.clone(), cbuffer: cb, inputs: *inputs, filter: D2D1_FILTER(*filter as i32), resource_textures: resource_textures.clone(), precision: *precision, input_inflate: input_inflate.map(|i| i.sides()), pixel_options: *pixel_options, describe_inputs: *describe_inputs, inflate_at_prepare: *inflate_at_prepare, prepared: Rc::default(), late: Rc::default() });
                 });
                 let xml = HSTRING::from(shader_effect_xml(*inputs));
                 let factory1: ID2D1Factory1 = self.factory.cast()?;
                 factory1.RegisterEffectFromString(&guid, &xml, None, Some(shader_effect_factory))?;
             }
-            Op::RegisterGraphEffect { clsid, offset, border, bounds } => {
+            Op::RegisterGraphEffect { clsid, offset, border, bounds, passthrough } => {
                 let guid = GUID::from_u128(u128::from_str_radix(&clsid.replace('-', ""), 16).context("invalid graph effect CLSID")?);
-                PENDING_GRAPH.with(|p| *p.borrow_mut() = Some(GraphData { offset: *offset, border: *border, bounds: *bounds }));
+                PENDING_GRAPH.with(|p| *p.borrow_mut() = Some(GraphData { offset: *offset, border: *border, bounds: *bounds, passthrough: *passthrough }));
                 let xml = HSTRING::from(shader_effect_xml(1));
                 let factory1: ID2D1Factory1 = self.factory.cast()?;
                 factory1.RegisterEffectFromString(&guid, &xml, None, Some(graph_effect_factory))?;
@@ -2382,6 +2514,31 @@ impl<'a> Runner<'a> {
                 result?;
                 list.Close()?;
                 put(&mut self.images, id, list.cast()?)?;
+            }
+            Op::Print { list, page, font_subset } => {
+                use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+                let cl: ID2D1CommandList = get(&self.images, list)?.cast()?;
+                let device: ID2D1Device = self.dc.GetDevice()?;
+                let xps_factory: windows::Win32::Storage::Xps::IXpsOMObjectFactory =
+                    CoCreateInstance(&windows::Win32::Storage::Xps::XpsOMObjectFactory, None, CLSCTX_INPROC_SERVER)?;
+                let name = format!("print_op_{i}.xps");
+                let _ = std::fs::remove_file(&name);
+                let target: windows::Win32::Storage::Xps::Printing::IPrintDocumentPackageTarget =
+                    XpsCaptureTarget { factory: xps_factory, path: HSTRING::from(name.as_str()) }.into();
+                let wic = self.wic()?.clone();
+                let props = D2D1_PRINT_CONTROL_PROPERTIES { fontSubset: D2D1_PRINT_FONT_SUBSET_MODE(*font_subset as i32), ..Default::default() };
+                let (create_hr, page_hr, close_hr) = match device.CreatePrintControl(&wic, &target, Some(&props)) {
+                    Ok(pc) => {
+                        let page_hr = hr_str(pc.AddPage(&cl, D2D_SIZE_F { width: page[0], height: page[1] }, None, None, None));
+                        (hr_str(Ok(())), page_hr, hr_str(pc.Close()))
+                    }
+                    Err(e) => (hr_str(Err(e)), String::new(), String::new()),
+                };
+                let bytes = std::fs::read(&name).unwrap_or_default();
+                let _ = std::fs::remove_file(&name);
+                self.queries.push(serde_json::json!({"op": i, "kind": "print", "result": {
+                    "create_hr": create_hr, "page_hr": page_hr, "close_hr": close_hr, "xps": b64(&bytes),
+                }}));
             }
             Op::InkStyle {
                 id,
@@ -3123,6 +3280,7 @@ impl<'a> Runner<'a> {
                     *size,
                     &HSTRING::from(locale),
                 )?;
+                set_cold_fallback(self.text_factory()?, &format, cold.as_ref())?;
                 self.dc
                     .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE(*antialias as i32));
                 // A scene's own rendering params for this draw; the pinned ones come back after it.
@@ -3202,6 +3360,7 @@ impl<'a> Runner<'a> {
                     DWRITE_FONT_STRETCH(*stretch as i32),
                     *size, &HSTRING::from(locale),
                 )?;
+                set_cold_fallback(f, &format, cold.as_ref())?;
                 format.SetWordWrapping(DWRITE_WORD_WRAPPING(*wrap as i32))?;
                 format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT(*align as i32))?;
                 format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT(*para as i32))?;
@@ -3253,6 +3412,7 @@ impl<'a> Runner<'a> {
                     if let Some(u) = rf.underline { layout.SetUnderline(u, range)?; }
                     if let Some(sk) = rf.strikethrough { layout.SetStrikethrough(sk, range)?; }
                     if let Some(fam) = &rf.family { layout.SetFontFamilyName(&HSTRING::from(fam), range)?; }
+                    if let Some(bid) = &rf.brush { layout.SetDrawingEffect(get(&self.brushes, bid)?, range)?; }
                 }
                 let runs = Rc::new(RefCell::new(Vec::new()));
                 let renderer: IDWriteTextRenderer1 = GlyphCapture { runs: runs.clone() }.into();
@@ -3392,7 +3552,7 @@ impl<'a> Runner<'a> {
                         let s = p.to_string_lossy();
                         let part = s.split(';').next().unwrap_or("");
                         let file = factory.CreateFontFileReference(&HSTRING::from(part), None)?;
-                        factory.CreateFontFace(DWRITE_FONT_FACE_TYPE_TRUETYPE, &[Some(file)], 0, DWRITE_FONT_SIMULATIONS_BOLD)?
+                        factory.CreateFontFace(DWRITE_FONT_FACE_TYPE_TRUETYPE, &[Some(file)], 0, std::env::var("DWRITE_COLD_BOLD").ok().and_then(|v| v.parse::<i32>().ok()).filter(|&v| v > 1).map_or(DWRITE_FONT_SIMULATIONS_BOLD, DWRITE_FONT_SIMULATIONS))?
                     }
                     _ => collection
                         .GetFontFamily(index)?
@@ -3549,7 +3709,7 @@ impl<'a> Runner<'a> {
                     "container": ct.0, "glyph_count": glyph_count, "glyphs": ids,
                 }}));
             }
-            Op::ColorGlyphRun { font, text, em_size, baseline, palette, color: fg, with_color_support } => {
+            Op::ColorGlyphRun { font, text, em_size, baseline, palette, color: fg, with_color_support, brush, axes } => {
                 use std::hash::{Hash, Hasher};
                 let factory = self.text_factory()?.clone();
                 // Materialise the inline TTF to a (content-named) temp file and open face 0.
@@ -3558,7 +3718,14 @@ impl<'a> Runner<'a> {
                 let path = std::env::temp_dir().join(format!("d2d_colr_{:016x}.ttf", h.finish()));
                 std::fs::write(&path, font)?;
                 let file = factory.CreateFontFileReference(&HSTRING::from(path.to_string_lossy().as_ref()), None)?;
-                let face = factory.CreateFontFace(DWRITE_FONT_FACE_TYPE_TRUETYPE, &[Some(file)], 0, DWRITE_FONT_SIMULATIONS_NONE)?;
+                let face = if axes.is_empty() {
+                    factory.CreateFontFace(DWRITE_FONT_FACE_TYPE_TRUETYPE, &[Some(file)], 0, DWRITE_FONT_SIMULATIONS_NONE)?
+                } else {
+                    let tag = |t: &str| t.bytes().chain(std::iter::repeat(b' ')).take(4).enumerate().fold(0u32, |a, (i, b)| a | (b as u32) << (8 * i));
+                    let vals: Vec<DWRITE_FONT_AXIS_VALUE> = axes.iter().map(|(t, v)| DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG(tag(t)), value: *v }).collect();
+                    let f6: IDWriteFactory6 = factory.cast()?;
+                    f6.CreateFontResource(&file, 0)?.CreateFontFace(DWRITE_FONT_SIMULATIONS_NONE, &vals)?.cast()?
+                };
                 let mut fm = DWRITE_FONT_METRICS::default();
                 face.GetMetrics(&mut fm);
                 let upem = fm.designUnitsPerEm as f32;
@@ -3579,7 +3746,10 @@ impl<'a> Runner<'a> {
                     isSideways: false.into(),
                     bidiLevel: 0,
                 };
-                let fgb = self.dc.CreateSolidColorBrush(&color(*fg), None)?;
+                let fgb: ID2D1Brush = match brush {
+                    Some(b) => get(&self.brushes, b)?.clone(),
+                    None => self.dc.CreateSolidColorBrush(&color(*fg), None)?.cast()?,
+                };
                 // Grayscale coverage; pixel-aligned rect outlines make it a flat {0,255} either way.
                 self.dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 if *with_color_support {
@@ -3733,7 +3903,7 @@ impl<'a> Runner<'a> {
                         let s = p.to_string_lossy();
                         let part = s.split(';').next().unwrap_or("");
                         let file = factory.CreateFontFileReference(&HSTRING::from(part), None)?;
-                        factory.CreateFontFace(DWRITE_FONT_FACE_TYPE_TRUETYPE, &[Some(file)], 0, DWRITE_FONT_SIMULATIONS_BOLD)?
+                        factory.CreateFontFace(DWRITE_FONT_FACE_TYPE_TRUETYPE, &[Some(file)], 0, std::env::var("DWRITE_COLD_BOLD").ok().and_then(|v| v.parse::<i32>().ok()).filter(|&v| v > 1).map_or(DWRITE_FONT_SIMULATIONS_BOLD, DWRITE_FONT_SIMULATIONS))?
                     }
                     _ => collection
                         .GetFontFamily(index)?
@@ -4840,6 +5010,34 @@ impl<'a> Runner<'a> {
                         }
                         serde_json::json!({ "sweep": out })
                     }
+                    // Sideways glyph metrics of the matched face (with its simulations): design, GDI natural and
+                    // GDI classic at `size` DIPs and `params[0]` pixels per DIP (default 1), each glyph's
+                    // vertical origin, top side bearing and advances, sideways and not.
+                    "sideways_metrics" => {
+                        let face = self.resolve_face(&f, font, *weight, *style, *stretch)?;
+                        let codes: Vec<u32> = text.chars().map(|c| c as u32).collect();
+                        let mut ids = vec![0u16; codes.len()];
+                        face.GetGlyphIndices(codes.as_ptr(), codes.len() as u32, ids.as_mut_ptr())?;
+                        let ppd = if params[0] > 0.0 { params[0] } else { 1.0 };
+                        let n = ids.len() as u32;
+                        let row = |gm: &[DWRITE_GLYPH_METRICS]| -> Vec<serde_json::Value> {
+                            gm.iter().map(|m| serde_json::json!([m.leftSideBearing, m.advanceWidth, m.rightSideBearing,
+                                m.topSideBearing, m.advanceHeight, m.bottomSideBearing, m.verticalOriginY])).collect()
+                        };
+                        let mut out = serde_json::Map::new();
+                        for sideways in [true, false] {
+                            let mut gm = vec![DWRITE_GLYPH_METRICS::default(); ids.len()];
+                            face.GetDesignGlyphMetrics(ids.as_ptr(), n, gm.as_mut_ptr(), BOOL(sideways as i32))?;
+                            out.insert(format!("design_{}", sideways as u8), row(&gm).into());
+                            for natural in [true, false] {
+                                face.GetGdiCompatibleGlyphMetrics(*size, ppd, None, BOOL(natural as i32), ids.as_ptr(), n, gm.as_mut_ptr(), BOOL(sideways as i32))?;
+                                out.insert(format!("gdi{}_{}", if natural { "nat" } else { "cls" }, sideways as u8), row(&gm).into());
+                            }
+                        }
+                        out.insert("ids".into(), ids.iter().map(|&g| g as u32).collect::<Vec<_>>().into());
+                        out.insert("sims".into(), face.GetSimulations().0.into());
+                        serde_json::Value::Object(out)
+                    }
                     // --- IDWriteFontFace1/2/3 getters (caret, gdi metrics/advances, palette, locality) ---
                     "fontface_ex" => {
                         let face = self.resolve_face(&f, font, *weight, *style, *stretch)?;
@@ -5598,6 +5796,21 @@ impl<'a> Runner<'a> {
                         }
                         serde_json::json!({ "axis_count": ac, "axes": axes })
                     }
+                    // The ellipsis trimming sign of a format: its GetMetrics, and the glyph runs its Draw emits (the face's
+                    // simulations among them), for a format whose matched face is bold- or oblique-simulated.
+                    "trimsign" => {
+                        let fmt = f.CreateTextFormat(&HSTRING::from(font.as_str()), None,
+                            DWRITE_FONT_WEIGHT(*weight as i32), DWRITE_FONT_STYLE(*style as i32),
+                            DWRITE_FONT_STRETCH(*stretch as i32), *size, &HSTRING::from(locale.as_str()))?;
+                        let sign = f.CreateEllipsisTrimmingSign(&fmt)?;
+                        let m = sign.GetMetrics()?;
+                        let runs = Rc::new(RefCell::new(Vec::new()));
+                        let renderer: IDWriteTextRenderer1 = GlyphCapture { runs: runs.clone() }.into();
+                        let renderer: IDWriteTextRenderer = renderer.cast()?;
+                        sign.Draw(None, &renderer, 0.0, 0.0, BOOL(0), BOOL(0), None::<&windows::core::IUnknown>)?;
+                        let out = runs.borrow().clone();
+                        serde_json::json!({ "width": m.width, "height": m.height, "baseline": m.baseline, "runs": out })
+                    }
                     other => anyhow::bail!("unknown dwrite_query kind {other:?}"),
                 };
                 self.queries.push(serde_json::json!({"op": i, "kind": format!("dwrite:{kind}"), "result": result}));
@@ -5746,6 +5959,12 @@ impl<'a> Runner<'a> {
     // Resolve a system font family + weight/style/stretch to an IDWriteFontFace, the same path the
     // `fontface`/`font` query kinds use; shared by the census3 DirectWrite readback kinds.
     unsafe fn resolve_face(&self, f: &IDWriteFactory, family: &str, weight: u32, style: u32, stretch: u32) -> Result<IDWriteFontFace> {
+        // `DWRITE_COLD_FONT` + `DWRITE_COLD_SIMS=<n>`: the cold single-file face with simulations n, whatever the family.
+        if let (Some(p), Some(n)) = (std::env::var_os("DWRITE_COLD_FONT"), std::env::var("DWRITE_COLD_SIMS").ok().and_then(|v| v.parse::<i32>().ok())) {
+            let s = p.to_string_lossy();
+            let file = f.CreateFontFileReference(&HSTRING::from(s.split(';').next().unwrap_or("")), None)?;
+            return Ok(f.CreateFontFace(DWRITE_FONT_FACE_TYPE_TRUETYPE, &[Some(file)], 0, DWRITE_FONT_SIMULATIONS(n))?);
+        }
         let mut coll: Option<IDWriteFontCollection> = None;
         f.GetSystemFontCollection(&mut coll, false)?;
         let coll = coll.context("no system font collection")?;
@@ -6014,18 +6233,21 @@ unsafe fn capture(scene: &Scene, output: &Path, mode: &str, wine: bool) -> Resul
     if want_draws { draws_dump::install(); }
     let mut d3d = None;
     let mut level = D3D_FEATURE_LEVEL::default();
+    // D2D_HW_DEVICE: a hardware-type device as Paint.NET creates its own (BGRA_SUPPORT | DISABLE_GPU_TIMEOUT,
+    // context ENABLE_MULTITHREADED_OPTIMIZATIONS); on a GPU-less VM that is the Basic Render Driver adapter.
+    let hw = std::env::var_os("D2D_HW_DEVICE").is_some();
     D3D11CreateDevice(
         None,
-        D3D_DRIVER_TYPE_WARP,
+        if hw { D3D_DRIVER_TYPE_HARDWARE } else { D3D_DRIVER_TYPE_WARP },
         HMODULE::default(),
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        if hw { D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_DISABLE_GPU_TIMEOUT } else { D3D11_CREATE_DEVICE_BGRA_SUPPORT },
         Some(&[D3D_FEATURE_LEVEL_11_0]),
         D3D11_SDK_VERSION,
         Some(&mut d3d),
         Some(&mut level),
         None,
     )
-    .context("D3D11CreateDevice(WARP, FL11_0)")?;
+    .context("D3D11CreateDevice(FL11_0)")?;
     let d3d_dev = d3d.context("missing D3D11 device")?;
     // Optional instrumentation hook (native-detour feature, off by default): applied to the
     // freshly-created D3D11 device before any rendering.
@@ -6061,7 +6283,7 @@ unsafe fn capture(scene: &Scene, output: &Path, mode: &str, wine: bool) -> Resul
         ensure!(
             desc.VendorId == 0x1414
                 && desc.DeviceId == 0x8c
-                && desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
+                && (hw || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0),
             "adapter is not Microsoft WARP; refusing reference capture"
         );
         GetModuleHandleW(w!("d3d10warp.dll")).context("WARP DLL is not loaded")?;
@@ -6073,7 +6295,7 @@ unsafe fn capture(scene: &Scene, output: &Path, mode: &str, wine: bool) -> Resul
     ink_flat_hook::install();
     let dc = factory
         .CreateDevice(&dxgi)?
-        .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+        .CreateDeviceContext(if hw { D2D1_DEVICE_CONTEXT_OPTIONS_ENABLE_MULTITHREADED_OPTIMIZATIONS } else { D2D1_DEVICE_CONTEXT_OPTIONS_NONE })?;
     dc.SetDpi(scene.dpi, scene.dpi);
     let size = D2D_SIZE_U {
         width: scene.size[0],
@@ -6097,6 +6319,24 @@ unsafe fn capture(scene: &Scene, output: &Path, mode: &str, wine: bool) -> Resul
     if want_contours {
         d2d_contour_hook::install();
     }
+    #[cfg(feature = "native-detour")]
+    let want_emboldin = std::env::var_os("DWRITE_DUMP_EMBOLDIN").is_some();
+    #[cfg(feature = "native-detour")]
+    if want_emboldin {
+        emboldin_hook::install();
+    }
+    #[cfg(feature = "native-detour")]
+    let want_sclold = std::env::var_os("DWRITE_DUMP_SCLOLD").is_some();
+    #[cfg(feature = "native-detour")]
+    if want_sclold {
+        sclold_hook::install();
+    }
+    #[cfg(feature = "native-detour")]
+    let want_movept = std::env::var_os("DWRITE_DUMP_MOVEPT").is_some();
+    #[cfg(feature = "native-detour")]
+    if want_movept {
+        movept_hook::install();
+    }
     // `DWRITE_DUMP_FILLBITMAP`: capture the scan-converter mono bitmaps D2D rasterises internally
     // (the COLR paint-tree leaf glyph run) — the leaf's post-dropout 1-bit grid at its ss render em.
     #[cfg(feature = "native-detour")]
@@ -6104,6 +6344,12 @@ unsafe fn capture(scene: &Scene, output: &Path, mode: &str, wine: bool) -> Resul
     #[cfg(feature = "native-detour")]
     if want_fillbm {
         fillbitmap_hook::install();
+    }
+    #[cfg(feature = "native-detour")]
+    let want_glyphpos = std::env::var_os("D2D_DUMP_GLYPHPOS").is_some();
+    #[cfg(feature = "native-detour")]
+    if want_glyphpos {
+        glyphpos_hook::install();
     }
     #[cfg(feature = "native-detour")]
     let want_fillsubrect = std::env::var_os("DWRITE_DUMP_FILLSUBRECT").is_some();
@@ -6116,6 +6362,12 @@ unsafe fn capture(scene: &Scene, output: &Path, mode: &str, wine: bool) -> Resul
     #[cfg(feature = "native-detour")]
     if want_emgray {
         embolden_gray_hook::install();
+    }
+    #[cfg(feature = "native-detour")]
+    let want_embold = std::env::var_os("DWRITE_DUMP_EMBOLD").is_some();
+    #[cfg(feature = "native-detour")]
+    if want_embold {
+        embold_hook::install();
     }
     // `DWRITE_DUMP_GRAYMAP`: capture the 6×6 grayscale-downsample OUTPUT during the real DrawText
     // render — the only path that reaches it (CreateGlyphRunAnalysis(ALIASED_1x1) skips it). Needs
@@ -6329,6 +6581,11 @@ unsafe fn capture(scene: &Scene, output: &Path, mode: &str, wine: bool) -> Resul
         std::fs::write(output.with_extension("fillbm.json"), serde_json::to_vec(&fillbitmap_hook::take())?)?;
     }
     #[cfg(feature = "native-detour")]
+    if want_glyphpos {
+        glyphpos_hook::remove();
+        std::fs::write(output.with_extension("glyphpos.json"), serde_json::to_vec(&glyphpos_hook::take())?)?;
+    }
+    #[cfg(feature = "native-detour")]
     if want_fillsubrect {
         fillsubrect_hook::remove();
         std::fs::write(output.with_extension("fillsubrect.json"), serde_json::to_vec(&fillsubrect_hook::take())?)?;
@@ -6339,6 +6596,11 @@ unsafe fn capture(scene: &Scene, output: &Path, mode: &str, wine: bool) -> Resul
         std::fs::write(output.with_extension("emgray.json"), serde_json::to_vec(&embolden_gray_hook::take())?)?;
     }
     #[cfg(feature = "native-detour")]
+    if want_embold {
+        embold_hook::remove();
+        std::fs::write(output.with_extension("embold.json"), serde_json::to_vec(&embold_hook::take())?)?;
+    }
+    #[cfg(feature = "native-detour")]
     if want_colrbm {
         colr_bitmap_hook::remove();
     }
@@ -6346,6 +6608,21 @@ unsafe fn capture(scene: &Scene, output: &Path, mode: &str, wine: bool) -> Resul
     if want_contours {
         d2d_contour_hook::remove();
         std::fs::write(output.with_extension("d2dcontours.json"), serde_json::to_vec(&d2d_contour_hook::take())?)?;
+    }
+    #[cfg(feature = "native-detour")]
+    if want_emboldin {
+        emboldin_hook::remove();
+        std::fs::write(output.with_extension("emboldin.json"), serde_json::to_vec(&emboldin_hook::take())?)?;
+    }
+    #[cfg(feature = "native-detour")]
+    if want_sclold {
+        sclold_hook::remove();
+        std::fs::write(output.with_extension("sclold.json"), serde_json::to_vec(&sclold_hook::take())?)?;
+    }
+    #[cfg(feature = "native-detour")]
+    if want_movept {
+        movept_hook::remove();
+        std::fs::write(output.with_extension("movept.json"), serde_json::to_vec(&movept_hook::take())?)?;
     }
     dc.SetTarget(None);
     let metadata = serde_json::json!({

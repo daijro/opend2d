@@ -1350,3 +1350,120 @@ fn parse_gif_frame(raw: &[u8], index: u32) -> Vec<(String, Value)> {
     }
     Vec::new()
 }
+
+// --- off-Windows OLE task-allocator + PROPVARIANT shims ----------------------------------------
+// The metadata path calls `CoTaskMemAlloc` (build_pv) and `PropVariantClear` (copy_reader_to_tree)
+// through the windows-shim, which `windows_link::link!`s them from ole32.dll. Nothing provides ole32
+// off Windows, so the drop-in `libwindowscodecs` left those symbols unresolved and a host that reads
+// WIC metadata (e.g. paint.rs) crashed at call time. Define them over the system allocator here — in
+// library code, so the real `.so`/`.a` resolves them, not just the test binary — while the ole32
+// imports stay on Windows. Nested in its own module so the exported names don't collide with this
+// file's `use windows::…::CoTaskMemAlloc` import. `CoTaskMemFree` is also provided so a caller can
+// free a pointer it took out of a PROPVARIANT (and so d2d-ffi's `print.rs` resolves when it links us).
+#[cfg(not(windows))]
+mod com_shim {
+    use super::PvRaw;
+    use windows_core::Interface; // `IUnknown::from_raw`
+
+    unsafe extern "C" {
+        fn malloc(size: usize) -> *mut core::ffi::c_void;
+        fn free(ptr: *mut core::ffi::c_void);
+    }
+
+    #[unsafe(no_mangle)]
+    extern "system" fn CoTaskMemAlloc(cb: usize) -> *mut core::ffi::c_void {
+        unsafe { malloc(cb) }
+    }
+
+    #[unsafe(no_mangle)]
+    extern "system" fn CoTaskMemFree(pv: *const core::ffi::c_void) {
+        if !pv.is_null() {
+            unsafe { free(pv as *mut core::ffi::c_void) };
+        }
+    }
+
+    /// Free the owned CoTaskMem pointer / release the interface for the PROPVARIANT variant types
+    /// `build_pv` hands out, then set the variant `VT_EMPTY`. Only those VTs are handled (all a WIC
+    /// metadata getter returns); anything else owns nothing and is just emptied.
+    #[unsafe(no_mangle)]
+    extern "system" fn PropVariantClear(pvar: *mut core::ffi::c_void) -> windows_core::HRESULT {
+        if pvar.is_null() {
+            return windows_core::HRESULT(0);
+        }
+        let r = pvar as *mut PvRaw;
+        unsafe {
+            match (*r).vt {
+                30 | 31 => CoTaskMemFree((*r).val.ptr), // VT_LPSTR / VT_LPWSTR
+                65 | 0x1011 | 0x1012 | 0x1013 | 0x1015 => CoTaskMemFree((*r).val.ca.pelems), // VT_BLOB / VT_VECTOR|UI{1,2,4,8}
+                13 => {
+                    // VT_UNKNOWN: the AddRef'd nested reader; drop one ref.
+                    let p = (*r).val.ptr;
+                    if !p.is_null() {
+                        drop(windows_core::IUnknown::from_raw(p));
+                    }
+                }
+                _ => {} // scalars own nothing
+            }
+            (*r).vt = 0;
+            (*r).val.ptr = core::ptr::null_mut();
+        }
+        windows_core::HRESULT(0)
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod shim_tests {
+    use super::*;
+    use windows::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree};
+
+    #[test]
+    fn cotaskmem_alloc_free_roundtrip() {
+        // Through the windows-shim wrappers → `windows_link` → our exported symbols.
+        unsafe {
+            let p = CoTaskMemAlloc(16);
+            assert!(!p.is_null(), "CoTaskMemAlloc returned null");
+            core::ptr::write_bytes(p as *mut u8, 0xAB, 16);
+            assert_eq!(*(p as *const u8), 0xAB);
+            CoTaskMemFree(Some(p as *const _)); // must not crash / double-free
+        }
+    }
+
+    #[test]
+    fn metadata_propvariant_alloc_and_clear() {
+        // The off-Windows crash path: GetMetadataByName builds a PROPVARIANT whose pointer is
+        // CoTaskMemAlloc'd, and the caller frees it with PropVariantClear. Drive the real COM reader.
+        let t = tree(vec![
+            ("/x".to_string(), Value::WStr("hi".to_string())),
+            ("/b".to_string(), Value::Blob(vec![1, 2, 3, 4])),
+        ]);
+        let rd: IWICMetadataQueryReader =
+            QueryReaderObj { tree: t, container: GUID::from_u128(GIF), location: "/".into() }.into();
+
+        // VT_LPWSTR (31): pointer from CoTaskMemAlloc, content "hi\0"; PropVariantClear frees + empties.
+        let nx: Vec<u16> = "/x".encode_utf16().chain([0]).collect();
+        let mut pv = PROPVARIANT::default();
+        unsafe { rd.GetMetadataByName(PCWSTR(nx.as_ptr()), &mut pv) }.unwrap();
+        {
+            let raw = unsafe { &*(&pv as *const PROPVARIANT as *const PvRaw) };
+            assert_eq!(raw.vt, 31);
+            let p = unsafe { raw.val.ptr } as *const u16;
+            assert!(!p.is_null(), "LPWSTR pointer null — CoTaskMemAlloc failed");
+            assert_eq!(unsafe { (*p, *p.add(1), *p.add(2)) }, (b'h' as u16, b'i' as u16, 0));
+        }
+        unsafe { windows::Win32::System::Com::StructuredStorage::PropVariantClear(&mut pv) }.ok();
+        assert_eq!(unsafe { &*(&pv as *const PROPVARIANT as *const PvRaw) }.vt, 0);
+
+        // VT_BLOB (65): ca.pelems from CoTaskMemAlloc; PropVariantClear frees + empties.
+        let nb: Vec<u16> = "/b".encode_utf16().chain([0]).collect();
+        let mut pv2 = PROPVARIANT::default();
+        unsafe { rd.GetMetadataByName(PCWSTR(nb.as_ptr()), &mut pv2) }.unwrap();
+        {
+            let raw = unsafe { &*(&pv2 as *const PROPVARIANT as *const PvRaw) };
+            assert_eq!(raw.vt, 65);
+            assert_eq!(unsafe { raw.val.ca.celems }, 4);
+            assert!(!unsafe { raw.val.ca.pelems }.is_null());
+        }
+        unsafe { windows::Win32::System::Com::StructuredStorage::PropVariantClear(&mut pv2) }.ok();
+        assert_eq!(unsafe { &*(&pv2 as *const PROPVARIANT as *const PvRaw) }.vt, 0);
+    }
+}

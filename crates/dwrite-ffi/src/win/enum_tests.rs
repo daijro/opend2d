@@ -72,7 +72,8 @@ fn color_enumerator1_reports_run1_fields() {
         assert!(en1.MoveNext().unwrap().as_bool());
         let r1 = &*en1.GetCurrentRun().unwrap();
         assert_eq!(r1.measuringMode, DWRITE_MEASURING_MODE_NATURAL);
-        assert_eq!(r1.glyphImageFormat, DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE, "seguiemj is a glyf (not CFF) outline font");
+        // A layer run is the font's outline format with COLR (VM: IDWriteFactory2 and IDWriteFactory4 alike).
+        assert_eq!(r1.glyphImageFormat.0, DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE.0 | DWRITE_GLYPH_IMAGE_FORMATS_COLR.0, "seguiemj is a glyf (not CFF) outline font");
         assert_eq!(r1.Base.glyphRun.glyphCount, 1);
         // The base enumerator's GetCurrentRun returns the same address re-cast to &Base.
         let en_base: IDWriteColorGlyphRunEnumerator = en1.cast().unwrap();

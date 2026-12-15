@@ -106,29 +106,55 @@ impl Ink {
         outline_polys(self, transform, style, 16.0, usize::MAX, usize::MAX)
     }
 
-    /// `GetBounds`: the stroked-nib bounds under `transform` (world∘DPI already composed). Native's
-    /// The segment flattener unions, per cubic segment, the four control points' device-space
-    /// bounding box inflated by `max|radius|·GetNibExtents·factorHelper` — the loose cull box, not a
-    /// tight swept bound.
+    /// `GetBounds`: the bounds of the ink's control points under `transform`, each pushed out by its radius times the
+    /// nib's extent (the nib's 2×2 under the transform: its rows' summed magnitudes for a square nib, their lengths for a
+    /// round one), every segment bounded by its curves' extrema. NaN in any curve makes the bounds NaN; an ink that
+    /// bounds nothing gives an empty rect.
     pub fn get_bounds(&self, transform: &Matrix, style: &InkStyle) -> [f32; 4] {
-        let extent = nib_extents(style.nib_shape) * factor_helper(nib_matrix(transform, style.nib_transform));
-        let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-        let mut p0 = self.start;
-        for s in &self.segments {
-            let pts = [p0, s.p1, s.p2, s.end];
-            let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-            let mut max_r = 0.0f32;
-            for p in pts {
-                let d = apply(transform, [p[0], p[1]]);
-                lo = [lo[0].min(d[0]), lo[1].min(d[1])];
-                hi = [hi[0].max(d[0]), hi[1].max(d[1])];
-                max_r = max_r.max(p[2].abs());
-            }
-            let inf = extent * max_r;
-            b = [b[0].min(lo[0] - inf), b[1].min(lo[1] - inf), b[2].max(hi[0] + inf), b[3].max(hi[1] + inf)];
-            p0 = s.end;
+        let (n, m) = (style.nib_transform, transform);
+        let v = [n[0] * m[0] + n[1] * m[2], n[0] * m[1] + n[1] * m[3], n[2] * m[0] + n[3] * m[2], n[2] * m[1] + n[3] * m[3]];
+        let (w, h) = if style.nib_shape == 1 {
+            (v[2].abs() + v[0].abs(), v[3].abs() + v[1].abs())
+        } else {
+            ((v[2] * v[2] + v[0] * v[0]).sqrt(), (v[3] * v[3] + v[1] * v[1]).sqrt())
+        };
+        let at = |p: InkPoint| [(p[1] * m[2] + p[0] * m[0]) + m[4], (p[0] * m[1] + p[1] * m[3]) + m[5], p[2]];
+        let s = at(self.start);
+        let (rw, rh) = (s[2].abs() * w, s[2].abs() * h);
+        // min x, max x, min y, max y.
+        let mut b = [f32::MAX, -f32::MAX, f32::MAX, -f32::MAX];
+        for (lo, hi, a, d) in [(0, 1, s[0], rw), (2, 3, s[1], rh)] {
+            b[lo] = b[lo].min(a - d);
+            b[hi] = b[hi].max(d + a);
         }
-        b
+        let mut nan = false;
+        let mut p0 = s;
+        for seg in &self.segments {
+            let (p1, p2, p3) = (at(seg.p1), at(seg.p2), at(seg.end));
+            for (axis, k) in [(0usize, w), (1, h)] {
+                for sign in [-1.0f32, 1.0] {
+                    let o = |p: &InkPoint| if sign < 0.0 { p[axis] - k * p[2] } else { k * p[2] + p[axis] };
+                    let (q0, q1, q2, q3) = (o(&p0), o(&p1), o(&p2), o(&p3));
+                    let (lo, hi) = b.split_at_mut(2 * axis + 1);
+                    let (lo, hi) = (&mut lo[2 * axis], &mut hi[0]);
+                    if *lo > q3 {
+                        *lo = q3;
+                    }
+                    if q3 > *hi {
+                        *hi = q3;
+                    }
+                    nan |= crate::geometry::cubic_axis_extrema(q0, q1, q2, q3, true, lo, hi);
+                }
+            }
+            p0 = p3;
+        }
+        if nan {
+            return [f32::NAN; 4];
+        }
+        if b[0] > b[1] || b[2] > b[3] {
+            return [f32::INFINITY, f32::INFINITY, f32::MAX, f32::MAX];
+        }
+        [b[0], b[2], b[1], b[3]]
     }
 }
 
@@ -148,6 +174,7 @@ impl DeviceContext {
     /// primitive blend. This matches native for the non-opaque / odd-blend fallback; the opaque
     /// fast path (instanced WARP VS) is not reproduced — see the module note.
     pub fn draw_ink(&mut self, ink: &Ink, brush: &SolidColorBrush, style: Option<&InkStyle>) {
+        let _a = self.api(72 + 24, 0, None);
         if !self.is_in_draw() {
             return;
         }
@@ -165,7 +192,7 @@ impl DeviceContext {
         }
         let default = InkStyle::default();
         let style = style.unwrap_or(&default);
-        let m = device_matrix(self);
+        let m = device_matrix(self, false);
         // Native fills the ink outline shape as a geometry unless the tiled paths take it: a
         // per-primitive ink under SOURCE_OVER, MIN or MAX goes to the tiled coverage-mask pass, and an opaque
         // solid one the fast path accepts under those blends draws direct.
@@ -179,7 +206,7 @@ impl DeviceContext {
                 if ink_misses_clip(ink, &m, style, clip) {
                     return;
                 }
-                let Some(shape) = as_geometry_shape(ink, &m, style, Some(clip), 16.0, true) else { return };
+                let Some(shape) = as_geometry_shape(ink, &m, style, Some(clip), 16.0, true, ink_flattening_tolerance(style.nib_shape)) else { return };
                 let solid = crate::brush::Brush::Solid(crate::brush::premul_f(brush.color, brush.opacity));
                 let Some(mut buf) = self.take_target() else { return };
                 for tri in crate::geometry::tessellate::tessellate(&shape, &crate::geometry::IDENTITY, 0.25) {
@@ -190,7 +217,11 @@ impl DeviceContext {
             }
             let Some(figures) = self.ink_outline_polys(ink, &m, style, 16.0) else { return };
             let Some(mut buf) = self.take_target() else { return };
-            Target::new(&mut buf).fill_path(&figures, FillMode::Winding, brush.premul(), Aa::PerPrimitive, blend, true);
+            // The per-primitive outline-shape fill is the trapezoid walk under every blend (see `draw_ink_brush`).
+            if let Some(figures) = crate::pixels::clip_huge(&figures) {
+                let solid = crate::brush::Brush::Solid(crate::brush::premul_f(brush.color, brush.opacity));
+                crate::brush::walk_fill(&mut buf, &figures, false, &solid, blend, None);
+            }
             self.set_target_bitmap(buf);
             return;
         }
@@ -203,17 +234,23 @@ impl DeviceContext {
             }
             let Some(mut buf) = self.take_target() else { return };
             let (w, h) = (buf.desc.width as usize, buf.desc.height as usize);
-            let (mask, tiles) = if can_fast_path(&m, style) { swept_nib_mask(ink, &m, style, w, h) } else { outline_mask(ink, &m, style, w, h) };
+            let full = [0.0, 0.0, w as f32, h as f32];
+            let all = nib_mask_tiles(ink, &m, style, full);
+            let (all_slots, before) = self.ink_tile_slots(&all);
+            self.ink_queue_end(false);
+            let (mask, tiles) = if can_fast_path(&m, style) { swept_nib_mask(ink, &m, style, w, h, &all_slots, full) } else { outline_mask(ink, &m, style, w, h, &all_slots, full) };
+            self.ink_atlas_unbook(before, &tiles);
+            let slots = slots_of(&all, &all_slots, &tiles);
             let solid = crate::brush::Brush::Solid(crate::brush::premul_f(brush.color, brush.opacity));
             if self.get_primitive_blend() == 2 {
                 let lut = ink_min_lut([brush.color[0], brush.color[1], brush.color[2]], brush.color[3].clamp(0.0, 1.0) * brush.opacity);
                 composite_mask_min(&mut buf, &mask, &lut);
             } else if self.get_primitive_blend() == 4 {
-                composite_mask_brush(&mut buf, &mask, &solid, &tiles, 4);
+                composite_mask_brush(&mut buf, &mask, &solid, &tiles, &slots, 4, None, self.device_transform().map(|v| v as f32));
             } else if opaque {
                 composite_mask(&mut buf, &mask, &ink_gamma_lut([brush.color[0], brush.color[1], brush.color[2]]));
             } else {
-                composite_mask_brush(&mut buf, &mask, &solid, &tiles, 0);
+                composite_mask_brush(&mut buf, &mask, &solid, &tiles, &slots, 0, None, self.device_transform().map(|v| v as f32));
             }
             self.set_target_bitmap(buf);
             return;
@@ -269,7 +306,30 @@ impl DeviceContext {
     /// (`brush::fill_geometry` over the swept outline), exactly the solid non-fast-path with a source.
     /// `AsGeometry` keeps the shared aliased ink-outline scan-converter tie.
     pub fn draw_ink_brush(&mut self, ink: &Ink, brush: &crate::PixelBrush, style: Option<&InkStyle>) {
-        if !self.is_in_draw() || !self.check_brush(brush) {
+        let given = brush;
+        let _a = self.api(72 + brush.batch, 0, None);
+        if !self.is_in_draw() {
+            return;
+        }
+        if !self.check_brush(brush) {
+            // Under a singular device transform the brush places singular, and a CUBIC, MULTI_SAMPLE_LINEAR or
+            // HIGH_QUALITY_CUBIC one's graph, which the redirected ink draws through, cannot ask its input for the ink's
+            // bounds: an unrepresentable request, so the draw fails INTERMEDIATE_TOO_LARGE wherever those bounds reach the
+            // target (VM probes of r46 46794's ink: those bitmap brushes and a CUBIC image brush fail, antialiased or
+            // aliased, whatever the nib's translation, the ink's start or the brush's scale; NEAREST, LINEAR and ANISOTROPIC
+            // ones, bounds past the target and a zero world draw nothing, S_OK).
+            if self.recording.is_none() && self.fill_brush_valid(brush) && matches!(&brush.brush, crate::brush::Brush::Bitmap { interpolation: 2 | 3 | 5, .. }) {
+                let m = device_matrix(self, true);
+                let style = style.copied().unwrap_or_default();
+                let b = ink.get_bounds(&m, &style);
+                let snap = |v: f32| (v * 256.0).round();
+                let (tw, th) = self.target_bitmap().map_or((0.0, 0.0), |t| (t.desc.width as f32, t.desc.height as f32));
+                if m[0] * m[3] - m[1] * m[2] == 0.0 && !ink_voids(ink, &m, style.nib_shape) && b.iter().all(|v| v.is_finite())
+                    && snap(b[2]) > snap(b[0]) && snap(b[3]) > snap(b[1]) && b[0] < tw && b[1] < th && b[2] > 0.0 && b[3] > 0.0
+                {
+                    self.process_new_error(crate::state::INTERMEDIATE_TOO_LARGE);
+                }
+            }
             return;
         }
         // NaN POSITION is decided by `ink_voids` below (same as `draw_ink`); NaN RADIUS stays
@@ -286,7 +346,6 @@ impl DeviceContext {
         let placed = self.realize_brush_for_fill(brush);
         let brush = placed.as_ref().unwrap_or(brush);
         let style = style.unwrap_or(&default);
-        let m = device_matrix(self);
         // A brush ink the tiled coverage-mask pass does not take (aliased, or a blend other than SOURCE_OVER,
         // MIN or MAX) fills the ink outline shape; a non-solid brush never draws direct. An image brush, or a
         // bitmap brush sampled other than NEAREST/LINEAR, is redirected instead: the ink is drawn as a command
@@ -294,15 +353,25 @@ impl DeviceContext {
         // ponytail: a redirected ink keeps the earlier void rules; port the command list's ink bounds
         // (`GetBoundsInternal`, NaN when CBounds' Bézier solve meets one) to drop them.
         let redirected = matches!(&brush.brush, crate::brush::Brush::Bitmap { origin, interpolation, .. } if *origin != crate::brush::BrushOrigin::PlainBitmap || *interpolation >= 2);
+        let m = device_matrix(self, redirected);
+        // The redirected ink is a command list image bounded by the ink's device bounds: where they reach past ±2^31 the image's
+        // pixel rect is unrepresentable and nothing draws, under any blend (VM probes of r46 46794's ink under a non-singular
+        // world, its start moved out: a CUBIC brush draws through a bottom bound of 2.07e9 and nothing from 2.16e9, under COPY
+        // and SOURCE_OVER; a solid or LINEAR brush draws on).
+        if redirected && ink.get_bounds(&m, style).iter().any(|v| v.abs() >= 2_147_483_648.0) {
+            return;
+        }
         if !redirected && !(self.get_antialias_mode() != 1 && matches!(self.get_primitive_blend(), 0 | 2 | 4)) {
             let aa = if self.get_antialias_mode() == 1 { Aa::Aliased } else { Aa::PerPrimitive };
             let blend = blend_of(self.get_primitive_blend());
-            if aa == Aa::Aliased && blend == Blend::SourceOver && matches!(brush.brush, crate::brush::Brush::Linear { .. } | crate::brush::Brush::Radial { .. }) {
+            // Aliased, the outline shape goes through the aliased fill tessellator under every blend; each triangle fits
+            // its own gradient or bitmap texcoord plane.
+            if aa == Aa::Aliased && matches!(brush.brush, crate::brush::Brush::Linear { .. } | crate::brush::Brush::Radial { .. } | crate::brush::Brush::Bitmap { .. }) {
                 let clip = self.reach_rect();
                 if ink_misses_clip(ink, &m, style, clip) {
                     return;
                 }
-                let Some(shape) = as_geometry_shape(ink, &m, style, Some(clip), 64.0, true) else { return };
+                let Some(shape) = as_geometry_shape(ink, &m, style, Some(clip), 64.0, true, ink_flattening_tolerance(style.nib_shape)) else { return };
                 let Some(mut buf) = self.take_target() else { return };
                 for tri in crate::geometry::tessellate::tessellate(&shape, &crate::geometry::IDENTITY, 0.25) {
                     crate::brush::fill_triangle_brush(&mut buf, tri, &brush.brush, blend);
@@ -312,7 +381,15 @@ impl DeviceContext {
             }
             let Some(figures) = self.ink_outline_polys(ink, &m, style, if aa == Aa::Aliased { 64.0 } else { 16.0 }) else { return };
             let Some(mut buf) = self.take_target() else { return };
-            crate::brush::fill_geometry(&mut buf, &figures, true, aa, &brush.brush, blend);
+            // The ink's outline-shape fill never takes WARP's tessellator: a per-primitive one is the trapezoid
+            // walk under every blend (a radial ADD ink's draw is the walk's row triangles, DDI).
+            if aa == Aa::PerPrimitive {
+                if let Some(figures) = crate::pixels::clip_huge(&figures) {
+                    crate::brush::walk_fill(&mut buf, &figures, false, &brush.brush, blend, None);
+                }
+            } else {
+                crate::brush::fill_geometry(&mut buf, &figures, true, aa, &brush.brush, blend);
+            }
             self.set_target_bitmap(buf);
             return;
         }
@@ -322,8 +399,14 @@ impl DeviceContext {
             }
             let Some(mut buf) = self.take_target() else { return };
             let (w, h) = (buf.desc.width as usize, buf.desc.height as usize);
-            let (mask, tiles) = if can_fast_path(&m, style) { swept_nib_mask(ink, &m, style, w, h) } else { outline_mask(ink, &m, style, w, h) };
-            composite_mask_brush(&mut buf, &mask, &brush.brush, &tiles, self.get_primitive_blend());
+            let full = [0.0, 0.0, w as f32, h as f32];
+            let all = nib_mask_tiles(ink, &m, style, full);
+            let (all_slots, before) = self.ink_tile_slots(&all);
+            self.ink_queue_end(false);
+            let (mask, tiles) = if can_fast_path(&m, style) { swept_nib_mask(ink, &m, style, w, h, &all_slots, full) } else { outline_mask(ink, &m, style, w, h, &all_slots, full) };
+            self.ink_atlas_unbook(before, &tiles);
+            let slots = slots_of(&all, &all_slots, &tiles);
+            composite_mask_brush(&mut buf, &mask, &brush.brush, &tiles, &slots, self.get_primitive_blend(), None, self.device_transform().map(|v| v as f32));
             self.set_target_bitmap(buf);
             return;
         }
@@ -365,13 +448,52 @@ impl DeviceContext {
             && blend_mode == 0
             && style.nib_shape != 1
             && can_fast_path(&m, style);
+        // A redirected brush renders into its intermediate over the ink's bounds (its curves' extrema and the nib), rounded out
+        // within the target, before the kernel reads it (VM DDI of r46 46986: the brush's pass over (23, 1) to (94, 121), the
+        // ink's bounds (23.46, 1.89) to (93.53, 120.86)).
+        let (tw, th) = self.target_bitmap().map_or((0.0, 0.0), |b| (b.desc.width as f32, b.desc.height as f32));
+        // A plain MULTI_SAMPLE_LINEAR bitmap brush renders its intermediate through d2d1's MSL quad ([`DeviceContext::msl_brush_pass`],
+        // r46 46588);
+        // a plain CUBIC one renders its intermediate through d2d1's own cubic brush shaders ([`DeviceContext::cubic_brush_pass`],
+        // r46 46278, 46271); an ANISOTROPIC one is filled like an image brush (VM DDI of r47 47118's ink: the bitmap's mips, its
+        // anisotropic pass into an 8-bit intermediate over the ink's bounds, the kernel; 550 px a unit off as a rounded sample).
+        // So is a HIGH_QUALITY_CUBIC one: Direct2D redirects a bitmap brush above MULTI_SAMPLE_LINEAR whatever its extend modes
+        // (r47 47782). An ink whose extent rounds to nothing on the 1/256 grid covers no sample, so its brush never renders and
+        // cannot fail, as a rect fill's (r20 25367: an ink under a 1e-12 world, S_OK).
+        let snap = |v: f32| (v * 256.0).round();
+        let plain_cubic = matches!(&brush.brush, crate::brush::Brush::Bitmap { interpolation: 2, origin: crate::brush::BrushOrigin::PlainBitmap, .. });
+        let bounds = (aa == Aa::PerPrimitive && blend_mode == 0).then(|| ink.get_bounds(&m, style))
+            .filter(|b| b.iter().all(|v| v.is_finite()) && snap(b[2]) > snap(b[0]) && snap(b[3]) > snap(b[1]))
+            .map(|b| [b[0].floor().max(0.0), b[1].floor().max(0.0), b[2].ceil().min(tw), b[3].ceil().min(th)])
+            .filter(|r| r[0] < r[2] && r[1] < r[3]);
+        let inter_rect = bounds.filter(|_| matches!(&brush.brush, crate::brush::Brush::Bitmap { interpolation, .. } if *interpolation >= 2));
+        let plain_msl = matches!(&brush.brush, crate::brush::Brush::Bitmap { interpolation: 3, origin: crate::brush::BrushOrigin::PlainBitmap, .. });
+        let inter = inter_rect.and_then(|r| if plain_cubic { self.cubic_brush_pass(given, r) } else if plain_msl { self.msl_brush_pass(given, r) } else { self.redirect_brush_intermediate(given, r) });
+        if let (true, None, Some(r)) = (redirected, inter_rect, bounds) {
+            self.ink_image_cells(given, r.map(|v| v as i32));
+        }
+        // A square-nib ink's mask covers the ink's bounds rounded out within the target, the ink-metrics bounds met with
+        // them, and its kernel's quad there, a redirected brush's intermediate rect being those bounds (VM DDI and A8
+        // readbacks of r46 46987's and 46912's inks under HIGH_QUALITY_CUBIC and ANISOTROPIC brushes: the masks over (3, 0)
+        // to (84, 77) and (22, 0) to (126, 59); of r46 46170's under a NEAREST image brush, no intermediate: the mask and
+        // the kernel's quad over (10, 64) to (128, 96), the metrics' (0, 20) off the frame the mask's planes are set up in;
+        // 1 px to 0). A round nib's keeps the metrics bounds within the target (r46 46986: its mask over (16, 0) to (96,
+        // 128), its CUBIC intermediate over (23, 1) to (94, 121)).
+        // A redirected anisotropic brush clips the round nib's mask to the curve-extrema intermediate too
+        // (r46 46028: native A8 tile 49×23 rather than the control-point tile 88×25).
+        let aniso_inter = inter.is_some() && matches!(&brush.brush, crate::brush::Brush::Bitmap { interpolation: 4, .. });
+        let clip = bounds.filter(|_| style.nib_shape == 1 && (inter.is_some() || inter_rect.is_none()) || aniso_inter).unwrap_or([0.0, 0.0, tw, th]);
         let Some(mut buf) = self.take_target() else {
             return;
         };
+        self.ink_queue_begin(redirected);
         if fast {
             let (w, h) = (buf.desc.width as usize, buf.desc.height as usize);
-            let (mask, tiles) = swept_nib_mask(ink, &m, style, w, h);
-            composite_mask_brush(&mut buf, &mask, &brush.brush, &tiles, 0);
+            let all = nib_mask_tiles(ink, &m, style, clip);
+            let (all_slots, before) = self.ink_tile_slots(&all);
+            let (mask, tiles) = swept_nib_mask(ink, &m, style, w, h, &all_slots, clip);
+            self.ink_atlas_unbook(before, &tiles);
+            composite_mask_brush(&mut buf, &mask, &brush.brush, &tiles, &slots_of(&all, &all_slots, &tiles), 0, inter.as_ref(), self.device_transform().map(|v| v as f32));
         } else {
             // Aliased brush ink is the as-geometry path → the WARP fill tessellator
             // (the WARP tessellator), which flattens the nib-circle beziers on a 26.6 (×64) grid, not the
@@ -380,35 +502,23 @@ impl DeviceContext {
             let (tw, th) = (buf.desc.width as usize, buf.desc.height as usize);
             let figures = outline_polys(ink, &m, style, fill_scale, tw, th);
             let blend = blend_of(blend_mode);
-            // A per-primitive (non-aliased) SourceOver brush ink that ISN'T the round positive-det fast
-            // path (a square nib, or a reflected/degenerate nib that failed `can_fast_path`) still takes
-            // native's ink mask blend: the ink mask-path gate is geometry-blind, so it composites the brush
-            // through the swept-nib coverage mask with the general-purpose ink blend's PER-PIXEL gamma — exactly
-            // the `fast` path above, but with the scan-converted coverage the non-round nib needs. The
-            // AsGeometry `fill_geometry` below is a linear composite with a GLOBAL brush sample (wrong
-            // colour, and a transparent global sample voids pixels native fills per-pixel). Build the same
-            // 64-level swept-nib coverage the solid non-fast path builds (`outline_polys` → `rasterize_edges`)
-            // and run it through `composite_mask_brush`'s float gamma band (byte-exact on
-            // inkbrush-03-perprim-linear). Gated to a gradient brush (Linear/Radial) like the aliased-union
-            // branch: a bitmap/image brush keeps `fill_geometry` (per-pixel image sampling through this mask
-            // is far slower and not what native does for those).
+            // A per-primitive SourceOver ink under a redirected brush that isn't the round positive-det fast path (a square
+            // nib, or a reflected or degenerate one), and one under MIN or MAX, the other blends the tiled pass takes (VM render
+            // of round 46 46237: an MSL bitmap brush's round-nib ink under MIN, 11 px to 0), take native's ink mask blend: the
+            // brush through the coverage mask
+            // an unredirected brush's ink takes, with the kernel's per-pixel gamma (VM shader dump and DDI of r46 46278's
+            // square-nib ink under a CUBIC bitmap brush: the brush's pass, the coverage mask, then the gamma kernel; 3492 px
+            // to 86, each a unit off). The AsGeometry `fill_geometry` below composites one global brush sample linearly.
             if aa == Aa::PerPrimitive
-                && blend == Blend::SourceOver
-                && matches!(brush.brush, crate::brush::Brush::Linear { .. } | crate::brush::Brush::Radial { .. })
+                && (blend == Blend::SourceOver || matches!(blend_mode, 2 | 4))
+                && matches!(brush.brush, crate::brush::Brush::Linear { .. } | crate::brush::Brush::Radial { .. } | crate::brush::Brush::Bitmap { .. })
             {
-                let mut mask = vec![0f32; tw * th];
-                // See the solid path: a non-finite start-cap device position voids the AsGeometry mask;
-                // otherwise drop the NaN nibs and let a finite body flood.
-                let s0 = apply(&m, [ink.start[0], ink.start[1]]);
-                if s0[0].is_finite() && s0[1].is_finite() {
-                    let finite_figs = drop_nonfinite_figures(figures.clone());
-                    if let Some(clipped) = crate::pixels::clip_huge(&finite_figs) {
-                        crate::pixels::rasterize_edges(&crate::pixels::figure_edges(&clipped), FillMode::Winding, aa, tw, th, |x, y, cov| {
-                            mask[y * tw + x] = cov as f32 / 64.0;
-                        });
-                    }
-                }
-                composite_mask_brush(&mut buf, &mask, &brush.brush, &nib_mask_tiles(ink, &m, style, tw, th), 0);
+                // The coverage mask is the one an unredirected brush's ink takes (a square nib's swept mask too).
+                let all = nib_mask_tiles(ink, &m, style, clip);
+                let (all_slots, before) = self.ink_tile_slots(&all);
+                let (mask, tiles) = if can_fast_path(&m, style) { swept_nib_mask(ink, &m, style, tw, th, &all_slots, clip) } else { outline_mask(ink, &m, style, tw, th, &all_slots, clip) };
+                self.ink_atlas_unbook(before, &tiles);
+                composite_mask_brush(&mut buf, &mask, &brush.brush, &tiles, &slots_of(&all, &all_slots, &tiles), blend_mode, inter.as_ref(), self.device_transform().map(|v| v as f32));
             }
             // Aliased gradient ink: native fills the swept-nib union (circles+rects) through the
             // the intersecting scan sweep and fits the gradient texcoord plane PER rasterized triangle
@@ -435,11 +545,18 @@ impl DeviceContext {
                 for tri in tris {
                     crate::brush::fill_triangle_brush(&mut buf, tri, &brush.brush, blend);
                 }
+            } else if aa == Aa::PerPrimitive {
+                // A per-primitive outline-shape fill is the trapezoid walk under every other blend, as for an unredirected
+                // brush (VM render of round 46 46768: an MSL bitmap brush's ink under ADD, exact under SOURCE_OVER).
+                if let Some(figures) = crate::pixels::clip_huge(&figures) {
+                    crate::brush::walk_fill(&mut buf, &figures, false, &brush.brush, blend, None);
+                }
             } else {
                 crate::brush::fill_geometry(&mut buf, &figures, true, aa, &brush.brush, blend);
             }
         }
         self.set_target_bitmap(buf);
+        self.ink_queue_end(redirected);
     }
 }
 
@@ -687,9 +804,12 @@ fn composite_mask(buf: &mut PixelBuffer, mask: &[f32], lut: &[[u8; 4]; 256]) {
         let bytes: Vec<u8> = mask[..w * h].iter().flat_map(|v| v.to_le_bytes()).collect();
         let _ = std::fs::write(&p, &bytes);
     }
+    // The fast path is an instanced 3D draw, so the output merger blends it: `s + ((x + (x >> 8) + 128) >> 8)` with
+    // `x = d·(255 − sα)`, its +128 after the high-byte correction (VM probe: r47 47143's opaque ink over an opaque backdrop,
+    // mask byte 24, G 148 where the +128-first form gives 149; on white the two agree).
     let um = |v: i32, m: i32| -> i32 {
-        let t = v * m + 128;
-        (t + (t >> 8)) >> 8
+        let t = v * m;
+        (t + (t >> 8) + 128) >> 8
     };
     for y in 0..h {
         for x in 0..w {
@@ -760,7 +880,12 @@ fn composite_mask_min(buf: &mut PixelBuffer, mask: &[f32], lut: &[[u8; 4]; 256])
 /// kernel: the straight colour raised to 1.4, scaled by the coverage, blended from white by the brush
 /// alpha and taken back through the 1/1.4 power, alpha 1. Both are combined into the target by the
 /// output merger (max or min) and stored to nearest, ties to even.
-fn composite_mask_brush(buf: &mut PixelBuffer, mask: &[f32], brush: &crate::brush::Brush, tiles: &[[f32; 4]], blend: u32) {
+/// The slots of the `drawn` tiles among `all` (the atlas origin for one not among them).
+fn slots_of(all: &[[f32; 4]], slots: &[[i32; 2]], drawn: &[[f32; 4]]) -> Vec<[i32; 2]> {
+    drawn.iter().map(|d| all.iter().position(|a| a == d).and_then(|k| slots.get(k).copied()).unwrap_or([0; 2])).collect()
+}
+
+fn composite_mask_brush(buf: &mut PixelBuffer, mask: &[f32], brush: &crate::brush::Brush, tiles: &[[f32; 4]], slots: &[[i32; 2]], blend: u32, redirect: Option<&PixelBuffer>, world: [f32; 6]) {
     use crate::brush::Brush;
     // The brush opacity is the shader's last multiply, after the kernel, not part of the sampled texel.
     let mut unit = brush.clone();
@@ -768,6 +893,44 @@ fn composite_mask_brush(buf: &mut PixelBuffer, mask: &[f32], brush: &crate::brus
         Brush::Linear { opacity: o, .. } | Brush::Radial { opacity: o, .. } | Brush::Bitmap { opacity: o, .. } => std::mem::replace(o, 1.0),
         _ => 1.0,
     };
+    // Where the ink reads a LINEAR image brush of a bitmap only within the bitmap, the image brush's Border folds into the
+    // kernel's sampler: it samples the bitmap's own texture, not cells in a 512 atlas, so its Q8 address takes WARP's rule
+    // for the bitmap's size (VM DDI of r46 46156's ink, its footprint texels 2.8-4.4 x 4.8-8.5 of a 9x9 bitmap: its rows
+    // over 9 texels, rounded taps reproducing native's samples where the atlas's floored ones were ours; r46 46533's,
+    // reaching far past a 17x13 bitmap, draws the cells and reads the atlas).
+    // ponytail: only where the tile's size gives the same rule, sampled as a plain bitmap of the tile.
+    if let Brush::Bitmap { texture_size, bitmap, to_source: t, vs_row, image_source_meta, extend, content: Some(c), image_frame: None, shader_draw: true, interpolation: 1, .. } = &mut unit {
+        let rule = |w: u32, h: u32| [w.is_power_of_two(), w.is_power_of_two() && h.is_power_of_two()];
+        let (mut lo, mut hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+        // The tiles' pixel centres, as the kernel samples them.
+        for r in tiles {
+            let (x0, y0, x1, y1) = (r[0] + 0.5, r[1] + 0.5, r[2] - 0.5, r[3] - 0.5);
+            for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+                let p = [t[0] * x + t[2] * y + t[4], t[1] * x + t[3] * y + t[5]];
+                for k in 0..2 { lo[k] = lo[k].min(p[k]); hi[k] = hi[k].max(p[k]); }
+            }
+        }
+        // What the tile's Border asks of its input for those texels and the bilinear's half-texel reach.
+        let need = [(lo[0] - 0.5).floor(), (lo[1] - 0.5).floor(), (hi[0] + 0.5).ceil(), (hi[1] + 0.5).ceil()].map(|v| v.clamp(-1e6, 1e6) as i32);
+        let modes = extend.map(|e| match e { crate::sampling::Extend::Wrap => 1, crate::sampling::Extend::Mirror => 2, _ => 0 });
+        let req = crate::context::border_request([0, 0, bitmap.width as i32, bitmap.height as i32], need, modes);
+        let within = lo[0].is_finite() && req[0] >= c[0] && req[1] >= c[1] && req[2] <= c[2] && req[3] <= c[3];
+        if within && rule((c[2] - c[0]) as u32, (c[3] - c[1]) as u32) == rule(bitmap.width, bitmap.height) {
+            *texture_size = [bitmap.width, bitmap.height];
+            if let Some((source, user)) = image_source_meta {
+                let (sw, sh) = ((c[2] - c[0]) as f32, (c[3] - c[1]) as f32);
+                let sx = (source[2] - source[0]) * (1.0 / bitmap.width as f32);
+                let sy = (source[3] - source[1]) * (1.0 / bitmap.height as f32);
+                let b = [user[0] * sx, user[1] * sx, user[2] * sy, user[3] * sy, user[4], user[5]];
+                let [a00, a01, a10, a11, _, a21] = crate::context::hw_bitmap_fwd([sw, sh], b, world);
+                let a20 = (b[4] * world[0]) + ((b[5] * world[2]) + world[4]);
+                let inv = 1.0 / ((a11 * a00) - (a10 * a01));
+                let row = [a11 * inv, -a01 * inv, -a10 * inv, a00 * inv,
+                    ((a10 * a21) - (a11 * a20)) * inv, ((a01 * a20) - (a00 * a21)) * inv];
+                *vs_row = Some(core::array::from_fn(|i| row[i] * if i % 2 == 0 { sw / bitmap.width as f32 } else { sh / bitmap.height as f32 }));
+            }
+        }
+    }
     let brush = &unit;
     const G: [f32; 4] = [0.018_475, -0.099_075, 0.204_175, -0.057_175];
     // `gamma_table`'s two scale factors (text/blend): a SOLID ink's coverage indexes the per-colour gamma
@@ -779,28 +942,43 @@ fn composite_mask_brush(buf: &mut PixelBuffer, mask: &[f32], brush: &crate::brus
     // A solid ink is one constant colour, so native composites it through its per-colour gamma LUT, not the
     // general-purpose per-pixel gamma kernel the gradient/bitmap brushes use (see the branch below).
     let solid = matches!(brush, Brush::Solid(_));
+    // A brush sampled above LINEAR is rendered through its graph into an 8-bit intermediate first, which the kernel
+    // point-samples: its texel is the stored byte, not the 8.7 filtered sample (VM DDI of r46 46986's ink under a CUBIC
+    // WRAP image brush of an effect: the brush's cubic pass into a 512 atlas over the ink's bounds, then the kernel's POINT
+    // sampler over it beside the coverage mask's LINEAR one; r46 46271, 46588 and 46686's CUBIC and MULTI_SAMPLE_LINEAR
+    // bitmap-brush inks 793-1710 px to 1-31). A LINEAR image brush keeps the filtered sample (r46 46533, exact so, 144 px a
+    // unit off as a rounded byte and 269 as a truncated one).
+    // ponytail: NEAREST and LINEAR image brushes of an effect are taken as the LINEAR bitmap one; unprobed.
+    let redirected = matches!(brush, Brush::Bitmap { interpolation, .. } if *interpolation >= 2);
+    // ponytail: the brush is still sampled through the tile triangles' planes; native draws that intermediate over the
+    // ink's command-list bounds (its curves' extrema and the nib), which a CUBIC brush's planes are fitted over.
     let (a1, a2) = (G[0] * GAMMA_C0, G[2] * GAMMA_C0);
     let (b1, b2) = (G[1] * GAMMA_C1, G[3] * GAMMA_C1);
-    let tris = tiles.iter().flat_map(|&tile| {
+    let tris = tiles.iter().enumerate().flat_map(|(k, &tile)| {
         let [l, t, r, b] = tile;
-        [(tile, [[l, t], [r, t], [l, b]]), (tile, [[r, t], [r, b], [l, b]])]
+        let s = slots.get(k).copied().unwrap_or([0; 2]);
+        [(tile, s, [[l, t], [r, t], [l, b]]), (tile, s, [[r, t], [r, b], [l, b]])]
     });
-    let byte = |x: usize, y: usize| (mask[y * w + x] * 255.0 + 0.5).floor().clamp(0.0, 255.0) as i32;
-    for ([l, t, r, b], pos) in tris {
+    // The A8 tile stores its coverage rounded half to even (VM readback of r46 46370's ink tile under a cropped HIGH_QUALITY_CUBIC
+    // image brush: 254 where the coverage is exactly 254.5, the brush texel and the quad bit for bit; 46370 1 px to 0).
+    let byte = |x: usize, y: usize| (mask[y * w + x] * 255.0).round_ties_even().clamp(0.0, 255.0) as i32;
+    for ([l, t, r, b], slot, pos) in tris {
         let (p, area) = crate::warp::snap_tri(pos);
         let sample = crate::brush::triangle_brush_sampler(pos, brush, true, [0.0, 0.0, w as f32, h as f32]);
-        // The kernel reads the A8 tile bilinearly through the triangle's own texcoord plane (the tile at the
-        // atlas origin, 1/512 per texel), fitted like any interpolated attribute; that plane can land a hair
-        // off the texel centre and blend in a neighbour. Texels clamp to the atlas; past the tile it is clear.
+        // The kernel reads the A8 tile bilinearly through the triangle's own texcoord plane (the tile at its slot of
+        // the frame's atlas, 1/512 per texel), fitted like any interpolated attribute; that plane can land a hair
+        // off the texel centre and blend in a neighbour. Texels clamp to the atlas; past the tile it is clear
+        // (VM: an ink after another one on a 2-wide target reads its tile at atlas x 2).
         let (tw, th) = ((r - l) as i32, (b - t) as i32);
         let ord = [2usize, 0, 1];
         let (sx, sy) = (ord.map(|k| p[k][0]), ord.map(|k| p[k][1]));
         const INV: f32 = 1.0 / 512.0;
-        let pu = crate::warp::plane::setup_triangle_attr(sx, sy, ord.map(|k| (pos[k][0] * INV + pos[k][1] * -0.0) + -l * INV));
-        let pv = crate::warp::plane::setup_triangle_attr(sx, sy, ord.map(|k| (pos[k][0] * -0.0 + pos[k][1] * INV) + -t * INV));
+        let (su, sv) = ((slot[0] as f32 - l) * INV, (slot[1] as f32 - t) * INV);
+        let pu = crate::warp::plane::setup_triangle_attr(sx, sy, ord.map(|k| (pos[k][0] * INV + pos[k][1] * -0.0) + su));
+        let pv = crate::warp::plane::setup_triangle_attr(sx, sy, ord.map(|k| (pos[k][0] * -0.0 + pos[k][1] * INV) + sv));
         let texel = |i: i32, j: i32| {
-            let (i, j) = (i.clamp(0, 511), j.clamp(0, 511));
-            if i < tw && j < th { byte(l as usize + i as usize, t as usize + j as usize) } else { 0 }
+            let (i, j) = (i.clamp(0, 511) - slot[0], j.clamp(0, 511) - slot[1]);
+            if (0..tw).contains(&i) && (0..th).contains(&j) { byte(l as usize + i as usize, t as usize + j as usize) } else { 0 }
         };
         let tile_sample = |x: usize, y: usize| -> f32 {
             let (xc, yc) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -823,7 +1001,15 @@ fn composite_mask_brush(buf: &mut PixelBuffer, mask: &[f32], brush: &crate::brus
             // The gradient/bitmap kernel's filtered sample is 8.7 fixed point (the Q8 lerp `>> 1`); a SOLID
             // brush has no sampler lerp, so native's per-colour LUT keeps the premultiplied colour at full
             // precision (the 8.7 floor would nudge a channel sitting on a round boundary 1 LSB low).
-            let s = if solid { sample(x, y).map(|v| unorm(v)) } else { sample(x, y).map(|v| unorm((v * 128.0).floor() / 128.0)) };
+            let s = if solid { sample(x, y).map(|v| unorm(v)) }
+                else if redirected {
+                    // The intermediate's stored texel at the kernel's pixel, where one was rendered.
+                    match redirect {
+                        Some(r) => { let i = y * r.stride + x * 4; core::array::from_fn(|k| unorm(r.data[i + k] as f32)) }
+                        None => sample(x, y).map(|v| unorm(v.clamp(0.0, 255.0).round_ties_even())),
+                    }
+                }
+                else { sample(x, y).map(|v| unorm((v * 128.0).floor() / 128.0)) };
             let st = if s[3] > 0.0 { [s[0] / s[3], s[1] / s[3], s[2] / s[3]] } else { [s[0], s[1], s[2]] };
             let l = (st[2] * 0.25 + st[0] * 0.25) + st[1] * 0.5;
             // A solid ink is one constant colour, so native composites it through its per-colour gamma LUT
@@ -860,13 +1046,14 @@ fn composite_mask_brush(buf: &mut PixelBuffer, mask: &[f32], brush: &crate::brus
             };
             // A FULLY-OPAQUE composite (premul source alpha 255) is a direct store of the quantized
             // gradient sample, so its UNORM8 rounds ties-to-even like the gradient FILL path
-            // (`fill_geometry_cov`); a semi-transparent / gamma-corrected source rounds half-up (the
-            // table-store bias the ink-mask LUT uses — fuzz 16863). Splitting on the source alpha keeps the
-            // opaque-gradient inks (inkbrush-03-perprim-linear, ism-m-lin: 0.7·255 = 178.5 → 178) and the
-            // semi-transparent gamma path both byte-exact.
+            // (`fill_geometry_cov`); a semi-transparent SOLID source rounds half-up (the table-store bias the
+            // ink-mask LUT uses: ink-body-fringe-tie-white-half). A gradient or bitmap brush's per-pixel kernel
+            // hands the blend its float output, converted to UNORM8 ties to even at any alpha (VM probes
+            // g3c/cb3, cb4: a CUBIC brush's intermediate texel 175 at opacity 0.62, 108.5 stored 108, and a
+            // LINEAR brush's own tie; inkbrush-03-perprim-linear, ism-m-lin: 0.7·255 = 178.5 → 178).
             // MIN and MAX have no source-over table: the merged float is stored directly, ties to even.
             let opaque = blend != 0 || prod[3].round_ties_even() >= 255.0;
-            let src = prod.map(|v| if opaque { v.round_ties_even() } else { (v + 0.5).floor() } as i32);
+            let src = prod.map(|v| if opaque || !solid { v.round_ties_even() } else { (v + 0.5).floor() } as i32);
             let i = y * buf.stride + x * 4;
             for k in 0..4 {
                 let v = src[k].clamp(0, 255) as u8;
@@ -886,12 +1073,12 @@ fn composite_mask_brush(buf: &mut PixelBuffer, mask: &[f32], brush: &crate::brus
 /// |radius|, `Transform2DBounds` them, inflates by `GetNibExtents·(max_r·factorHelper)`, intersects the
 /// target and rounds out and rounds out; the instanced fast path then walks that in square
 /// tiles of `max(⌊2·extent⌋, 128)` px, at most 512.
-fn nib_mask_tiles(ink: &Ink, m: &Matrix, style: &InkStyle, w: usize, h: usize) -> Vec<[f32; 4]> {
+fn nib_mask_tiles(ink: &Ink, m: &Matrix, style: &InkStyle, clip: [f32; 4]) -> Vec<[f32; 4]> {
     let (bounds, max_r) = ink_metrics(ink);
     let d = transform_2d_bounds(m, bounds);
     let ext = nib_extents(style.nib_shape) * (max_r * factor_helper(nib_matrix(m, style.nib_transform)));
     let (l, t, r, b) = (d[0] - ext, d[1] - ext, d[2] + ext, d[3] + ext);
-    let (l, t, r, b) = (l.max(0.0), t.max(0.0), r.min(w as f32), b.min(h as f32));
+    let (l, t, r, b) = (l.max(clip[0]), t.max(clip[1]), r.min(clip[2]), b.min(clip[3]));
     if !(l < r && t < b) {
         return Vec::new();
     }
@@ -912,23 +1099,28 @@ fn nib_mask_tiles(ink: &Ink, m: &Matrix, style: &InkStyle, w: usize, h: usize) -
 /// at the 512×512 atlas origin, and only the tile's pixels are blended; so the feather past a tile's
 /// top or left edge is frustum-clipped by the atlas viewport ([`atlas_tri`]). Also returns the tiles whose
 /// stream added any vertices: native composites only the tiles whose mask primitive received vertices.
-fn swept_nib_mask(ink: &Ink, m: &Matrix, style: &InkStyle, w: usize, h: usize) -> (Vec<f32>, Vec<[f32; 4]>) {
+fn swept_nib_mask(ink: &Ink, m: &Matrix, style: &InkStyle, w: usize, h: usize, slots: &[[i32; 2]], clip: [f32; 4]) -> (Vec<f32>, Vec<[f32; 4]>) {
     let e = nib_matrix(m, style.nib_transform);
     let factor = factor_helper(e);
     let tol = ink_flattening_tolerance(style.nib_shape);
-    let tiles = nib_mask_tiles(ink, m, style, w, h);
-    // Per tile, the instanced tessellator streams the ink in that tile's atlas space (the tile offset folded
-    // into the device transform), culled against the tile only when the ink's grown bounds spill past it.
+    let tiles = nib_mask_tiles(ink, m, style, clip);
+    // Per tile, the instanced tessellator streams the ink in that tile's atlas space (the tile offset to its slot of the
+    // frame's atlas folded into the device transform, as the outline shape's), culled against the tile only when the
+    // ink's grown bounds spill past it. The slot moves the planes' evaluation off the tile origin (r46 46032, 46086 and
+    // 46113: an ink after another one, its tile at atlas x 61, a coverage byte off; each exact alone at slot 0).
     let (bounds, max_r) = ink_metrics(ink);
     let d = transform_2d_bounds(m, bounds);
     let ext = nib_extents(style.nib_shape) * (max_r * factor);
     let grown = [d[0] - ext, d[1] - ext, d[2] + ext, d[3] + ext];
+    let slot = |k: usize| slots.get(k).copied().unwrap_or([0; 2]).map(|v| v as f32);
     let streams: Vec<Vec<(InkPoint, bool, bool)>> = tiles
         .iter()
-        .map(|&[l, t, r, b]| {
+        .enumerate()
+        .map(|(k, &[l, t, r, b])| {
+            let s = slot(k);
             let spills = l > grown[0] || t > grown[1] || grown[2] > r || grown[3] > b;
-            let mt = [m[0], m[1], m[2], m[3], m[4] - l, m[5] - t];
-            instanced_points(ink, &mt, factor, spills.then_some([0.0, 0.0, r - l, b - t]), tol, style.nib_shape)
+            let mt = [m[0], m[1], m[2], m[3], m[4] + (s[0] - l), m[5] + (s[1] - t)];
+            instanced_points(ink, &mt, factor, spills.then_some([s[0], s[1], s[0] + (r - l), s[1] + (b - t)]), tol, style.nib_shape)
         })
         .collect();
     // The dot level of detail and the feather half-width both key off the draw's
@@ -944,8 +1136,11 @@ fn swept_nib_mask(ink: &Ink, m: &Matrix, style: &InkStyle, w: usize, h: usize) -
     let square = style.nib_shape == 1;
     let ei = invert2x2(e).unwrap_or([0.0; 4]);
     let mut mask = vec![0.0f32; w * h];
-    for (&[l, t, r, b], pts) in tiles.iter().zip(&streams) {
-        let (tw, th) = ((r - l) as usize, (b - t) as usize);
+    for (k, (&[l, t, r, b], pts)) in tiles.iter().zip(&streams).enumerate() {
+        // The tile is drawn at its slot: rasterized over the atlas from its origin to the tile's far corner, the
+        // tile's own pixels kept.
+        let s = slot(k).map(|v| v as usize);
+        let (tw, th) = (s[0] + (r - l) as usize, s[1] + (b - t) as usize);
         let mut tile = vec![0.0f32; tw * th];
         // A dot or body with a NaN position or radius has NaN vertices, which the rasterizer drops.
         for (i, &(p, dot, connect)) in pts.iter().enumerate() {
@@ -971,9 +1166,10 @@ fn swept_nib_mask(ink: &Ink, m: &Matrix, style: &InkStyle, w: usize, h: usize) -
                 }
             }
         }
-        for y in 0..th {
-            let row = (t as usize + y) * w + l as usize;
-            mask[row..row + tw].copy_from_slice(&tile[y * tw..(y + 1) * tw]);
+        let cw = tw - s[0];
+        for y in s[1]..th {
+            let row = (t as usize + y - s[1]) * w + l as usize;
+            mask[row..row + cw].copy_from_slice(&tile[y * tw + s[0]..(y + 1) * tw]);
         }
     }
     let drawn = tiles.iter().zip(&streams).filter(|(_, p)| !p.is_empty()).map(|(t, _)| *t).collect();
@@ -986,22 +1182,29 @@ fn swept_nib_mask(ink: &Ink, m: &Matrix, style: &InkStyle, w: usize, h: usize) -
 /// ink's grown bounds spill past it, and fills it with the hardware rasterizer clipped to the tile: the
 /// same edge walk as a COPY geometry fill (pixel-centre shift, trapezoids on clean bands).
 /// Also returns the tiles the rasterizer emitted anything into, the only ones composited.
-fn outline_mask(ink: &Ink, m: &Matrix, style: &InkStyle, w: usize, h: usize) -> (Vec<f32>, Vec<[f32; 4]>) {
+fn outline_mask(ink: &Ink, m: &Matrix, style: &InkStyle, w: usize, h: usize, slots: &[[i32; 2]], clip: [f32; 4]) -> (Vec<f32>, Vec<[f32; 4]>) {
     let (bounds, max_r) = ink_metrics(ink);
     let d = transform_2d_bounds(m, bounds);
     let ext = nib_extents(style.nib_shape) * (max_r * factor_helper(nib_matrix(m, style.nib_transform)));
     let grown = [d[0] - ext, d[1] - ext, d[2] + ext, d[3] + ext];
     let mut mask = vec![0.0f32; w * h];
     let mut drawn = Vec::new();
-    for [l, t, r, b] in nib_mask_tiles(ink, m, style, w, h) {
+    for (k, [l, t, r, b]) in nib_mask_tiles(ink, m, style, clip).into_iter().enumerate() {
+        // The shape is built in the atlas space of the tile's slot and walked from the atlas origin, so the walk's
+        // clip lies that far left of and above the tile; only the tile's pixels are kept.
+        let s = slots.get(k).copied().unwrap_or([0; 2]).map(|v| v as f32);
         let spills = l > grown[0] || t > grown[1] || grown[2] > r || grown[3] > b;
-        let mt = [m[0], m[1], m[2], m[3], m[4] - l, m[5] - t];
-        let Some(polys) = as_geometry_polys(ink, &mt, style, spills.then_some([0.0, 0.0, r - l, b - t]), 16.0, false) else { continue };
+        let mt = [m[0], m[1], m[2], m[3], m[4] + (s[0] - l), m[5] + (s[1] - t)];
+        let Some(polys) = as_geometry_polys(ink, &mt, style, spills.then_some([s[0], s[1], s[0] + (r - l), s[1] + (b - t)]), 16.0, false) else { continue };
         let slices: Vec<&[[f32; 2]]> = polys.iter().map(|f| f.as_slice()).collect();
-        let (lu, tu) = (l as usize, t as usize);
+        let (lu, tu, su, sv) = (l as usize, t as usize, s[0] as usize, s[1] as usize);
         let mut any = false;
-        crate::pixels::copy_tess::fill_copy(&slices, false, (r as usize) - lu, (b as usize) - tu, true, |x, y, cov, _| {
-            mask[(tu + y) * w + lu + x] = cov.c8() as f32 / 255.0;
+        // The walk draws into the 512² atlas under a scissor at the tile, so its triangles clip against the atlas
+        // (DDI: a 25-triangle draw at viewport 512, scissor 65×48, rings reaching x 110).
+        let (aw, ah) = (su + (r as usize) - lu, sv + (b as usize) - tu);
+        crate::pixels::copy_tess::fill_copy_vp(&slices, false, aw, ah, [512, 512], true, [0, 0, aw as i32, ah as i32], |x, y, cov, _| {
+            if x < su || y < sv { return; }
+            mask[(tu + y - sv) * w + lu + x - su] = cov.c8() as f32 / 255.0;
             any = true;
         });
         if any {
@@ -1160,11 +1363,21 @@ fn atlas_strip(mask: &mut [f32], w: usize, h: usize, verts: &[([f32; 2], f32)], 
 /// One mask triangle in tile-local atlas coordinates: WARP frustum-clips a triangle with a vertex
 /// outside the 512×512 atlas viewport before its plane setup, interpolating the coverage onto the
 /// clipped fan (inkbody-01/02: the feather past the tile's top and left).
+///
+/// The ink vertex shaders write clip space over the 512 atlas viewport (`x·(1/256) − 1`, `y·(−1/256) + 1`), which the
+/// rasterizer maps back to pixels: the f32 round trip can carry a vertex onto a sub-pixel tie its snap then rounds the
+/// other way (VM DDI and A8 atlas readbacks of r46 46165, 46107 and 46113's white inks: a body vertex at x 107.99804 comes
+/// back as 107.998046875, half a 1/256 step, and snaps up; the three masks byte-exact so, each 1-2 coverage bytes off
+/// without it).
 fn atlas_tri(mask: &mut [f32], w: usize, h: usize, pos: [[f32; 2]; 3], cov: [f32; 3]) {
     const ATLAS: [f32; 4] = [0.0, 0.0, 512.0, 512.0];
+    let pos = pos.map(|p| {
+        let (nx, ny) = (p[0] * 0.003_906_25 + -1.0, p[1] * -0.003_906_25 + 1.0);
+        [(nx + 1.0) * 256.0, (1.0 - ny) * 256.0]
+    });
     if pos.iter().any(|p| p[0] < 0.0 || p[0] > 512.0 || p[1] < 0.0 || p[1] > 512.0) {
         let tri: [[f32; 3]; 3] = core::array::from_fn(|k| [pos[k][0], pos[k][1], cov[k]]);
-        for s in crate::warp::viewport_clip(tri, ATLAS) {
+        for s in crate::warp::clip_fan(tri, ATLAS) {
             crate::warp::fill_triangle_cov(mask, w, h, s.map(|v| [v[0], v[1]]), s.map(|v| v[2]));
         }
     } else {
@@ -1342,6 +1555,10 @@ fn outline_polys(ink: &Ink, m: &Matrix, style: &InkStyle, fill_scale: f32, w: us
         // silhouette (see `sil_overflow` above). The start cap (pt0) is always kept; a segment's end knot
         // (which is also the next segment's start cap) is kept when EITHER adjacent segment stays finite.
         let tol = ink_flattening_tolerance(style.nib_shape);
+        // The segment flattener inserts a point where the radius crosses half a pixel through the nib, as the instanced
+        // stream does ([`send_ink_segments`]): native's outline shape lays a disc there too (VM InitializeEdges trace of r46
+        // 46768's ink under ADD: 143 figures, the extra discs at the crossings, radius about 0.5).
+        let thr = 0.5 / factor_helper(e);
         let tp = |p: InkPoint| -> InkPoint { let d = apply(m, [p[0], p[1]]); [d[0], d[1], p[2]] };
         let start = tp(ink.start);
         let mut pts = vec![[start[0], start[1], start[2].abs()]];
@@ -1354,7 +1571,7 @@ fn outline_polys(ink: &Ink, m: &Matrix, style: &InkStyle, fill_scale: f32, w: us
         for (k, s) in ink.segments.iter().enumerate() {
             let ovf = seg_overflow(r0, s);
             let before = pts.len();
-            flatten_ink_segment(p0, tp(s.p1), tp(s.p2), tp(s.end), tol, &mut pts);
+            flatten_ink_batches(false, false, p0, [tp(s.p1), tp(s.p2), tp(s.end)], tol, thr, &mut |b, _| pts.extend_from_slice(&b[1..]));
             keep.resize(pts.len(), !ovf);
             // The last appended point is this segment's end knot = the next segment's start cap: keep it
             // when the next segment is finite even if this one overflowed.
@@ -2448,7 +2665,7 @@ fn cull_pairs(pts: &[InkPoint], first: bool, [l, t, r, b]: [f32; 4], sink: &mut 
 /// at every point after the first (and the first when `first`) and the tangent quad to its predecessor; a
 /// square nib a box per point (the first only when `first`) and the connector the box pair needs; a
 /// singular nib (`E` not invertible) only the band quad of each pair.
-fn as_geometry_figures(ink: &Ink, m: &Matrix, style: &InkStyle, clip: Option<[f32; 4]>) -> (Vec<NibFig>, [f32; 4]) {
+fn as_geometry_figures(ink: &Ink, m: &Matrix, style: &InkStyle, clip: Option<[f32; 4]>, tol: f32) -> (Vec<NibFig>, [f32; 4]) {
     let e = nib_matrix(m, style.nib_transform);
     let factor = factor_helper(e);
     // Native's 2×2 inverse also fails when `1/det` is not finite.
@@ -2496,7 +2713,7 @@ fn as_geometry_figures(ink: &Ink, m: &Matrix, style: &InkStyle, clip: Option<[f3
             }
         }
     };
-    send_ink_segments(ink, m, factor, clip, ink_flattening_tolerance(style.nib_shape), style.nib_shape, &mut adapter);
+    send_ink_segments(ink, m, factor, clip, tol, style.nib_shape, &mut adapter);
     (figs, e)
 }
 
@@ -2544,10 +2761,10 @@ fn cubic_axis_bounds_nan(p: [f32; 4]) -> bool {
 /// past the ±524287 safe box is strip-clipped to it first, curves as curves. Aliased, the
 /// fill tessellator's scanner range-checks every figure start and line point, so a clip crossing that
 /// overflowed to infinity fails the whole fill; the antialiased edge list takes it at the far corner.
-fn as_geometry_shape(ink: &Ink, m: &Matrix, style: &InkStyle, clip: Option<[f32; 4]>, fill_scale: f32, aliased: bool) -> Option<crate::geometry::Geometry> {
+fn as_geometry_shape(ink: &Ink, m: &Matrix, style: &InkStyle, clip: Option<[f32; 4]>, fill_scale: f32, aliased: bool, tol: f32) -> Option<crate::geometry::Geometry> {
     use crate::geometry::{Figure, Geometry, Segment};
     use crate::pixels::Seg;
-    let (figs, e) = as_geometry_figures(ink, m, style, clip);
+    let (figs, e) = as_geometry_figures(ink, m, style, clip, tol);
     let snap = |v: f32| ((fill_scale * v - fill_scale * 0.5).round() + fill_scale * 0.5) / fill_scale;
     let mut nan_bounds = false;
     let shapes: Vec<([f32; 2], Vec<Seg>)> = figs
@@ -2601,9 +2818,30 @@ fn as_geometry_shape(ink: &Ink, m: &Matrix, style: &InkStyle, clip: Option<[f32;
     Some(build(shapes))
 }
 
+/// The swept-nib outline under `m` as one nonzero path of nib ellipses (cubics) and connector quads, unclipped and
+/// flattened at `tol`: what `StreamAsGeometry` streams (a printed ink's path fills it at 0.125).
+pub(crate) fn outline_geometry(ink: &Ink, m: &Matrix, style: &InkStyle, tol: f32) -> crate::geometry::Geometry {
+    use crate::geometry::{Figure, Geometry, Segment};
+    // The figures as streamed: no fill's NaN test or safe-box clip (r47 47804 prints a figure at -1.3e10, 47504 fails its
+    // page on a non-finite one).
+    let (figs, e) = as_geometry_figures(ink, m, style, None, tol);
+    let figure = |start, segments| Figure { start, filled: true, closed: true, segments, seg_flags: Vec::new() };
+    let figures = figs
+        .into_iter()
+        .map(|f| match f {
+            NibFig::Ellipse(c, r) => figure(
+                ellipse_start(c, r, &e),
+                ellipse_prims(c, r, &e).into_iter().map(|p| match p { Prim::Cubic(_, a, b, c) => Segment::Cubic(a, b, c), Prim::Line(_, q) => Segment::Line(q) }).collect(),
+            ),
+            NibFig::Quad(q) => figure(q[0], vec![Segment::Line(q[1]), Segment::Line(q[2]), Segment::Line(q[3])]),
+        })
+        .collect();
+    Geometry::Path { fill: crate::geometry::FillMode::Winding, figures }
+}
+
 /// [`as_geometry_shape`] flattened as a fill at `fill_scale`.
 fn as_geometry_polys(ink: &Ink, m: &Matrix, style: &InkStyle, clip: Option<[f32; 4]>, fill_scale: f32, aliased: bool) -> Option<Vec<Vec<[f32; 2]>>> {
-    let crate::geometry::Geometry::Path { figures, .. } = as_geometry_shape(ink, m, style, clip, fill_scale, aliased)? else { unreachable!() };
+    let crate::geometry::Geometry::Path { figures, .. } = as_geometry_shape(ink, m, style, clip, fill_scale, aliased, ink_flattening_tolerance(style.nib_shape))? else { unreachable!() };
     use crate::geometry::Segment;
     Some(
         figures
@@ -2710,11 +2948,18 @@ fn blend_of(mode: u32) -> Blend {
     }
 }
 
-/// deviceTransform = DpiScale ∘ world from the context's public state (as `mesh.rs`).
-fn device_matrix(dc: &DeviceContext) -> Matrix {
+/// deviceTransform = DpiScale ∘ world from the context's public state (as `mesh.rs`). A redirected ink (drawn as a command
+/// list image) takes its DPI scale as the f32 inverse of the 96/dpi matrix, one reciprocal determinant (VM DDI of r46
+/// 46987's ink under an HQ brush at 120 dpi: its nib matrix and every instance position through 1.2499999, not 1.25; the
+/// off-by-an-ulp vertices flipped four coverage bytes). A direct ink keeps dpi/96 (r46 46546, 46663, 46981 exact so).
+fn device_matrix(dc: &DeviceContext, redirected: bool) -> Matrix {
     let w = dc.get_transform();
     let (dx, dy) = dc.get_dpi();
-    let s: Matrix = if dc.get_unit_mode() == 0 {
+    let s: Matrix = if dc.get_unit_mode() == 0 && redirected {
+        let (kx, ky) = (96.0 / dx, 96.0 / dy);
+        let i = 1.0 / (kx * ky);
+        [i * ky, 0.0, 0.0, i * kx, 0.0, 0.0]
+    } else if dc.get_unit_mode() == 0 {
         [dx / 96.0, 0.0, 0.0, dy / 96.0, 0.0, 0.0]
     } else {
         [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
@@ -2733,6 +2978,21 @@ fn device_matrix(dc: &DeviceContext) -> Matrix {
 mod tests {
     use super::*;
     use crate::{bitmap_target, Factory};
+
+    // The last body of fuzz seed 26108's ink (its two points as the native instance stream holds them, tile space)
+    // covers pixel (23,4) at 29.5/255 within an ULP. Native's mask byte there is 30: an opaque white ink over black
+    // reads back 44, white LUT entry 30. The mask kernel's separate multiply-adds land on 30; a fused evaluation
+    // lands just under the tie, on 29.
+    #[test]
+    fn body_coverage_tie_rounds_up() {
+        let (w, h) = (32usize, 61usize);
+        let mut mask = vec![0.0f32; w * h];
+        let p = [f32::from_bits(1101214869), f32::from_bits(1082457966), f32::from_bits(1067656289)];
+        let q = [f32::from_bits(1103217337), f32::from_bits(1075564498), f32::from_bits(1066708126)];
+        body_strip(&[1.0, 0.0, 0.0, 1.0], p, q, 1.0, &mut mask, w, h);
+        assert_eq!((mask[4 * w + 23] * 255.0).round_ties_even() as i32, 30);
+        assert_eq!(ink_gamma_lut([1.0, 1.0, 1.0])[30][0], 44);
+    }
 
     const CURVE: [InkBezierSegment; 1] =
         [InkBezierSegment { p1: [40.0, 10.0, 5.0], p2: [80.0, 90.0, 8.0], end: [110.0, 40.0, 2.0] }];
