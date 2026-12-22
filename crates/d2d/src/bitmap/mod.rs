@@ -678,7 +678,18 @@ pub(crate) fn draw_bitmap_affine_precision(
     blend: crate::pixels::Blend, vs_row: Option<[f32; 6]>,
 ) {
     let source = norm_source(source, bitmap.width as f32, bitmap.height as f32);
-    draw_sampled_bitmap_affine(target, bitmap, corners, source, opacity, interpolation, precision, source_transform, aa, blend, vs_row);
+    draw_sampled_bitmap_affine(target, bitmap, corners, source, opacity, interpolation, precision, source_transform, aa, blend, vs_row, false);
+}
+
+/// Use the clipped bitmap brush quad's linear fringe instead of the polygon area scanner.
+/// Each vertex lands on a 1/16 grid; each edge's ramp spans the projection of a pixel square.
+pub(crate) fn draw_bitmap_affine_precision_feather(
+    target: &mut PixelBuffer, bitmap: &Bitmap, corners: [[f32; 2]; 4], source: [f32; 4],
+    opacity: f32, interpolation: u32, precision: u32, source_transform: Option<[f32; 6]>, aa: crate::pixels::Aa,
+    blend: crate::pixels::Blend, vs_row: Option<[f32; 6]>,
+) {
+    let source = norm_source(source, bitmap.width as f32, bitmap.height as f32);
+    draw_sampled_bitmap_affine(target, bitmap, corners, source, opacity, interpolation, precision, source_transform, aa, blend, vs_row, true);
 }
 
 fn realize_hq_axis(bitmap: &Bitmap, origin: [i32; 2], atlas: bool, axis: usize, scale: f32, out: [i32; 4], precision: u32) -> Bitmap {
@@ -776,7 +787,7 @@ fn prepare_rotated_hq(bitmap: &Bitmap, matrix: [f32; 6], bounds: [f32; 4], preci
 fn draw_sampled_bitmap_affine(
     target: &mut PixelBuffer, bitmap: &Bitmap, corners: [[f32; 2]; 4], source: [f32; 4],
     opacity: f32, interpolation: u32, precision: u32, source_transform: Option<[f32; 6]>, aa: crate::pixels::Aa,
-    blend: crate::pixels::Blend, vs_row: Option<[f32; 6]>,
+    blend: crate::pixels::Blend, vs_row: Option<[f32; 6]>, feather: bool,
 ) {
     let a = (corners[1][0] - corners[0][0]) / (source[2] - source[0]);
     let b = (corners[1][1] - corners[0][1]) / (source[2] - source[0]);
@@ -899,19 +910,18 @@ fn draw_sampled_bitmap_affine(
         });
         return;
     }
-    let edges = crate::pixels::figure_edges(&[polygon]);
-    crate::pixels::rasterize_edges(&edges, crate::pixels::FillMode::Winding, aa, w, h, |x, y, cov| {
+    let draw_pixel = |target: &mut PixelBuffer, x: usize, y: usize, cov: u32, fractional: Option<f32>| {
         let sample = sample_at(x, y);
         if float_target {
             crate::float::FloatTarget::new(target).blend_px(x, y, [sample[2], sample[1], sample[0], sample[3]], cov, blend);
         } else {
             let i = y * target.stride + x * 4;
-            let cov8 = (cov.min(64) as f32 * 255.0 / 64.0).round_ties_even() as i32;
+            let cov8 = (fractional.unwrap_or(cov.min(64) as f32 / 64.0) * 255.0).round_ties_even() as i32;
             let so = sample.map(|v| store(v.clamp(0.0, 1.0) * 255.0));
             let dst = [target.data[i], target.data[i + 1], target.data[i + 2], target.data[i + 3]];
             let out = if matches!(blend, crate::pixels::Blend::Min | crate::pixels::Blend::Add | crate::pixels::Blend::Max) {
                 // MIN/ADD/MAX take the geometry brush fill's blend of the stored sample under the scan's coverage.
-                crate::brush::blend_src(dst, so, cov8 as f32 / 255.0, blend)
+                crate::brush::blend_src(dst, so, fractional.unwrap_or(cov8 as f32 / 255.0), blend)
             } else {
                 // The quad's sample is filled onto the target scaled by the coverage and source-overed by the output merger,
                 // `dst·(255 − sα)` as `t + (t >> 8) + 128 >> 8`. For a HIGH_QUALITY_CUBIC quad these are its atlas texels at the
@@ -923,7 +933,33 @@ fn draw_sampled_bitmap_affine(
             };
             target.data[i..i + 4].copy_from_slice(&out);
         }
-    });
+    };
+    if feather && aa == crate::pixels::Aa::PerPrimitive {
+        let sign = if area >= 0.0 { 1.0 } else { -1.0 };
+        let edge_corners = corners.map(|p| p.map(|v| (v * 16.0).ceil() / 16.0));
+        for y in visible[1] as usize..visible[3] as usize {
+            for x in visible[0] as usize..visible[2] as usize {
+                let p = [x as f32 + 0.5, y as f32 + 0.5];
+                let mut coverage = 1.0f32;
+                for i in 0..4 {
+                    let a = edge_corners[i];
+                    let b = edge_corners[(i + 1) % 4];
+                    let d = [b[0] - a[0], b[1] - a[1]];
+                    let width = d[0].abs() + d[1].abs();
+                    if width > 0.0 {
+                        let cross = d[0] * (p[1] - a[1]) - d[1] * (p[0] - a[0]);
+                        coverage = coverage.min((0.5 + sign * cross / width).clamp(0.0, 1.0));
+                    }
+                }
+                if coverage > 0.0 {
+                    draw_pixel(target, x, y, 0, Some(coverage));
+                }
+            }
+        }
+    } else {
+        let edges = crate::pixels::figure_edges(&[polygon]);
+        crate::pixels::rasterize_edges(&edges, crate::pixels::FillMode::Winding, aa, w, h, |x, y, cov| draw_pixel(target, x, y, cov, None));
+    }
 }
 
 /// Source-over for a float shader sample on a UNORM8 target. Quantize the source before

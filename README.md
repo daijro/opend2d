@@ -9,22 +9,23 @@ browser.
 *This software was largely built with the help of Claude. Please use with caution!*
 
 > [!WARNING]
-> **This is a public demo beta (0.1.0-beta.2). Full parity with Direct2D is not complete yet.**
-> All 8,291 hand-written test scenes that run match Windows, and 28 of 63,198 randomly generated
-> scenes still differ. Text matches on all but 14 of 21,000 random text scenes, but each new batch of
-> random text scenes still finds about 0.8% that differ, usually by a few pixels. Don't rely on it
-> matching Windows in every case.
+> **This is a public demo beta (0.1.0-beta.3). Full parity with Direct2D is not complete yet.**
+> All 8,352 hand-written test scenes that run match Windows, and 9 of 67,198 randomly generated
+> scenes still differ, all of them text. Each new batch of random text scenes still finds a few that
+> differ (0.6% in round 57, 0.4% in round 58), usually by a few pixels. Don't rely on it matching
+> Windows in every case.
 
 <details>
 <summary>Not at parity yet</summary>
 
-- Text: 14 of the 21,000 random text scenes in the fuzz corpora still differ, mostly by a few pixels
-  off by one step (some color emoji under turns, mirrors or shears, a few vertical layouts, and some
-  gradient-brush text). New random text scenes still differ at a rate of about 0.8% until each case
-  is fixed. Thai dictionary line breaking is off by default.
-- Bitmaps and effects: 14 of the random non-text scenes differ by a few pixels, almost all by one
-  step: directional blur, emboss and lighting chains, 3D perspective transforms, ink drawn with an
-  image brush, realized geometry, and draws that share Direct2D's internal texture atlas.
+- Text: 9 of the 25,000 random text scenes in the fuzz corpora still differ, mostly by a few pixels
+  (some custom color glyphs, a vertical layout, emoji over a blend, and bitmap-brush text). New random
+  text scenes still differ at a rate of about half a percent until each case is fixed. Thai
+  dictionary line breaking is off by default.
+- DirectWrite C API: the COLR paint reader's color values can differ from Windows by a rounding step,
+  and CreateGlyphRunAnalysis can differ by a few one-step pixels when the text position is part of a
+  rotated transform.
+- Bitmaps and effects: every random non-text scene in the fuzz corpora matches.
 - Off Windows: the Linux, macOS and FreeBSD libraries have the same COM API as the Windows DLLs,
   except for methods that need a window, a GDI device context, DXGI or a printer.
 - Partly implemented: GDI metafile playback covers only basic records, printing produces whole-page
@@ -48,9 +49,9 @@ how the checks work.
 
 | | Result |
 | --- | --- |
-| Test scenes that match exactly | 8,291 of 8,291 that run (4 skipped) |
-| Random fuzz scenes that match exactly | 99.96% (28 of 63,198 differ) |
-| Random text scenes that match exactly | 99.93% (14 of 21,000 differ) |
+| Test scenes that match exactly | 8,352 of 8,352 that run (4 skipped) |
+| Random fuzz scenes that match exactly | 99.99% (9 of 67,198 differ) |
+| Random text scenes that match exactly | 99.96% (9 of 25,000 differ) |
 | Same output on x86-64, wasm32, aarch64 and under Wine | yes |
 | C, C++ and Rust examples match through the COM interface | yes |
 

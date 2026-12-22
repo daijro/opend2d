@@ -258,7 +258,7 @@ impl<'a> Fonts<'a> {
         let delta_du = self.bold_delta(font, byte);
         let bold = delta_du != 0 && shaped_advance != 0;
         match self.gdi_at(font, byte) {
-            Some(g) if !self.design_advances => g.vadvance(shaped_advance, if bold { 1.0 } else { 0.0 }),
+            Some(g) if !self.design_advances => g.vadvance(glyph_id, shaped_advance, if bold { 1.0 } else { 0.0 }),
             _ => (shaped_advance + if bold && font.has_outline(glyph_id) { delta_du } else { 0 }) as f32 * scale,
         }
     }
@@ -1627,11 +1627,20 @@ fn build_run(fonts: &Fonts, fmt: &TextFormat, text: &str, s: usize, e: usize, le
         }
     }
 
-    let advances: Vec<f32> = glyphs.iter().map(|g| fonts.advance_dir(font, s, g.id, g.advance, scale, up)).collect();
+    let layout_advances: Vec<f32> = glyphs.iter().map(|g| fonts.advance_dir(font, s, g.id, g.advance, scale, up)).collect();
+    let advances: Vec<f32> = glyphs.iter().zip(&layout_advances).map(|(g, &layout)| {
+        if up || fonts.design_advances {
+            layout
+        } else if let Some(m) = fonts.gdi_at(font, s) {
+            m.glyph_advance(g.id, g.advance, scale, fonts.bold_delta(font, s) != 0 && g.advance != 0)
+        } else {
+            layout
+        }
+    }).collect();
     // ponytail: left-to-right horizontal runs only; a right-to-left or upright run keeps the design offset.
     let gdi = if fonts.design_advances || up || rtl { None } else { fonts.gdi_at(font, s) };
     let gdi_rtl = if fonts.design_advances || up || !rtl { None } else { fonts.gdi_at(font, s) };
-    let mut offsets = glyph_offsets(fonts, font, s, &glyphs, &advances, scale, rtl, up, gdi, gdi_rtl);
+    let mut offsets = glyph_offsets(fonts, font, s, &glyphs, &layout_advances, scale, rtl, up, gdi, gdi_rtl);
     // An upright cluster's glyphs sit where the run's horizontal shaping puts them, the cluster centred on the column
     // (VM r25 30046, 30497, 30743: Segoe UI Emoji's family upright): across the column at the glyph's horizontal
     // position less half the cluster's horizontal advance plus half its own advance, whole pixels under a GDI mode;
@@ -1668,7 +1677,7 @@ fn build_run(fonts: &Fonts, fmt: &TextFormat, text: &str, s: usize, e: usize, le
             }
         }
     }
-    let width: f32 = advances.iter().sum();
+    let width: f32 = layout_advances.iter().sum();
     let (asc, desc) = fonts.vmetrics(font, s, em, up);
     // An upright run's offset only places its underline, which takes the unrounded design value (VM r25 30488).
     let vhalf = match (fonts.vertical, up) {
@@ -2508,6 +2517,7 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
     // Keep each upward line's unshifted baseline and run span so paragraph alignment can form its
     // final origin with the line end before adding the baseline.
     let mut upward_run_lines: Vec<(std::ops::Range<usize>, f32, f32, f32)> = Vec::new();
+    let mut downward_run_lines: Vec<(std::ops::Range<usize>, f32, f32)> = Vec::new();
     let mut max_w = 0.0f32;
     let mut min_off = f32::INFINITY; // metrics.left = min over lines of the alignment offset
     let mut max_right = 0.0f32; // max over lines of (offset + width incl. trailing whitespace)
@@ -2865,12 +2875,18 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
             // Alignment: translate the whole line (visible runs, trailing-whitespace run and the
             // newline run) by the per-line offset (see `aligned_offset`: natural keeps the sub-pixel
             // DIP offset, GDI computes it on the whole device-pixel grid).
-            // An ordinary natural horizontal line measures its emitted advances in sequence for alignment.
-            // Adding pre-summed run widths loses a float bit when format runs have different glyph sizes.
+            // A natural right-to-left glyph-only line measures emitted advances in text order for
+            // alignment. An inline object's cell is accounted for in the precomputed visible width;
+            // summing emitted run advances instead would count its adjusted width differently.
             let line_draws = &runs_out[line_start..ws_start.min(runs_out.len())];
             let multiple_runs = line_draws.iter().filter(|r| matches!(r, Run::Glyph(_))).take(2).count() == 2;
-            let alignment_width = if fmt.base_rtl && just.is_none() && !trimmed && opts.measuring == 0 && !fonts.vertical && multiple_runs && vis_delta == 0.0 {
-                line_draws.iter().fold(0.0f32, |mut w, r| {
+            let glyph_only = line_draws.iter().all(|r| matches!(r, Run::Glyph(_)));
+            let alignment_width = if fmt.base_rtl && (just.is_none() || glyph_only) && !trimmed && opts.measuring == 0 && !fonts.vertical && multiple_runs && vis_delta == 0.0 {
+                let mut ordered: Vec<&Run> = line_draws.iter().collect();
+                if just.is_some() {
+                    ordered.sort_by_key(|r| match r { Run::Glyph(g) => g.text_pos, Run::Inline(_) => u32::MAX });
+                }
+                ordered.into_iter().fold(0.0f32, |mut w, r| {
                     match r {
                         Run::Glyph(g) => for &a in &g.advances { w += a; },
                         Run::Inline(o) => w += o.width,
@@ -2935,6 +2951,7 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
                 is_trimmed: trimmed,
             });
             if upward { upward_run_lines.push((line_start..runs_out.len(), y, cum_top + line_h, line_bl)); }
+            else { downward_run_lines.push((line_start..runs_out.len(), cum_top, line_bl)); }
             line_glyph_runs.push(runs_out[line_start..].iter().filter(|r| matches!(r, Run::Glyph(_))).count());
             cum_top += line_h;
             max_w = max_w.max(visible_w);
@@ -3005,10 +3022,24 @@ fn layout_core(font: &Font, fmt: &TextFormat, text: &str, max_width: f32, max_he
                 }
             }
         }
+    } else if shift != 0.0 && opts.measuring == 1 {
+        // A GDI-classic shifted line forms its baseline from the shifted top, then adds
+        // the line ascent. Adding the shift to a precomputed baseline loses a float step.
+        for (span, top, baseline) in downward_run_lines {
+            let old_base = top + baseline;
+            let new_base = (top + shift) + baseline;
+            for r in &mut runs_out[span] {
+                if let Run::Glyph(g) = r {
+                    let (dy, dt) = (g.y - old_base, g.top - old_base);
+                    g.y = new_base + dy;
+                    g.top = new_base + dt;
+                }
+            }
+        }
     }
     if shift != 0.0 {
         for r in &mut runs_out {
-            if !upward || !matches!(r, Run::Glyph(_)) { r.shift_y(shift); }
+            if matches!(r, Run::Inline(_)) || (!upward && opts.measuring != 1) { r.shift_y(shift); }
         }
         for (_, _, o) in &mut obj_recs {
             o.y += shift;

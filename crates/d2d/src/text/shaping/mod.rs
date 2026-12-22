@@ -78,6 +78,11 @@ fn hide_legacy_kern(data: &mut [u8], index: u32) {
 }
 
 impl Font {
+    pub fn has_fvar(data: &[u8], index: u32) -> bool {
+        skrifa::FontRef::from_index(data, index).ok()
+            .and_then(|f| skrifa::raw::TableProvider::fvar(&f).ok()).is_some()
+    }
+
     pub fn from_bytes(data: Vec<u8>, index: u32) -> Option<Self> {
         Self::from_bytes_var(data, index, &[])
     }

@@ -63,6 +63,7 @@ pub struct Input<'a> {
     oy: i32,
     texture_size: [i32; 2],
     texture_offset: [i32; 2],
+    cubic_phase_pixel: bool,
     output_precision: u32,
     rne_address: bool,
     floor_x: bool,
@@ -75,7 +76,7 @@ pub struct Input<'a> {
 
 impl<'a> Input<'a> {
     pub fn new(bitmap: &'a Bitmap, ox: i32, oy: i32) -> Self {
-        Input { bitmap, data: &bitmap.premul_bgra, w: bitmap.width as i32, h: bitmap.height as i32, ox, oy, texture_size: [bitmap.width as i32, bitmap.height as i32], texture_offset: [0; 2], output_precision: 1, rne_address: false, floor_x: false, request_quad: false, quad_3d: false, pass_at: None, mip_need: None, fold: None }
+        Input { bitmap, data: &bitmap.premul_bgra, w: bitmap.width as i32, h: bitmap.height as i32, ox, oy, texture_size: [bitmap.width as i32, bitmap.height as i32], texture_offset: [0; 2], cubic_phase_pixel: false, output_precision: 1, rne_address: false, floor_x: false, request_quad: false, quad_3d: false, pass_at: None, mip_need: None, fold: None }
     }
 
     /// An unbounded image's resample, which d2d1 draws as its request rect (the sampler quad's clip) with each corner's
@@ -130,6 +131,19 @@ impl<'a> Input<'a> {
 
     pub(crate) fn with_texture_offset(mut self, offset: [i32; 2]) -> Self {
         self.texture_offset = offset;
+        self
+    }
+
+    pub(crate) fn with_cubic_phase_pixel(mut self) -> Self {
+        self.cubic_phase_pixel = true;
+        self
+    }
+
+
+    pub(crate) fn with_atlas_translation(mut self, at: [i32; 2]) -> Self {
+        // Keep the sampled intermediate's physical slot in the normalized vertex attributes.
+        self.texture_offset[0] -= at[0];
+        self.texture_offset[1] -= at[1];
         self
     }
 
@@ -1182,7 +1196,8 @@ impl SamplerQuad {
                 return [c[2], c[1], c[0], c[3]];
             }
             let m = self.inverse;
-            let q: [f32; 3] = core::array::from_fn(|c| (scene[0] * m[c] + scene[1] * m[3 + c]) + m[6 + c]);
+            let phase_scene = if input.cubic_phase_pixel { p } else { scene };
+            let q: [f32; 3] = core::array::from_fn(|c| (phase_scene[0] * m[c] + phase_scene[1] * m[3 + c]) + m[6 + c]);
             return input.cubic_with_steps([q[0] / q[2], q[1] / q[2]], [v[3] * reciprocal, v[4] * reciprocal], steps, border);
         }
         [0.0; 4]

@@ -2472,6 +2472,7 @@ impl Effect {
         let colour = |e: &Effect| {
             let k = e.0.borrow().kind;
             (matches!(k, Kind::Color(ColorOp::HueRotation | ColorOp::Saturation | ColorOp::Contrast) | Kind::ColorMatrix)
+                || (builtin::filters::EMBOSS_INPUT.with(|v| v.get()) && k == Kind::Color(ColorOp::Premultiply))
                 || (k == Kind::Color(ColorOp::LinearTransfer) && !identity(e))) && e.hp().is_none()
         };
         if !colour(self) {
@@ -2504,8 +2505,14 @@ impl Effect {
         // A LinearTransfer links into a DirectionalBlur's post-rotation too (dj8's VM DDI of r47 47071's: the post pass drawn
         // with the transfer's constants).
         let transfer = |e: &Effect| is(e, Kind::Color(ColorOp::LinearTransfer));
+        // The height input folds its luminance, premultiplication and hue matrix into the blur's last sample.
+        let emboss_chain = builtin::filters::EMBOSS_INPUT.with(|v| v.get())
+            && chain.len() == 3
+            && is(&chain[0], Kind::ColorMatrix)
+            && is(&chain[1], Kind::Color(ColorOp::Premultiply))
+            && is(&chain[2], Kind::Color(ColorOp::HueRotation));
         if is(&b, Kind::DirectionalBlur) {
-            if !(contrast(chain.last().unwrap()) || transfer(chain.last().unwrap())) || POST_APART.with(|c| c.get()) {
+            if !(contrast(chain.last().unwrap()) || transfer(chain.last().unwrap()) || emboss_chain) || POST_APART.with(|c| c.get()) {
                 return None;
             }
         } else {
@@ -2514,8 +2521,13 @@ impl Effect {
                 return None;
             }
         }
-        if let Some(r) = self.0.borrow().realized_f.clone() {
-            return Some(r);
+        // The linked result depends on the request frame; a prior whole-frame realization cannot serve a clipped one.
+        let current_vp = DRAW_VIEWPORT.with(|v| v.get()).map(|v| [v.l, v.t, v.r, v.b]);
+        {
+            let d = self.0.borrow();
+            if (!emboss_chain || d.realized_f_vp == current_vp) && d.realized_f.is_some() {
+                return d.realized_f.clone();
+            }
         }
         // The Contrast's shader copies its sample's alpha to its output ([`builtin::filters::POST_ALPHA_PASS`]).
         let pass = contrast(self);
@@ -2527,10 +2539,14 @@ impl Effect {
         } else {
             bb
         };
-        let bmp = b.realize_rect(bb);
+        let bmp = if emboss_chain { b.realize_rect_clipped(bb, [0.0; 2], DRAW_VIEWPORT.with(|v| v.get())) } else { b.realize_rect(bb) };
         BLUR_POST.with(|c| c.borrow_mut().take());
         let r = Rc::new((bmp, bb.l, bb.t));
-        self.0.borrow_mut().realized_f = Some(r.clone());
+        {
+            let mut d = self.0.borrow_mut();
+            d.realized_f = Some(r.clone());
+            d.realized_f_vp = current_vp;
+        }
         Some(r)
     }
 
@@ -2545,6 +2561,7 @@ impl Effect {
             ),
             Kind::Color(ColorOp::Saturation) => builtin::color::saturation(p, self.get_f32(0, 0.5)),
             Kind::Color(ColorOp::Contrast) => builtin::color::contrast(p, self.get_f32(0, 0.0), self.get_bool(1, false)),
+            Kind::Color(ColorOp::Premultiply) => builtin::color::premultiply_effect(p),
             Kind::Color(ColorOp::LinearTransfer) => {
                 let ch = std::array::from_fn(|c| builtin::color::LinearChannel {
                     y_intercept: self.get_f32(c as u32 * 3, 0.0),
@@ -2782,7 +2799,16 @@ impl Effect {
     /// construction verified by the transform sampler sweeps against native WARP.
     fn realize_transform(&self, b: Rect, origin: [f32; 2], viewport: Rect) -> Bitmap {
         if let Some(g) = self.lighting_stage() {
-            return g.realize_rect_clipped(b, origin, Some(viewport));
+            // A fractional draw offset is applied after the staged image is complete;
+            // an integral placement remains in the post-scale's device frame.
+            let at = if origin.iter().any(|v| v.fract() != 0.0) { [0.0; 2] } else { origin };
+            let frame = LIGHT_POST_REQUEST.with(|v| v.get())
+                .filter(|(id, _)| *id == Rc::as_ptr(&self.0) as usize)
+                .map(|(_, req)| (Rc::as_ptr(&g.0) as usize, req));
+            let prev = LIGHT_POST_FRAME.with(|v| v.replace(frame));
+            let out = g.realize_rect_clipped(b, at, Some(viewport));
+            LIGHT_POST_FRAME.with(|v| v.set(prev));
+            return out;
         }
         let out = self.realize_transform_kernel(b, origin, viewport);
         if is_lighting(self.0.borrow().kind) && self.0.borrow().props.contains_key(&STAGED) {
@@ -3190,11 +3216,41 @@ impl Effect {
             unbounded_need(matrix, [request.l, request.t, request.r, request.b], if mode == 5 { 2 } else { mode }).map(|n| Rect { l: n[0], t: n[1], r: n[2], b: n[3] }).or(need)
         } else { need };
         let mip = mip.map(|(n, _)| (n, [ib.l as i64, ib.t as i64, ib.r as i64, ib.b as i64], [request.l, request.t, request.r, request.b]));
-        let (mut input, mut ox, mut oy) = match need {
+        // This postscale reads a copied source slot. The upstream light pass was drawn over the
+        // broader filter request; its source slot contains only the cubic taps of the postscale's
+        // visible request. Rendering the light pass again at the narrow size changes its pixels.
+        let broad = (staged_post && !highp && LIGHT_POST_FRAME.with(|v| v.get())
+            .is_some_and(|(id, _)| id == Rc::as_ptr(&self.0) as usize))
+            .then(|| DRAW_VIEWPORT.with(|v| v.get()).and_then(|r| {
+                unbounded_need(matrix, [r.l, r.t, r.r, r.b], mode)
+                    .map(|n| Rect { l: n[0], t: n[1], r: n[2], b: n[3] })
+            })).flatten();
+        let (mut input, mut ox, mut oy) = match broad.or(need) {
             Some(r) => realize_input_at(&self.0.borrow().inputs[0], r, highp),
             None if highp => realize_input_hp(&self.0.borrow().inputs[0]),
             None => realize_input(&self.0.borrow().inputs[0]),
         };
+        if let (Some(narrow), Some(full)) = (need, broad) {
+            if [full.l, full.t, full.r, full.b] != [narrow.l, narrow.t, narrow.r, narrow.b]
+                && input.format == DXGI_FORMAT_B8G8R8A8_UNORM && !beyond_realize_cap(narrow) {
+                let mut px = vec![0u8; narrow.width() as usize * narrow.height() as usize * 4];
+                for y in 0..narrow.height() as i32 {
+                    for x in 0..narrow.width() as i32 {
+                        let (sx, sy) = (narrow.l + x - ox, narrow.t + y - oy);
+                        if sx >= 0 && sy >= 0 && sx < input.width as i32 && sy < input.height as i32 {
+                            let src = (sy as usize * input.width as usize + sx as usize) * 4;
+                            let dst = (y as usize * narrow.width() as usize + x as usize) * 4;
+                            px[dst..dst + 4].copy_from_slice(&input.premul_bgra[src..src + 4]);
+                        }
+                    }
+                }
+                input.width = narrow.width();
+                input.height = narrow.height();
+                input.premul_bgra = px;
+                ox = narrow.l;
+                oy = narrow.t;
+            }
+        }
         if self.0.borrow().kind == Kind::Affine2D && self.get_u32(0, 1) == 5 {
             let border = tfx::Border::from_mode(self.get_u32(1, 0));
             // Native's HIGH_QUALITY_CUBIC affine transform prefilters each shrinking matrix column before cubic placement.
@@ -3344,6 +3400,10 @@ impl Effect {
             let asked = if mode == 3 { DRAW_VIEWPORT.with(|v| v.get()).map_or(out, |v| v.intersect(out)) } else { out };
             affine_need(m, content, [b.l, b.t, b.r, b.b], [asked.l, asked.t, asked.r, asked.b], mode)
         }).flatten();
+        // A brush's filtered input occupies the source atlas before a later image draw's pass.
+        if effect_input && mode == 3 && BRUSH_RT.with(|c| c.get()).is_some() && !BRUSH_CREATING.with(|c| c.get()) {
+            crate::context::FRAME_SET.with(|c| { c.borrow().borrow_mut().alloc(2, inp.width as i32, inp.height as i32); });
+        }
         let cubic_input = builtin::transform::Input::new(&inp, iox, ioy);
         let cubic_input = match mip { Some((n, r, q)) => cubic_input.with_mip_need(n, r, q), None => cubic_input };
         let cubic_input = match need { Some(q) => cubic_input.in_atlas().with_texture_offset([q[0] - iox, q[1] - ioy]), None if effect_input => cubic_input.in_atlas(), None => cubic_input };
@@ -3374,8 +3434,8 @@ impl Effect {
         // A lighting output is an intermediate WARP renders into an atlas texture (power of two, at least 512), and the
         // lighting stage's post-scale normalizes its texcoords by that texture: a pixel centre on a texel edge lands on
         // it exactly (sc78, sc82: NEAREST took the lower texel there, CUBIC was 1 off).
-        // ponytail: NEAREST/LINEAR/CUBIC only; ANISOTROPIC's mip path doesn't take an atlas input yet.
-        let atlas = mode <= 2 && matches!(&self.0.borrow().inputs[0], Input::Effect(e) if is_lighting(e.0.borrow().kind));
+        // ANISOTROPIC's mip path takes a separate atlas input.
+        let atlas = matches!(mode, 0 | 1 | 2 | 5) && matches!(&self.0.borrow().inputs[0], Input::Effect(e) if is_lighting(e.0.borrow().kind));
         let cubic_input = if atlas { cubic_input.in_atlas() } else { cubic_input };
         let axis_scale = self.affine_is_axis_scale(m);
         // Realized as an image brush's effect over an effect input, the transform draws into the brush's atlas with the
@@ -3464,6 +3524,28 @@ impl Effect {
         let (cubic_input, clip, origin) = if (kept || linear_request) && self.hq_slot_origin().is_none() && clip.is_none() && !own {
             (cubic_input.with_request_quad(), Some([out.l as f32, out.t as f32, out.r as f32, out.b as f32]), [-(out.l as f32), -(out.t as f32)])
         } else { (cubic_input, clip, origin) };
+        // A staged cubic read of a lighting image builds its texture plane at the requested output corners.
+        // Reusing the full source quad and clipping it moves an outer Q8 window across a texel boundary.
+        let lit_cubic_request = mode == 2 && axis_scale && atlas && origin == [0.0; 2];
+        let cubic_input = if lit_cubic_request { cubic_input.with_request_quad() } else { cubic_input };
+        let frame = if lit_cubic_request { LIGHT_POST_FRAME.with(|v| v.get()).filter(|(id, _)| *id == Rc::as_ptr(&self.0) as usize).map(|(_, r)| r) } else { None };
+        let clip = if lit_cubic_request {
+            let r = frame.unwrap_or(out);
+            Some([r.l as f32, r.t as f32, r.r as f32, r.b as f32])
+        } else { clip };
+        let origin = frame.map_or(origin, |r| [-(r.l as f32), -(r.t as f32)]);
+        // Clipping refits the plane in the physical atlas frame, where output and source shelves
+        // can have different offsets after earlier brush passes.
+        let physical = if mode == 3 && effect_input && BRUSH_RT.with(|c| c.get()).is_none() { EFFECT_PLANE_BASE.with(|c| c.get()) } else { None };
+        let (cubic_input, origin, clip) = match physical {
+            Some((out, src)) => {
+                let input = cubic_input.with_atlas_translation(src);
+                let origin = [origin[0] + out[0] as f32, origin[1] + out[1] as f32];
+                let clip = clip.map(|q| [q[0] - out[0] as f32, q[1] - out[1] as f32, q[2] - out[0] as f32, q[3] - out[1] as f32]);
+                (input, origin, clip)
+            }
+            None => (cubic_input, origin, clip),
+        };
         let cubic = builtin::transform::affine_at_clip(&cubic_input, m, builtin::transform::Interp::from_mode(mode), if soft { builtin::transform::Border::Soft } else { builtin::transform::Border::Hard }, origin, axis_scale, clip);
         let w = out.width() as i32;
         (0..out.height() as i32 * w)
@@ -3683,6 +3765,14 @@ impl Effect {
     fn realize_filter_input(&self, inp: &Input, clip: Option<Rect>, highp: bool) -> (Bitmap, i32, i32) {
         let ib = input_bounds(inp);
         let infinite = ib.l == i32::MIN || ib.t == i32::MIN || ib.r == i32::MAX || ib.b == i32::MAX;
+        if let (Some((id, req)), Input::Effect(e)) = (LIGHT_POST_REQUEST.with(|v| v.get()), inp) {
+            if self.0.borrow().kind == Kind::GaussianBlur && is_lighting(e.0.borrow().kind) && id == Rc::as_ptr(&e.0) as usize {
+                let req = req.intersect(ib);
+                let bmp = e.realize_rect_clipped(req, [0.0; 2], Some(req));
+                let bmp = if !highp && crate::float::is_highp(bmp.format) { float_input_to_bgra8(&bmp) } else { bmp };
+                return (bmp, req.l, req.t);
+            }
+        }
         match (clip, infinite) {
             (Some(b), true) => {
                 let k = self.filter_reach();
@@ -3714,7 +3804,13 @@ impl Effect {
         let direct_root = FILTER_DIRECT.with(|c| c.replace(false));
         if self.0.borrow().kind == Kind::Emboss {
             let highp = self.hp().is_some();
-            return self.realize_filter_input(&Input::Effect(self.emboss_graph()), clip, highp);
+            let previous = builtin::filters::EMBOSS_INPUT.with(|v| v.replace(true));
+            // The lighting pass asks its input for the same visible rectangle it will sample.
+            let vp = DRAW_VIEWPORT.with(|v| v.replace(clip.or_else(|| v.get())));
+            let result = self.realize_filter_input(&Input::Effect(self.emboss_graph()), clip, highp);
+            DRAW_VIEWPORT.with(|v| v.set(vp));
+            builtin::filters::EMBOSS_INPUT.with(|v| v.set(previous));
+            return result;
         }
         if let Some(p) = self.hp() {
             return self.realize_filter_hp(p, clip);
@@ -3766,7 +3862,18 @@ impl Effect {
             [at[0] - r, at[1] - r]
         });
         builtin::transform::NEED_CORNER.with(|c| c.set(need_corner));
+        let light_frame = if d.kind == Kind::GaussianBlur && f::blur_full_res(self.sigma(), self.get_u32(1, 1))
+            && matches!(&d.inputs[0], Input::Effect(e) if is_lighting(e.0.borrow().kind) && e.lighting_stage().is_some_and(|g| g.get_u32(0, 1) == 2)) {
+            vp.map(|r| {
+                let k = (self.sigma() * f::blur_params(self.get_u32(1, 1)).3).ceil() as i32;
+                let req = Rect { l: r.l.saturating_sub(k), t: r.t.saturating_sub(k), r: r.r.saturating_add(k), b: r.b.saturating_add(k) };
+                let id = match &d.inputs[0] { Input::Effect(e) => Rc::as_ptr(&e.0) as usize, _ => unreachable!() };
+                (id, req)
+            })
+        } else { None };
+        let prev_light = LIGHT_POST_REQUEST.with(|v| v.replace(light_frame));
         let (inp, iox, ioy) = self.realize_filter_input(&d.inputs[0], clip, false);
+        LIGHT_POST_REQUEST.with(|v| v.set(prev_light));
         builtin::transform::NEED_CORNER.with(|c| c.set(None));
         SHADOW_STORED.with(|c| c.set(prev_stored));
         if let Some((v, o)) = prev {
@@ -3819,8 +3926,9 @@ impl Effect {
                 // (VM DDI of a probe of r47 47071's brush of an Invert of a HueToRgb of a LinearTransfer of this blur of a
                 // 16x21 bitmap: the pre covers 19 rows and the blur 8 columns of the request, not the bitmap's whole reach).
                 let brush = BRUSH_RT.with(|c| c.get()).is_some();
-                let clip = if brush { vp } else { viewport };
-                let out = f::directional_blur_with_options(&inp, self.sigma(), self.get_f32(1, 0.0), self.get_u32(2, 1), self.get_u32(3, 0) == 1, clip.map(|b| [b.l-iox,b.t-ioy,b.r-iox,b.b-ioy]), [iox, ioy], direct, brush || direct_root || !direct, brush, !brush && !direct_root);
+                let clip = if brush { vp } else if builtin::filters::EMBOSS_INPUT.with(|v| v.get()) { viewport.map(|v| v.intersect(self.bounds())) } else { viewport };
+                let pre_clip = DIRECTIONAL_PRE_CLIP.with(|c| c.get()).or(clip);
+                let out = f::directional_blur_with_options(&inp, self.sigma(), self.get_f32(1, 0.0), self.get_u32(2, 1), self.get_u32(3, 0) == 1, clip.map(|b| [b.l-iox,b.t-ioy,b.r-iox,b.b-ioy]), pre_clip.map(|b| [b.l-iox,b.t-ioy,b.r-iox,b.b-ioy]), [iox, ioy], direct, brush || direct_root || !direct || self.get_u32(3, 0) == 1, brush, !brush && !direct_root, matches!(&d.inputs[0], Input::Bitmap(_)));
                 f::UPSCALE_POST.with(|c| c.borrow_mut().take());
                 out
             }
@@ -4552,6 +4660,8 @@ thread_local! {
     static FLOAT_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The visible region of the effect draw being realized (device pixels), for the blurs inside it.
     static DRAW_VIEWPORT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+    /// The physical pre-pass request of a finite directional graph, independent of its final image filter.
+    static DIRECTIONAL_PRE_CLIP: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
     /// The draw viewport's top-left in effect pixels when it is not the requested rect's (a direct
     /// `DrawImage` under a clip: the passes cover the clip, the last lands in target coordinates).
     static DRAW_ORIGIN: std::cell::Cell<Option<[i32; 2]>> = const { std::cell::Cell::new(None) };
@@ -4583,6 +4693,10 @@ thread_local! {
     static BRUSH_AT_ORIGIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Where [`BRUSH_RT`]'s realization renders when the set already holds it ([`DeviceContext::strip_slot`]).
     static BRUSH_SLOT: std::cell::Cell<Option<[i32; 2]>> = const { std::cell::Cell::new(None) };
+    /// Frame and input shelf cursors before the current image graph is planned.
+    static EFFECT_PLANE_BASE: std::cell::Cell<Option<([i32; 2], [i32; 2])>> = const { std::cell::Cell::new(None) };
+    static LIGHT_POST_REQUEST: std::cell::Cell<Option<(usize, Rect)>> = const { std::cell::Cell::new(None) };
+    static LIGHT_POST_FRAME: std::cell::Cell<Option<(usize, Rect)>> = const { std::cell::Cell::new(None) };
     /// An image brush is being made ([`DeviceContext::strip_slot`]).
     pub(crate) static BRUSH_CREATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The drawn root effect (by identity) and its output's request when an unbatched slow-path CUBIC draw realizes it
@@ -5197,8 +5311,11 @@ impl DeviceContext {
         if alone {
             self.target_renders_queue();
         }
-        plan::batch_enter(self.atlas_set().borrow().plan_base());
+        let plane_base = self.atlas_set().borrow().plan_base();
+        let prev_plane_base = EFFECT_PLANE_BASE.with(|c| c.replace(Some((plane_base.cursor(1), plane_base.cursor(2)))));
+        plan::batch_enter(plane_base);
         self.draw_image_effect_batched(effect, offset, interpolation, composite);
+        EFFECT_PLANE_BASE.with(|c| c.set(prev_plane_base));
         self.hq_frame = None;
         if let Some(set) = plan::batch_exit() {
             // A graph that renders no pass of its own (a Border straight over a bitmap, an identity over one) leaves the frame
@@ -5514,6 +5631,7 @@ impl DeviceContext {
                 self.effect_arena.flush();
                 self.batch.target_flushed();
                 plan::batch_close();
+                self.prior_msl_effect_visible = false;
             }
             let fractional = !whole && tr[..4] == [1.0, 0.0, 0.0, 1.0] && self.get_dpi() == (96.0, 96.0) && (interpolation <= 2 || interpolation == 5);
             let hq_place = (fractional && interpolation == 5).then(|| self.hq_fractional_request(b, self.effect_realize_origin(offset)));
@@ -5607,7 +5725,9 @@ impl DeviceContext {
                 if effect.border_of_bitmap().is_none() && effect.passthrough_size().is_none() {
                     let _ = crate::brush::hq_pass_slot(1, n.r - n.l, n.b - n.t);
                 }
-                self.hq_frame = crate::brush::hq_pass_slot(0, d[2] - d[0], d[3] - d[1]).map(|at| (d, at));
+                // The requested source is clipped to the output's one-pixel apron before its atlas plane is fitted.
+                let source = [n.l.max(b.l.saturating_sub(1)), n.t.max(b.t.saturating_sub(1))];
+                self.hq_frame = crate::brush::hq_pass_slot(0, d[2] - d[0], d[3] - d[1]).map(|at| (d, at, source));
             }
             self.effect_arena.alloc(arena::DRAW_OPERATION);
             self.image_queued = true;
@@ -6010,8 +6130,12 @@ impl DeviceContext {
             // the frame atlas over the device rect (VM DDI of a probe of r46 46247's DirectionalBlur drawn so at (45.66, 108.16):
             // the post into an atlas at the request [-15, -11, 39, 20]'s corner, then that resample, then the alpha blit).
             let at = if interpolation == 5 && hard_blur { dev } else { origin };
+            let pre_linear = effect.0.borrow().kind == Kind::DirectionalBlur
+                && matches!(&effect.0.borrow().inputs[0], Input::Bitmap(_));
+            let pre_request = (direct && pre_linear && at.iter().any(|v| v.fract() != 0.0))
+                .then(|| self.fractional_request(b, at, 1));
             let viewport = if direct && matches!(interpolation, 0 | 1 | 2 | 4 | 5) && at.iter().any(|v| v.fract() != 0.0) {
-                let req = self.fractional_request(b, at, if interpolation == 4 { 1 } else { interpolation });
+                let req = self.fractional_request(b, at, if interpolation == 4 || (pre_linear && interpolation == 0) { 1 } else { interpolation });
                 let raw = req;
                 let (req, inset) = if interpolation == 5 { (req.intersect(b), if matches!(composite, 0 | 9 | 11) { 2 } else { 1 }) } else { (req, 0) };
                 // A transform at the graph's root draws its quad into that intermediate from the cubic transform's need, unclamped,
@@ -6082,7 +6206,9 @@ impl DeviceContext {
             let prev_msl = MSL_FRAMED.with(|c| c.replace(direct && interpolation == 3 && finite));
             let prev_whole = WHOLE_FRAME.with(|c| c.replace(interpolation == 4 || (direct && interpolation == 3 && finite && composite == 11)));
             let prev_resampled = RESAMPLED_DRAW.with(|c| c.replace(matches!(interpolation, 3 | 4) && !fast));
+            let prev_pre = DIRECTIONAL_PRE_CLIP.with(|c| c.replace(pre_request));
             let bmp = effect.realize_rect_clipped(b, origin, Some(viewport));
+            DIRECTIONAL_PRE_CLIP.with(|c| c.set(prev_pre));
             MSL_FRAMED.with(|c| c.set(prev_msl));
             WHOLE_FRAME.with(|c| c.set(prev_whole));
             RESAMPLED_DRAW.with(|c| c.set(prev_resampled));
@@ -6777,8 +6903,9 @@ impl DeviceContext {
             if interp == 3 && composite == 0 && finite && !crate::float::is_highp(bmp.format) {
                 let at = [(dest0[0] - offset[0]).round() as i32, (dest0[1] - offset[1]).round() as i32];
                 self.effect_atlas = true;
-                self.effect_frame = self.msl_visible_need(offset, [at[0], at[1], at[0] + bmp.width as i32, at[1] + bmp.height as i32])
-                    .map(|n| [n.l - at[0], n.t - at[1]]);
+                let need = self.msl_visible_need(offset, [at[0], at[1], at[0] + bmp.width as i32, at[1] + bmp.height as i32]);
+                self.prior_msl_effect_visible |= need.is_some();
+                self.effect_frame = need.map(|n| [n.l - at[0], n.t - at[1]]);
                 self.draw_image_placed(bmp, dest0, None, 3, 0, false);
                 self.effect_atlas = false;
                 self.effect_frame = None;
@@ -6935,7 +7062,24 @@ impl DeviceContext {
                     let through = composite != 0 && kept.is_none();
                     return self.composite_device_blit(saved, &crate::context::hq_rotated_image(bmp, at, m_eff, tw, th, precision, false, false, through, [0; 2], kept.map(|k| k.0)).premul_bgra, rect, interp, composite, true);
                 }
-                let eval = builtin::transform::affine_at_clip(&input, mat, builtin::transform::Interp::from_mode(interp), builtin::transform::Border::Soft, at, false, clip);
+                // The finite high-quality draw places the effect-space request in a 512 atlas. Its
+                // vertex attributes use that request's corner; the shader obtains the cubic phase
+                // directly from the pixel position and the inverse image matrix.
+                let frame = [(dest0[0] - offset[0]).round() as i32, (dest0[1] - offset[1]).round() as i32];
+                let b = Rect { l: frame[0], t: frame[1], r: frame[0].saturating_add(bmp.width as i32), b: frame[1].saturating_add(bmp.height as i32) };
+                let need = if self.prior_msl_effect_visible && hq && interp == 2 && finite && composite == 0 && clip.is_none() && tw <= 512 && th <= 512 {
+                    self.cubic_matrix_need(b, offset, [tw, th]).map(|n| [n[0].max(b.l.saturating_sub(1)), n[1].max(b.t.saturating_sub(1)), n[2].min(b.r.saturating_add(1)), n[3].min(b.b.saturating_add(1))])
+                        .filter(|n| n[0] < n[2] && n[1] < n[3])
+                } else { None };
+                let source = need.map(|n| builtin::transform::Input::new(bmp, frame[0], frame[1]).in_atlas()
+                    .with_texture_offset([n[0].saturating_sub(frame[0]), n[1].saturating_sub(frame[1]).saturating_sub(1)])
+                    .with_cubic_phase_pixel());
+                let eval = if let Some(source) = source.as_ref() {
+                    let shifted = [mat[0], mat[1], mat[2], mat[3],
+                        mat[2].mul_add(offset[1], mat[0] * offset[0] + m[4]),
+                        mat[1].mul_add(offset[0], mat[3] * offset[1] + m[5])];
+                    builtin::transform::affine_at_atlas(source, shifted, builtin::transform::Interp::from_mode(interp), builtin::transform::Border::Soft, [0.0, 0.0])
+                } else { builtin::transform::affine_at_clip(&input, mat, builtin::transform::Interp::from_mode(interp), builtin::transform::Border::Soft, at, false, clip) };
                 builtin::transform::to_bitmap(tw, th, 0.0, 0.0, eval).premul_bgra
             };
             return self.composite_device_blit(saved, &dev, rect, interp, composite, matches!(interp, 0 | 1 | 5) || hq_quad);

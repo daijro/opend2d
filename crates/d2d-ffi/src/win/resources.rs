@@ -827,6 +827,10 @@ pub(crate) struct BitmapObj {
     /// The source-image pixels (an inline/WIC image, or a surface written by `CopyFrom*`). Interior-
     /// mutable so `CopyFromMemory`/`CopyFromBitmap`/`CopyFromRenderTarget` can fill it in place.
     pub(crate) src: RefCell<Option<Bitmap>>,
+    /// Cached tight-packed `Bitmap` view of `buf` for TARGET-only bitmaps; invalidated whenever `buf` changes.
+    pub(crate) buf_src_cache: RefCell<Option<Bitmap>>,
+    pub(crate) buf_dirty: Cell<bool>,
+    pub(crate) opaque_cached: Cell<Option<bool>>,
     /// The `D2D1_BITMAP_OPTIONS` the bitmap was created with — `GetOptions` returns these verbatim.
     pub(crate) options: D2D1_BITMAP_OPTIONS,
     // Read only on Windows (`GetSurface`, the Hwnd/DC present path); off Windows always `None`.
@@ -850,6 +854,45 @@ impl BitmapObj {
     }
     pub(crate) fn set_buffer(&self, buf: PixelBuffer) {
         *self.buf.borrow_mut() = Some(buf);
+        *self.buf_src_cache.borrow_mut() = None;
+        self.opaque_cached.set(None);
+    }
+    /// Borrow the readable `Bitmap` (preferring uploaded `src`, else caching tight-packed `buf`)
+    /// along with its cached opaqueness hint without cloning multi-MB pixel buffers per draw.
+    pub(crate) fn with_readable_src<R>(&self, f: impl FnOnce(&Bitmap, bool) -> R) -> Option<R> {
+        {
+            let src_borrow = self.src.borrow();
+            if let Some(src) = src_borrow.as_ref() {
+                return Some(f(src, self.is_src_opaque_with(src)));
+            }
+        }
+        if self.buf_src_cache.borrow().is_none() {
+            let built = {
+                let b = self.buf.borrow();
+                let buf = b.as_ref()?;
+                let (w, h) = (buf.desc.width, buf.desc.height);
+                let row = w as usize * d2d::bitmap::bytes_per_pixel(buf.desc.format)?;
+                let mut premul = Vec::with_capacity(row * h as usize);
+                for y in 0..h as usize {
+                    premul.extend_from_slice(&buf.data[y * buf.stride..y * buf.stride + row]);
+                }
+                Bitmap { width: w, height: h, premul_bgra: premul, format: buf.desc.format, alpha: buf.desc.alpha_mode, dpi: (buf.desc.dpi_x, buf.desc.dpi_y) }
+            };
+            *self.buf_src_cache.borrow_mut() = Some(built);
+        }
+        let cached = self.buf_src_cache.borrow();
+        let bmp = cached.as_ref()?;
+        Some(f(bmp, self.is_src_opaque_with(bmp)))
+    }
+    /// Cached check of whether every texel in `s` has effective alpha == 255 (IGNORE alpha or BGRA8 with all A==255).
+    pub(crate) fn is_src_opaque_with(&self, s: &Bitmap) -> bool {
+        if let Some(v) = self.opaque_cached.get() {
+            return v;
+        }
+        let v = s.alpha == d2d::abi::D2D1_ALPHA_MODE_IGNORE
+            || (s.format.0 == 87 && s.premul_bgra.chunks_exact(4).all(|p| p[3] == 255));
+        self.opaque_cached.set(Some(v));
+        v
     }
     /// A clone of the source image, if this bitmap carries one.
     pub(crate) fn src_clone(&self) -> Option<Bitmap> {
@@ -896,9 +939,13 @@ impl BitmapObj {
         };
         if let Some(b) = self.buf.borrow_mut().as_mut() {
             write(&mut b.data, b.stride);
+            *self.buf_src_cache.borrow_mut() = None;
+            self.opaque_cached.set(None);
+            self.buf_dirty.set(true);
         }
         if let Some(s) = self.src.borrow_mut().as_mut() {
             write(&mut s.premul_bgra, s.width as usize * bpp);
+            self.opaque_cached.set(None);
         }
     }
 

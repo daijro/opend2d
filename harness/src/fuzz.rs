@@ -22,6 +22,8 @@ mod r49;
 mod r53;
 mod r55;
 mod r56;
+mod r57;
+mod r58;
 
 /// Deterministic SplitMix64 — one seed → one scene, reproducibly, with no `rand` dependency.
 /// The `bool` is REALISTIC mode: finite, moderate, well-conditioned values only (what real pages/apps
@@ -458,6 +460,12 @@ pub fn gen_scene(seed: u64) -> Value {
     }
     if (r56::EXT56_SEED..r56::EXT56_END).contains(&seed) {
         return r56::gen_text56_scene(seed);
+    }
+    if (r57::EXT57_SEED..r57::EXT57_END).contains(&seed) {
+        return r57::gen_text57_scene(seed);
+    }
+    if (r58::EXT58_SEED..r58::EXT58_END).contains(&seed) {
+        return r58::gen_text58_scene(seed);
     }
     // REALISTIC mode (FUZZ_REALISTIC set): finite/moderate/well-conditioned values only — what real
     // pages and apps produce, the divergences that are actual cross-site fingerprints. Default mode

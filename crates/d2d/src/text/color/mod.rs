@@ -506,7 +506,7 @@ pub fn render_color_glyph_run_played(target: &mut PixelBuffer, rec: &[f64; 6], d
     if moved && !whole && !crate::float::is_highp(target.desc.format) {
         let prev = PLAYBACK_SHIFT.with(|c| c.replace(Some([p[4] as f32, p[5] as f32])));
         PLAYBACK_DECLINED.with(|c| c.set(false));
-        let ok = render_color_glyph_run(target, rec, run, fg, palette_index, aa, params, None);
+        let ok = render_color_glyph_run(target, rec, run, fg, palette_index, aa, params, None, None);
         PLAYBACK_SHIFT.with(|c| c.set(prev));
         if !PLAYBACK_DECLINED.with(|c| c.replace(false)) {
             return ok;
@@ -521,14 +521,14 @@ pub fn render_color_glyph_run_played(target: &mut PixelBuffer, rec: &[f64; 6], d
     let hi = [0, 1].map(|k| c.iter().map(|q| q[k]).fold(f64::NEG_INFINITY, f64::max).ceil() + 2.0);
     // ponytail: a float target, or a playback that shrinks the target's reach past 4096 recorded pixels, plays directly.
     if whole || !det.is_finite() || det == 0.0 || !back.iter().all(|v| v.is_finite()) || hi[0] - lo[0] > 4096.0 || hi[1] - lo[1] > 4096.0 || crate::float::is_highp(target.desc.format) {
-        return render_color_glyph_run(target, dt, run, fg, palette_index, aa, params, None);
+        return render_color_glyph_run(target, dt, run, fg, palette_index, aa, params, None, None);
     }
     let o = [lo[0], lo[1]];
     let (w, h) = ((hi[0] - lo[0]) as u32, (hi[1] - lo[1]) as u32);
     let mut img = PixelBuffer { desc: ImageDesc { width: w, height: h, ..target.desc }, stride: w as usize * 4, data: vec![0u8; (w * h) as usize * 4] };
     let at = [rec[0], rec[1], rec[2], rec[3], rec[4] - o[0], rec[5] - o[1]];
     let own = RenderingParams { blend: Blend::SourceOver, raster_clip: None, clip_px: None, ..*params };
-    render_color_glyph_run(&mut img, &at, run, fg, palette_index, aa, &own, None);
+    render_color_glyph_run(&mut img, &at, run, fg, palette_index, aa, &own, None, None);
     // Its texcoord row is inverted from the image→target matrix as a bitmap glyph's (VM probes: an alpha blit of the same
     // image is 1460-1530 px a unit off).
     let bmp = crate::bitmap::Bitmap { width: w, height: h, premul_bgra: img.data, format: d2d_types::abi::DXGI_FORMAT_B8G8R8A8_UNORM, alpha: d2d_types::abi::D2D1_ALPHA_MODE_PREMULTIPLIED, dpi: (96.0, 96.0) };
@@ -857,6 +857,7 @@ pub fn render_color_glyph_run(
     aa: u32,
     params: &RenderingParams,
     mono: Option<&GlyphRun>,
+    raw_world: Option<Mat>,
 ) -> bool {
     // A DrawText run's monochrome glyphs draw from its own baseline, with its snapping (`mono`), as the plain run
     // would; a direct colour run's from the colour origin.
@@ -1112,9 +1113,11 @@ pub fn render_color_glyph_run(
                 // out paints again with that origin, its planes set up there.
                 let mut paint_origin = paint_rect.map_or([0.0; 2], |r| [r[0], r[1]]);
                 let mut again = paint_rect.is_some();
+                let mut paint_viewport = None;
                 let (em_base, ink) = loop {
                     let mut p = Painter {
                         target: &mut buf,
+                        paint_viewport,
                         font: &font,
                         coords: run.coords,
                         coords_fixed: run.coords_fixed,
@@ -1141,6 +1144,8 @@ pub fn render_color_glyph_run(
                         regroup,
                         turn,
                         downsample_dpi: params.dpi[0].min(params.dpi[1]) * 100.0 >= 17280.0,
+                        downsample_outline: params.rendering_mode == super::MODE_OUTLINE
+                            && params.dpi[0].min(params.dpi[1]) >= 192.0,
                         canvas: None, cell: None, next_cell: None, next_src: None, next_pd: false, vp_origins: None, outline_box: None, leaf_limit: None,
                         paint_origin,
                         tie_phase_x: (params.rendering_mode == super::MODE_NATURAL && device_em <= 128.0).then(|| {
@@ -1175,9 +1180,23 @@ pub fn render_color_glyph_run(
                             let t_img = [w[0], w[1], w[2], w[3], (o[0] * w[0] + o[1] * w[2]) + w[4], (o[0] * w[1] + o[1] * w[3]) + w[5]];
                             ([em, 0.0, -k * em, em, 0.0, 0.0], t_img, [sx, sy], mf)
                         }),
+                        replay_phase_y: if params.no_snap && params.rendering_mode == super::MODE_OUTLINE {
+                            params.layout_origin.map_or(0.0, |p| {
+                                let y = (dt[1] * p[0] as f64 + dt[3] * p[1] as f64 + dt[5]) as f32;
+                                y - y.round()
+                            })
+                        } else { 0.0 },
                         em_base: (!unsnapped).then(|| {
                             let (sx, sy) = ((params.dpi[0] / 96.0) as f32, (params.dpi[1] / 96.0) as f32);
-                            let w = [(dt[0] / sx as f64) as f32, (dt[1] / sy as f64) as f32, (dt[2] / sx as f64) as f32, (dt[3] / sy as f64) as f32, (dt[4] / sx as f64) as f32, (dt[5] / sy as f64) as f32];
+                            let mut w = [(dt[0] / sx as f64) as f32, (dt[1] / sy as f64) as f32, (dt[2] / sx as f64) as f32, (dt[3] / sy as f64) as f32, (dt[4] / sx as f64) as f32, (dt[5] / sy as f64) as f32];
+                            // The original world terms multiply the glyph's em before DPI. Dividing the device
+                            // matrix back by DPI can lose one ULP at a radial ramp boundary.
+                            if let Some(raw) = raw_world {
+                                for k in 0..4 {
+                                    let scale = if k % 2 == 0 { sx } else { sy };
+                                    if (raw[k] * scale).to_bits() == (dt[k] as f32).to_bits() { w[k] = raw[k]; }
+                                }
+                            }
                             let em = run.em_size;
                             let raw = [raw_x - g.advance + g.offset[0], pre[1] - g.offset[1]];
                             let (ox, oy) = ((w[2] * raw[1] + w[0] * raw[0]) + w[4], (w[3] * raw[1] + w[1] * raw[0]) + w[5]);
@@ -1195,9 +1214,20 @@ pub fn render_color_glyph_run(
                             ([(em * w[0] + 0.0 * w[2]) * sx, (w[1] * em + 0.0 * w[3]) * sy, (g2 * w[0] + em * w[2]) * sx, (em * w[3] + g2 * w[1]) * sy, px, py], [ix + mf, iy + mf])
                         }),
                         raw_origin_dev: {
-                            // The glyph origin before the paint-tree image's sub-pixel snap.
+                            // Form the pre-snap glyph origin through the world matrix in f32, with the two
+                            // products summed before translation and DPI scaling.
                             let p = [raw_pen[0] + run.baseline_origin[0] - origin[0], raw_pen[1] + run.baseline_origin[1] - origin[1]];
-                            [(dt[0] * p[0] as f64 + dt[2] * p[1] as f64 + dt[4]) as f32 + mf, (dt[1] * p[0] as f64 + dt[3] * p[1] as f64 + dt[5]) as f32 + mf]
+                            let sx = (params.dpi[0] / 96.0) as f32;
+                            let sy = (params.dpi[1] / 96.0) as f32;
+                            let w = [
+                                (dt[0] / sx as f64) as f32, (dt[1] / sy as f64) as f32,
+                                (dt[2] / sx as f64) as f32, (dt[3] / sy as f64) as f32,
+                                (dt[4] / sx as f64) as f32, (dt[5] / sy as f64) as f32,
+                            ];
+                            [
+                                ((p[0] * w[0] + p[1] * w[2]) + w[4]) * sx + mf,
+                                ((p[0] * w[1] + p[1] * w[3]) + w[5]) * sy + mf,
+                            ]
                         },
                         shear,
                         oblique: k,
@@ -1230,6 +1260,7 @@ pub fn render_color_glyph_run(
                         Some(o) => {
                             buf.data.fill(0);
                             paint_origin = o;
+                            paint_viewport = leaf_limit.filter(|l| l[2] != i32::MAX && l[3] != i32::MAX).map(|_| o);
                             again = false;
                         }
                         None => break (em_base, ink),
@@ -1319,6 +1350,12 @@ fn place_back(buf: &mut PixelBuffer, target: &mut PixelBuffer, margin: u32, blen
     let mut painted = painted;
     let image_fill = image.is_some_and(|(_, p, _, _)| p[0] != p[0].round() || p[1] != p[1].round());
     if let Some((r, _, at, d)) = image.filter(|(_, p, _, _)| p[0] != p[0].round() || p[1] != p[1].round()) {
+        // A left-clipped image starts its interpolated plane at the viewport edge.
+        // Its negative corner is first represented on the 1/256 device grid.
+        let at = if at[0] < 0.0 {
+            let q = (at[0] * 256.0).round_ties_even() * (1.0 / 256.0);
+            [if q == q.round() { q } else { at[0] }, at[1]]
+        } else { at };
         let (w, h) = ((r[2] - r[0]).max(0) as usize, (r[3] - r[1]).max(0) as usize);
         let mut texels = vec![0u8; w * h * 4];
         let (bw, bh) = (painted.len() / 4 / th.max(1) as usize, th as usize);
@@ -1398,6 +1435,8 @@ enum Frame {
 /// offscreen group stack (empty ⇒ fills go straight to `target`).
 struct Painter<'a> {
     target: &'a mut PixelBuffer,
+    /// Final paint image origin during the second pass, after the leaf ink box is known.
+    paint_viewport: Option<[f32; 2]>,
     font: &'a FontRef<'a>,
     /// The run's normalized variation coords: its leaf outlines are the instance's.
     coords: &'a [skrifa::raw::types::F2Dot14],
@@ -1438,6 +1477,8 @@ struct Painter<'a> {
     /// space and mapped back (`push_layer`).
     turn: Option<Mat>,
     downsample_dpi: bool,
+    /// A preceding outline run selects the two-sample colour cache at high DPI.
+    downsample_outline: bool,
     /// The size of the buffers a turned group renders into, while one is open (else the target's).
     canvas: Option<ImageDesc>,
     /// The outermost composite's atlas cell (`[l, t, r, b]` in buffer pixels) while its groups paint, and the bounds the
@@ -1467,6 +1508,7 @@ struct Painter<'a> {
     /// An unsnapped run's recording and replay ([`Painter::em_world`]): the em matrix, the image transform (glyph origin
     /// times the world), the dpi scale and the buffer margin.
     replay_em: Option<(Mat, Mat, [f32; 2], f32)>,
+    replay_phase_y: f32,
     /// Each open paint transform in em units (y down) as DirectWrite hands it to d2d1, one per `stack` push.
     em_ops: Vec<Mat>,
     /// Our reader's em-unit matrix for the next `push_transform`, and for the next fill's brush transform.
@@ -1674,7 +1716,8 @@ impl Painter<'_> {
                 return None;
             }
             let d = self.replay_matrix(unslant)?;
-            let dev = [d[0], d[1], d[2], d[3], d[4] - (tile[0] - mf), d[5] - (tile[1] - mf)];
+            let mut dev = [d[0], d[1], d[2], d[3], d[4] - (tile[0] - mf), d[5] - (tile[1] - mf)];
+            if self.replay_phase_y != 0.0 { dev[5] += self.replay_phase_y; }
             return Some(brush_em.map_or(dev, |b| mul(&dev, &b)));
         }
         self.em_base.map(|(b, i)| {
@@ -1969,7 +2012,14 @@ impl Painter<'_> {
             }
             None => (transform, origin),
         };
-        crate::geometry::realization::fill_colr_outline(&mut buf, &geom, &transform, rgba, vp, origin);
+        // The paint image's final clip applies to triangle setup without changing its transform frame.
+        let tight = self.paint_viewport.and_then(|v| {
+            self.frames.iter().filter_map(|f| match f { Frame::Clip { rect: Some(r), .. } => Some(*r), _ => None })
+                .reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])])
+                .map(|r| [v[0], v[1], r[2].ceil() + 2.0, r[3].ceil() + 3.0])
+        });
+        let draw_vp = vp.or(tight);
+        crate::geometry::realization::fill_colr_outline(&mut buf, &geom, &transform, rgba, draw_vp, origin);
         buf.data.chunks_exact(4).any(|p| p[3] > 0).then_some(buf)
     }
 
@@ -2008,13 +2058,67 @@ impl Painter<'_> {
         r
     }
     fn scan_colr_leaf(&self, contours: &[(Vec<[f64; 2]>, Vec<bool>)], mode: u16, kind: raster::Kind, nudge: bool) -> AlphaTexture {
+        if self.replay_em.is_some() {
+            let phase_y = self.replay_phase_y;
+            if phase_y != 0.0 && !self.downsample_outline && !self.feather && matches!(kind, raster::Kind::Grayscale) {
+                let leaf_y = self.leaf_cur()[5];
+                // Add the retained frame phase before snapping each leaf's origin. Snapping the
+                // terms separately can move a nested leaf by one quarter pixel.
+                let quarter = |y: f32| ((y * 4.0 + 0.5).floor() * 0.25) as f64;
+                let dy = quarter(leaf_y + phase_y) - quarter(leaf_y);
+                let shifted: Vec<_> = contours.iter().map(|(pts, on)|
+                    (pts.iter().map(|p| [p[0], p[1] + dy]).collect(), on.clone())).collect();
+                return raster::coverage_colr(&shifted, mode, kind, nudge);
+            }
+        }
+        if self.downsample_outline && !self.feather && matches!(kind, raster::Kind::Grayscale) {
+            let y = self.leaf_run_matrix()[5] as f64;
+            // An exactly integral leaf origin keeps the cached mask on that row and swaps the
+            // checkerboard's first cell. Fractional origins use the half-pixel leaf frame.
+            let on_integer_row = y.fract() == 0.0;
+            let dy = if on_integer_row { 0.0 } else { (y * 2.0).round() * 0.5 - y + 0.25 };
+            let shifted: Vec<_> = contours.iter().map(|(pts, on)| {
+                (pts.iter().map(|p| [p[0] - 0.25, p[1] + dy]).collect(), on.clone())
+            }).collect();
+            let os = raster::glyph_os_boxes(&shifted, &[(0..shifted.len(), mode)], 4, 4, false);
+            let flip = os[0].is_some_and(|b| ((b[0] >> 1) + ((b[3] + 1) >> 1)) & 1 != 0);
+            return raster::coverage_downsampled(&shifted, &[(0..shifted.len(), mode)], &[true ^ flip ^ on_integer_row], false, false);
+        }
+        let m = self.leaf_run_matrix();
+        let upem = self.font.metrics(Size::unscaled(), LocationRef::default()).units_per_em as f32;
+        let em = (m[0] * m[0] + m[1] * m[1]).sqrt() * upem;
+        // Tiny upright leaves use a horizontal mask; its row follows the rounded glyph origin in the paint frame.
+        if matches!(kind, raster::Kind::Grayscale) && em < 0.5
+            && ((m[2] * m[2] + m[3] * m[3]).sqrt() * upem - em).abs() < 1.0 / 65536.0
+            && (m[1] * upem).abs() < 1.0 / 65536.0 && (m[2] * upem).abs() < 1.0 / 65536.0 {
+            let mut tex = raster::coverage_box(contours, mode, 8, 1, (0, 0), false);
+            let frame_y = self.bitmap_origin()[1].round() as i32;
+            let top = (m[5] - frame_y as f32).round() as i32 - 1 + frame_y;
+            if tex.top < top {
+                let d = top - tex.top;
+                tex.top += d;
+                tex.bottom += d;
+            }
+            return tex;
+        }
         // Above the run's large-image threshold, a scanned leaf uses the 2× checkerboard
         // cache when both DPI axes reach 172.8. Below that DPI it keeps the 4× scan.
         if self.feather && self.downsample_dpi && matches!(kind, raster::Kind::Grayscale) {
+            // The outline already sits on a quarter-pixel origin. The cached 2× mask is placed
+            // on a half-pixel origin, so move only by the difference between those two grids.
+            // Its checkerboard reverses on a bottom-up odd-height mask whose own-box parity is odd.
+            let origin = self.leaf_run_matrix();
+            let dx = ((origin[4] as f64 * 2.0).round() * 0.5)
+                - ((origin[4] as f64 * 4.0).round() * 0.25);
+            let dy = ((origin[5] as f64 * 2.0).round() * 0.5)
+                - ((origin[5] as f64 * 4.0).round() * 0.25);
             let shifted: Vec<_> = contours.iter().map(|(pts, on)| {
-                (pts.iter().map(|p| [p[0] + 0.25, p[1] - 0.25]).collect(), on.clone())
+                (pts.iter().map(|p| [p[0] + dx, p[1] + dy]).collect(), on.clone())
             }).collect();
-            raster::coverage_downsampled(&shifted, &[(0..shifted.len(), mode)], &[true], false, false)
+            let os = raster::glyph_os_boxes(&shifted, &[(0..shifted.len(), mode)], 4, 4, false);
+            let flip = os[0].is_some_and(|b| (((b[3] + 1) >> 1) - (b[1] >> 1)) & 1 != 0
+                && ((b[0] >> 1) + ((b[3] + 1) >> 1)) & 1 != 0);
+            raster::coverage_downsampled(&shifted, &[(0..shifted.len(), mode)], &[true ^ flip], false, false)
         } else {
             raster::coverage_colr(contours, mode, kind, nudge)
         }
@@ -2082,10 +2186,15 @@ impl Painter<'_> {
                 // within one fixed unit keeps the tie; farther neighbours keep phase zero.
                 let on_eighth = ((m[4] * 8.0).round() * 0.125 - m[4]).abs() <= 1.0 / 65536.0;
                 let contours = self.unhinted_leaf(gid);
+                // At small rotated scales, a prepless symmetric leaf retains plain dropout
+                // at acute tips. The scanner changes mode when the largest transformed
+                // matrix component rounds to 33 device pixels.
+                let axis_ppem = run_m.iter().map(|v| v.abs()).fold(0.0_f32, f32::max) * upem as f32;
+                let drop = if self.prepless_dropout() && axis_ppem < 32.5 { 0 } else { unhinted_drop };
                 let tex = if self.tie_phase_x.is_some() && on_eighth && x_eighth > x_quarter {
-                    raster::coverage_colr_phase(&contours, unhinted_drop, kind, nudge)
+                    raster::coverage_colr_phase(&contours, drop, kind, nudge)
                 } else {
-                    self.scan_colr_leaf(&contours, unhinted_drop, kind, nudge)
+                    self.scan_colr_leaf(&contours, drop, kind, nudge)
                 };
                 return (tex, None);
             }
@@ -2371,8 +2480,9 @@ impl Painter<'_> {
         Some((out, raster::dropout_mode(enabled, scan_type)))
     }
 
-    /// A grid-fit leaf of a face with no `prep` program, in a symmetric mode, whose x axis the run's matrix tilts, scans with
-    /// dropout control on, plain (mode 0), where the font sets none (VM leaf fills, a test font's box leaf in paint-only runs:
+    /// A symmetric leaf scan of a face with no `prep` program can use plain dropout (mode 0) when its
+    /// transform tilts the x axis. Small unhinted fully rotated leaves recover their acute tips;
+    /// earlier box-leaf controls show the same selection:
     /// r48 48091 under a -0.63 y-shear in mode 0, its corner's dropped span recovered; r48 48146 under a 0.44 x-shear, the
     /// baseline level, in mode 2; in a GDI mode it stays off, the suite's turned-gdi-whole-pixel runs of the same font).
     fn prepless_dropout(&self) -> bool {
@@ -2582,7 +2692,15 @@ impl Painter<'_> {
         // The leaf atlas tile sits on the whole pixel at or below the ink-bounds min less its 2 px border (VM DDI of r43
         // 43581's two 'D's: the second glyph's 0.25 px leaf offset puts its ink min at 65.70, its tile at 63, where rounding
         // gave 64 and the gradient plane's constant took the pixel the other way).
-        let tile = ink_min.unwrap_or([cov.left as f32, cov.top as f32]).map(|v| (v - 2.0).floor());
+        // A cached outline leaf fits its brush in its own image frame. The frame starts at the
+        // geometric bound; the first covered pixel can lie one pixel farther in.
+        let own_ink = if ink_min.is_none() && self.leaf_outline() && self.replay_em.is_none() {
+            self.outline_polys(gid).and_then(|polys| {
+                let lo = polys.iter().flatten().fold([f32::INFINITY; 2], |a, p| [a[0].min(p[0]), a[1].min(p[1])]);
+                lo.iter().all(|v| v.is_finite()).then_some(lo)
+            })
+        } else { None };
+        let tile = ink_min.or(own_ink).unwrap_or([cov.left as f32, cov.top as f32]).map(|v| (v - 2.0).floor());
         // The gradient maps through the paint transform native builds in f32, as every other leaf brush does ([`Self::brush`]):
         // its leaf offset is the f32 sub-pixel remainder, 0.2500019 where the absolute mapping had 0.25 (VM DDI of r43
         // 43581's second 'D': the conical plane's constant two ulps apart, a pixel at a ramp tie).
@@ -2663,7 +2781,10 @@ impl Painter<'_> {
         // or its composite's atlas cell (VM DDI of r50 51679's sweep 'E' at 132 dpi: the fill's plane -8.715687e-6 from
         // the paint bitmap's origin, fit there; the fit at the buffer's origin moved seven pixels a level).
         let framed = if self.replay_em.is_none() { self.leaf_frame() } else { None };
-        let fit = trunc.then(|| {
+        // A replayed outline receives its sweep coordinate from the existing paint plane. Fitting it
+        // again moves a sample across a ramp boundary. Feather leaves and direct outline fills form
+        // their own unit-triangle plane here.
+        let fit = (self.feather_leaf() || (self.leaf_outline() && self.replay_em.is_none())).then(|| {
             if let Some((o, _)) = framed {
                 if let Some(w) = self.em_world(o, brush_em) {
                     return (crate::warp::plane::warp_fit_affine(&sweep_mapping_raw(center, &w, extend)), o);
@@ -2707,12 +2828,15 @@ impl ColorPainter for Painter<'_> {
     // Transform and intersect the box here, then apply its coverage when the frame pops.
     fn push_clip_box(&mut self, clip_box: BoundingBox<f32>) {
         let m = self.cur();
-        let corners = [
+        let mut corners = [
             apply(&m, clip_box.x_min, clip_box.y_min),
             apply(&m, clip_box.x_max, clip_box.y_min),
             apply(&m, clip_box.x_max, clip_box.y_max),
             apply(&m, clip_box.x_min, clip_box.y_max),
         ];
+        if self.replay_phase_y != 0.0 && self.replay_em.is_some() {
+            for p in &mut corners { p[1] += self.replay_phase_y; }
+        }
         let (mut l, mut t, mut r, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         for p in corners {
             l = l.min(p[0]);
@@ -3014,6 +3138,22 @@ impl ColorPainter for Painter<'_> {
                 let cut = [span[0] - lo[0], span[1] - lo[1], span[2] - lo[0], span[3] - lo[1]];
                 self.cell = next_cell.map(|b| [b[0].floor().max(cut[0].floor()), b[1].floor().max(cut[1].floor()), b[2].ceil().min(cut[2].ceil()), b[3].ceil().min(cut[3].ceil())])
                     .filter(|c| c[0] < c[2] && c[1] < c[3] && atlas_cell_fits(c));
+                // Crop against the target preimage's top edge where it meets the group's cell. A shallow
+                // opposite shear also carries the group's upper bound into that edge's X coordinate.
+                // The filter footprint extends the cell edge by one pixel and the eighth-pixel mesh grid;
+                // the opposite shear projects the upper bound from the cell's two-pixel atlas margin.
+                if let (Some(c), Some(bounds)) = (self.cell.as_mut().filter(|_| r[3] > 1.0 && ri[0] > 0.0 && ri[2] >= -0.125), next_cell) {
+                    let p = apply(&ri, -raw[0], -raw[1]);
+                    let x = if ri[1] >= 0.0 {
+                        c[0] + lo[0] - 1.125 + if ri[2] < 0.0 { r[2] * bounds[1] - 2.0 } else { 0.0 }
+                    } else {
+                        c[2] + lo[0] + 1.125
+                    };
+                    if (p[0]..=p[0] + ri[0] * self.target.desc.width as f32).contains(&x) {
+                        let edge_y = p[1] + (x - p[0]) * (ri[1] / ri[0]);
+                        c[1] = c[1].max(edge_y.floor() - lo[1]);
+                    }
+                }
                 self.vp_origins = self.pd_origins(next_cell, [cut[0].floor(), cut[1].floor()], [1.0, 1.0]);
                 // The leaves then take the path their size in this buffer calls for, not their device size: a group
                 // under [2.64, 0.97] at em 60 is drawn at 60 px and scanned, though the run reaches 158 px on the
@@ -3415,9 +3555,9 @@ mod tests {
         let mut target = crate::bitmap_target(48, 48, 96.0);
         let m = [0.0, 1.7940673828125 / 2048.0, -127.058349609375 / 2048.0, 0.0, 95.12593841552734, 9.556124687194824];
         let mut painter = Painter {
-            target: &mut target, font: &font, colors: &[], fg: [0.0, 0.0, 0.0, 1.0],
+            target: &mut target, paint_viewport: None, font: &font, colors: &[], fg: [0.0, 0.0, 0.0, 1.0],
             stack: vec![m], frames: Vec::new(), aa: Aa::PerPrimitive, unsupported: false,
-            coords: &[], coords_fixed: &[], tie_phase_x: None, feather: false, run_feather: None, clip: Vec::new(), hints: RefCell::new(HashMap::new()), leaf_idx: 0, pending_linear: None, bold: false, symmetric: true, shear: 0.0, oblique: 0.0, origin_dev: [0.0; 2], raw_origin_dev: [0.0; 2], paint_origin: [0.0; 2], replay_em: None, em_base: None, em_ops: Vec::new(), pending_em: None, pending_brush_em: None, pending_radial: None, regroup: false, turn: None, downsample_dpi: false, canvas: None, cell: None, next_cell: None, next_src: None, next_pd: false, vp_origins: None, outline_box: None, leaf_limit: None,
+            coords: &[], coords_fixed: &[], tie_phase_x: None, feather: false, run_feather: None, clip: Vec::new(), hints: RefCell::new(HashMap::new()), leaf_idx: 0, pending_linear: None, bold: false, symmetric: true, shear: 0.0, oblique: 0.0, origin_dev: [0.0; 2], raw_origin_dev: [0.0; 2], paint_origin: [0.0; 2], replay_em: None, replay_phase_y: 0.0, em_base: None, em_ops: Vec::new(), pending_em: None, pending_brush_em: None, pending_radial: None, regroup: false, turn: None, downsample_dpi: false, downsample_outline: false, canvas: None, cell: None, next_cell: None, next_src: None, next_pd: false, vp_origins: None, outline_box: None, leaf_limit: None,
         };
         assert!(painter.leaf_outline());
         let glyph = GlyphId::new(18372);
@@ -3451,9 +3591,9 @@ mod tests {
         let mut target = crate::bitmap_target(36, 36, 96.0);
         let m = [6.0 / 2048.0, 0.0, 0.0, -6.0 / 2048.0, 4.0, 8.0];
         let mut painter = Painter {
-            target: &mut target, font: &font, colors: &[], fg: [0.0, 0.0, 0.0, 1.0],
+            target: &mut target, paint_viewport: None, font: &font, colors: &[], fg: [0.0, 0.0, 0.0, 1.0],
             stack: vec![m], frames: Vec::new(), aa: Aa::PerPrimitive, unsupported: false,
-            coords: &[], coords_fixed: &[], tie_phase_x: None, feather: false, run_feather: None, clip: Vec::new(), hints: RefCell::new(HashMap::new()), leaf_idx: 0, pending_linear: None, bold: false, symmetric: true, shear: 0.0, oblique: 0.0, origin_dev: [0.0; 2], raw_origin_dev: [0.0; 2], paint_origin: [0.0; 2], replay_em: None, em_base: None, em_ops: Vec::new(), pending_em: None, pending_brush_em: None, pending_radial: None, regroup: false, turn: None, downsample_dpi: false, canvas: None, cell: None, next_cell: None, next_src: None, next_pd: false, vp_origins: None, outline_box: None, leaf_limit: None,
+            coords: &[], coords_fixed: &[], tie_phase_x: None, feather: false, run_feather: None, clip: Vec::new(), hints: RefCell::new(HashMap::new()), leaf_idx: 0, pending_linear: None, bold: false, symmetric: true, shear: 0.0, oblique: 0.0, origin_dev: [0.0; 2], raw_origin_dev: [0.0; 2], paint_origin: [0.0; 2], replay_em: None, replay_phase_y: 0.0, em_base: None, em_ops: Vec::new(), pending_em: None, pending_brush_em: None, pending_radial: None, regroup: false, turn: None, downsample_dpi: false, downsample_outline: false, canvas: None, cell: None, next_cell: None, next_src: None, next_pd: false, vp_origins: None, outline_box: None, leaf_limit: None,
         };
         let gray = [186.0 / 255.0, 182.0 / 255.0, 194.0 / 255.0, 1.0];
         let stops = [(2133.0 / 16384.0, gray), (4523.0 / 16384.0, [1.0; 4]),
@@ -3495,11 +3635,11 @@ mod tests {
         let font = FontRef::new(&bytes).unwrap();
         let mut target = crate::bitmap_target(48, 48, 96.0);
         let painter = Painter {
-            target: &mut target, font: &font, colors: &[], fg: [0.0, 0.0, 0.0, 1.0],
+            target: &mut target, paint_viewport: None, font: &font, colors: &[], fg: [0.0, 0.0, 0.0, 1.0],
             stack: vec![[11.9520263671875 / 2048.0, -3.202880859375 / 2048.0,
                 -3.202880859375 / 2048.0, -11.9520263671875 / 2048.0, 5.600680351257324, 17.190303802490234]],
             frames: Vec::new(), aa: Aa::PerPrimitive, unsupported: false,
-            coords: &[], coords_fixed: &[], tie_phase_x: None, feather: false, run_feather: None, clip: Vec::new(), hints: RefCell::new(HashMap::new()), leaf_idx: 0, pending_linear: None, bold: false, symmetric: true, shear: 0.0, oblique: 0.0, origin_dev: [0.0; 2], raw_origin_dev: [0.0; 2], paint_origin: [0.0; 2], replay_em: None, em_base: None, em_ops: Vec::new(), pending_em: None, pending_brush_em: None, pending_radial: None, regroup: false, turn: None, downsample_dpi: false, canvas: None, cell: None, next_cell: None, next_src: None, next_pd: false, vp_origins: None, outline_box: None, leaf_limit: None,
+            coords: &[], coords_fixed: &[], tie_phase_x: None, feather: false, run_feather: None, clip: Vec::new(), hints: RefCell::new(HashMap::new()), leaf_idx: 0, pending_linear: None, bold: false, symmetric: true, shear: 0.0, oblique: 0.0, origin_dev: [0.0; 2], raw_origin_dev: [0.0; 2], paint_origin: [0.0; 2], replay_em: None, replay_phase_y: 0.0, em_base: None, em_ops: Vec::new(), pending_em: None, pending_brush_em: None, pending_radial: None, regroup: false, turn: None, downsample_dpi: false, downsample_outline: false, canvas: None, cell: None, next_cell: None, next_src: None, next_pd: false, vp_origins: None, outline_box: None, leaf_limit: None,
         };
         let contours = painter.unhinted_leaf(GlyphId::new(4070));
         // Native emoji-326 leaf 0, mth_IntelMul output before 4× overscale and device placement.
@@ -3530,10 +3670,10 @@ mod tests {
         let font = FontRef::new(&bytes).unwrap();
         let mut target = crate::bitmap_target(48, 48, 96.0);
         let mut painter = Painter {
-            target: &mut target, font: &font, colors: &[], fg: [0.0, 0.0, 0.0, 1.0],
+            target: &mut target, paint_viewport: None, font: &font, colors: &[], fg: [0.0, 0.0, 0.0, 1.0],
             stack: vec![[24.75 / 2048.0, 0.0, 0.0, -24.75 / 2048.0, 4.0, 28.0]],
             frames: Vec::new(), aa: Aa::PerPrimitive, unsupported: false,
-            coords: &[], coords_fixed: &[], tie_phase_x: None, feather: false, run_feather: None, clip: Vec::new(), hints: RefCell::new(HashMap::new()), leaf_idx: 0, pending_linear: None, bold: false, symmetric: true, shear: 0.0, oblique: 0.0, origin_dev: [0.0; 2], raw_origin_dev: [0.0; 2], paint_origin: [0.0; 2], replay_em: None, em_base: None, em_ops: Vec::new(), pending_em: None, pending_brush_em: None, pending_radial: None, regroup: false, turn: None, downsample_dpi: false, canvas: None, cell: None, next_cell: None, next_src: None, next_pd: false, vp_origins: None, outline_box: None, leaf_limit: None,
+            coords: &[], coords_fixed: &[], tie_phase_x: None, feather: false, run_feather: None, clip: Vec::new(), hints: RefCell::new(HashMap::new()), leaf_idx: 0, pending_linear: None, bold: false, symmetric: true, shear: 0.0, oblique: 0.0, origin_dev: [0.0; 2], raw_origin_dev: [0.0; 2], paint_origin: [0.0; 2], replay_em: None, replay_phase_y: 0.0, em_base: None, em_ops: Vec::new(), pending_em: None, pending_brush_em: None, pending_radial: None, regroup: false, turn: None, downsample_dpi: false, downsample_outline: false, canvas: None, cell: None, next_cell: None, next_src: None, next_pd: false, vp_origins: None, outline_box: None, leaf_limit: None,
         };
         let glyph = GlyphId::new(4070);
         let first = painter.hinted_leaf(glyph).unwrap();

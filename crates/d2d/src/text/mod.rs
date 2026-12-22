@@ -303,6 +303,8 @@ pub struct RenderingParams {
     pub clip_px: Option<[i32; 4]>,
     /// `DrawPaintGlyphRun`: only the run's colour glyphs draw, and no monochrome base run lies under them.
     pub paint_only: bool,
+    /// Text rectangle origin retained by a layout draw for colour replay.
+    pub layout_origin: Option<[f32; 2]>,
 }
 
 impl Default for RenderingParams {
@@ -324,6 +326,7 @@ impl Default for RenderingParams {
             raster_clip: None,
             clip_px: None,
             paint_only: false,
+            layout_origin: None,
         }
     }
 }
@@ -1552,7 +1555,7 @@ fn cache_groups(run: &GlyphRun, font: &FontRef, fg: &TextFg, params: &RenderingP
     }
     let boxes = boxes();
     let opaque = matches!(fg, TextFg::Solid(c) if c[3] == 1.0);
-    let ranges = if opaque && n == run.glyphs.len() { merge_ranges(font, run) } else { vec![0..n] };
+    let ranges = if opaque && n == run.glyphs.len() && run.simulations & SIM_SIDEWAYS_OBLIQUE == 0 { merge_ranges(font, run) } else { vec![0..n] };
     let mut groups = Vec::new();
     let mut next = 0;
     for r in ranges {
@@ -2421,16 +2424,21 @@ fn fill_outline(target: &mut PixelBuffer, dt: &[f64; 6], run: &GlyphRun, font: &
             crate::brush::fill_geometry_cov(target, figs, true, aa, quad.as_ref().or(texels.as_ref()).unwrap_or(b), blend, aliased, true, raster_clip, true, frame)
         }
     };
-    // The outline GetGlyphRunOutline returns, hinted at ppem = upem ([`outline_hinter`]); each glyph's points are
-    // read once though its outline is drawn twice (the run's figures, then the cached realization).
+    // Cached outlines normally use unscaled hinted points. An active variable composite retains its
+    // component controls so an implied on-curve midpoint can keep a half font unit through the cache snap.
     let hinter = outline_hinter(font, run.coords);
+    let outline_coords = variations::run_fixed(run.coords, run.coords_fixed);
+    let varied = run.coords.iter().any(|c| c.to_f32() != 0.0);
     let points: std::cell::RefCell<std::collections::HashMap<u16, Option<outline_embold::RawGlyph>>> = Default::default();
     // `side`: the cached geometry of an upright glyph under the sideways oblique, slanted as the scaler slants it.
     let side_k = crate::geometry::realization::sideways_k().filter(|&k| k != 0.0);
     let draw = |id: u16, scale: f32, pen: [f32; 2], side: bool| {
         let mut figures: Vec<Figure> = Vec::new();
         let gid = GlyphId::new(id as u32);
-        let pts = points.borrow_mut().entry(id).or_insert_with(|| hinter.as_ref().and_then(|h| raster::outline_points_fu(h, gid))).clone();
+        let pts = points.borrow_mut().entry(id).or_insert_with(|| {
+            (if varied { raster::outline_composite_points_fu(font, gid, run.coords, &outline_coords) } else { None })
+                .or_else(|| hinter.as_ref().and_then(|h| raster::outline_points_fu(h, gid)))
+        }).clone();
         let mut builder = OutlineBuilder { figures: &mut figures, scale, pen, cur: None, last: pen };
         // The simulations apply to that outline (r25 30767): a bold one emboldens it in design space, an oblique
         // one then slants it.
@@ -3028,10 +3036,11 @@ impl crate::context::DeviceContext {
             return true;
         }
         let dt = self.device_transform();
+        let world = self.get_transform();
         let aa = self.text_aa_for_draw();
         let color = brush_rgba(brush);
         match &mut self.target {
-            Some(t) => color::render_color_glyph_run(t, &dt, run, TextFg::Solid(color), palette, aa, params, mono),
+            Some(t) => color::render_color_glyph_run(t, &dt, run, TextFg::Solid(color), palette, aa, params, mono, Some(world)),
             None => true,
         }
     }
@@ -3062,9 +3071,10 @@ impl crate::context::DeviceContext {
         let grad_rr = self.realize_brush_for_draw(brush);
         let brush = grad_rr.as_ref().unwrap_or(brush);
         let dt = self.device_transform();
+        let world = self.get_transform();
         let aa = self.text_aa_for_draw();
         match &mut self.target {
-            Some(t) => color::render_color_glyph_run(t, &dt, run, TextFg::Brush(&brush.brush), palette, aa, params, mono),
+            Some(t) => color::render_color_glyph_run(t, &dt, run, TextFg::Brush(&brush.brush), palette, aa, params, mono, Some(world)),
             None => true,
         }
     }
@@ -3327,6 +3337,7 @@ fn laid_out_em(base: f32, len: usize, formats: &[FormatFace]) -> f32 {
         coords_fixed: &[skrifa::raw::types::Fixed],
     ) -> bool {
         let mut ok = true;
+        let params = &RenderingParams { layout_origin: Some(origin), ..*params };
         // An app's inline objects are not drawn (DrawInlineObject is the app's callback); a trimming sign is.
         for r in draw_runs(lay, faces) {
             let r = &*r;
@@ -3693,7 +3704,12 @@ fn laid_out_em(base: f32, len: usize, formats: &[FormatFace]) -> f32 {
                         // y-flipped one (VM trace of d2d1's glyph origins: Yu Gothic UI oblique upright at em 14.6 and 120 DPI, テ, キ,
                         // ス and ト centred on 13, 13, 14 and 12 px under an x mirror and a half turn, the scaler's measures, and on
                         // 14, 14, 14 and 12 px under the identity and a y flip; pr163 11, pr167).
-                        let du = if let (Some(m), true) = (measured, (sheared || (oblique && w[0] < 0.0)) && gr.simulations & 1 == 0) {
+                        // Under a mixed transform the sideways advance is measured from its
+                        // design width before the GDI layout grid rounds it. The same width
+                        // centres both directions of a column.
+                        let du = if generic(&dt) && gr.simulations & 1 == 0 {
+                            adv_du as i32
+                        } else if let (Some(m), true) = (measured, (sheared || (oblique && w[0] < 0.0)) && gr.simulations & 1 == 0) {
                             m.1
                         } else if generic(&dt) && gr.simulations & 1 != 0 {
                             // A fully mixed transform centres the simulated-bold glyph on its widened
@@ -3777,7 +3793,9 @@ fn laid_out_em(base: f32, len: usize, formats: &[FormatFace]) -> f32 {
                         // A right-to-left glyph ends its own advance at the pen, the vertical advance of the same metrics
                         // (dwrite reading: the glyph origins of a right-to-left sideways run), the design one under a
                         // generic matrix (r43 43298: Malgun Gothic's full stop in a bottom-to-top GDI column under a turn).
-                        let own = match vmtx.as_ref().and_then(|v| v.advance(gid)) {
+                        // A bottom-to-top glyph ends at its design vertical advance under a
+                        // mixed transform, including faces that synthesize that advance.
+                        let own = match metric_du {
                             Some(a) if generic(&self.device_transform()) => {
                                 (a as f32 + if gr.simulations & 1 != 0 && gm.bounds(gid).is_some() { bold_du } else { 0.0 }) * scale
                             }
@@ -4054,6 +4072,7 @@ fn laid_out_em(base: f32, len: usize, formats: &[FormatFace]) -> f32 {
         let unplaced = brush;
         let brush = placed.as_ref().unwrap_or(brush);
         let mut ok = true;
+        let params = &RenderingParams { layout_origin: Some(origin), ..*params };
         for r in draw_runs(lay, faces) {
             let r = &*r;
             if r.glyphs.is_empty() {

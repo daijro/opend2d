@@ -314,6 +314,9 @@ pub(crate) fn coverage_colr_phase(contours: &[(Vec<[f64; 2]>, Vec<bool>)], mode:
 }
 
 fn coverage_colr_impl(contours: &[(Vec<[f64; 2]>, Vec<bool>)], mode: u16, kind: Kind, nudge: bool, phase: bool) -> AlphaTexture {
+    // A colour leaf's grayscale cache searches horizontal dropouts from the right edge.
+    // When adjacent thin spans compete, the first recovered bit suppresses the next.
+    let _reverse = ReverseHdrop::set(matches!(kind, Kind::Grayscale));
     // D2D_LEAFCONTOURS: dump the (device-space, post-hint+embold) leaf outline for the outline-vs-scan
     // split (30066); pair with D2D_LEAFLIST by call order. Inert without the env var.
     if std::env::var_os("D2D_LEAFCONTOURS").is_some() {
@@ -789,6 +792,17 @@ impl Drop for Cull {
 thread_local! {
     /// Whether the run being drawn takes native's 45-degree shift of its hinted outline ([`Hint45`]).
     static HINT45: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REVERSE_HDROP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ReverseHdrop(bool);
+
+impl ReverseHdrop {
+    fn set(on: bool) -> Self { ReverseHdrop(REVERSE_HDROP.with(|c| c.replace(on))) }
+}
+
+impl Drop for ReverseHdrop {
+    fn drop(&mut self) { REVERSE_HDROP.with(|c| c.set(self.0)); }
 }
 
 /// While alive, a grid-fitted run whose matrix takes native's 45-degree trick ([`max45_nudge`]) scans its hinted outline
@@ -1394,6 +1408,63 @@ pub fn outline_glyf_points_fu(font: &FontRef, gid: GlyphId, coords: &[skrifa::ra
     let Glyph::Simple(s) = font.loca(None).ok()?.get_glyf(gid, &font.glyf().ok()?).ok()?? else { return None };
     let pts = super::variations::outline_points_fu(font, gid, coords, &s)?;
     Some((pts.iter().map(|p| [p[0] as f64, p[1] as f64]).collect(), s.points().map(|p| p.on_curve).collect(), s.end_pts_of_contours().iter().map(|e| e.get() as usize).collect()))
+}
+
+/// Assemble an offset-anchored composite from its instanced control points. Keeping the off-curve
+/// points separate lets the outline pen retain half-unit implied midpoints when it emits curves.
+pub fn outline_composite_points_fu(
+    font: &FontRef,
+    gid: GlyphId,
+    coords: &[skrifa::raw::types::F2Dot14],
+    fixed: &[skrifa::raw::types::Fixed],
+) -> Option<super::outline_embold::RawGlyph> {
+    let gf = font.glyf().ok()?;
+    let lc = font.loca(None).ok()?;
+    let Glyph::Composite(_) = lc.get_glyf(gid, &gf).ok()?? else { return None };
+    fn assemble(
+        font: &FontRef,
+        gf: &Glyf,
+        lc: &Loca,
+        gid: GlyphId,
+        coords: &[skrifa::raw::types::F2Dot14],
+        fixed: &[skrifa::raw::types::Fixed],
+        depth: u8,
+    ) -> Option<super::outline_embold::RawGlyph> {
+        if depth > 8 { return None; }
+        match lc.get_glyf(gid, gf).ok()?? {
+            Glyph::Simple(s) => {
+                let pts = super::variations::outline_points_fu(font, gid, fixed, &s)
+                    .map(|v| v.into_iter().map(|p| [p[0] as f64, p[1] as f64]).collect())
+                    .unwrap_or_else(|| s.points().map(|p| [p.x as f64, p.y as f64]).collect());
+                Some((pts, s.points().map(|p| p.on_curve).collect(), s.end_pts_of_contours().iter().map(|e| e.get() as usize).collect()))
+            }
+            Glyph::Composite(c) => {
+                let components: Vec<_> = c.components().collect();
+                let deltas = super::variations::instanced_composite_deltas_fu(font, gid, coords, components.len() + 4);
+                let (mut pts, mut on, mut ends) = (Vec::new(), Vec::new(), Vec::new());
+                for (i, comp) in components.iter().enumerate() {
+                    let (x, y) = match comp.anchor {
+                        Anchor::Offset { x, y } => (x as f64, y as f64),
+                        Anchor::Point { .. } => return None,
+                    };
+                    let t = &comp.transform;
+                    let [xx, yx, xy, yy] = [t.xx, t.yx, t.xy, t.yy].map(|v| v.to_f32() as f64);
+                    let [vx, vy] = deltas.as_ref().map_or([0, 0], |d| d[i]);
+                    let (x, y) = (x + vx as f64, y + vy as f64);
+                    let (dx, dy) = if comp.flags.contains(CompositeGlyphFlags::SCALED_COMPONENT_OFFSET) {
+                        (x * xx + y * xy, x * yx + y * yy)
+                    } else { (x, y) };
+                    let (cp, con, cends) = assemble(font, gf, lc, GlyphId::from(comp.glyph), coords, fixed, depth + 1)?;
+                    let base = pts.len();
+                    pts.extend(cp.into_iter().map(|p| [p[0] * xx + p[1] * xy + dx, p[0] * yx + p[1] * yy + dy]));
+                    on.extend(con);
+                    ends.extend(cends.into_iter().map(|e| e + base));
+                }
+                Some((pts, on, ends))
+            }
+        }
+    }
+    assemble(font, &gf, &lc, gid, coords, fixed, 0)
 }
 
 /// A glyph as GetGlyphRunOutline returns it: hinted by its glyph program at ppem = upem (one pixel per design unit),
@@ -2938,6 +3009,7 @@ impl Dropout<'_> {
                 hits.push((c, row, on, off));
             }
         }
+        if REVERSE_HDROP.with(|c| c.get()) { hits.reverse(); }
         for (c, r, on, off) in hits {
             if self.smart
                 && (self.hc(c, r + 1) + self.vc(c - 1, r + 1) + self.vc(c, r + 1) < 2

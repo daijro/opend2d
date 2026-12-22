@@ -342,7 +342,7 @@ impl NearestBlit {
 
 // System32 WARP samplerprobe traces: DrawImage's direct kernels use a soft border and unit-triangle fit.
 #[allow(clippy::too_many_arguments)]
-fn bitmap_image_axis(bitmap: &Bitmap, matrix: [f32; 6], interpolation: u32, float_target: bool, plus: bool, over: bool, copy_prim: bool, texmap: [f32; 6], tex: [u32; 2]) -> impl Fn(f32, f32) -> [f32; 4] + '_ {
+fn bitmap_image_axis(bitmap: &Bitmap, matrix: [f32; 6], interpolation: u32, float_target: bool, plus: bool, over: bool, copy_prim: bool, texmap: [f32; 6], tex: [u32; 2], quad: [u32; 2], hq_frame: bool) -> impl Fn(f32, f32) -> [f32; 4] + '_ {
     let dims = [bitmap.width as f32, bitmap.height as f32];
     let scale = [matrix[0], matrix[3]];
     let offset = [matrix[4], matrix[5]];
@@ -394,13 +394,22 @@ fn bitmap_image_axis(bitmap: &Bitmap, matrix: [f32; 6], interpolation: u32, floa
         let start = m0 * (rect[c] + 0.5) + m4;
         (((start * 65536.0) as i32).wrapping_add(0x80 - 0x8000), (m0 * 65536.0) as i32)
     });
-    // LINEAR and CUBIC sample the fitted VS texcoord rows, CUBIC's phase `u·n`: at dpi 120 the factored
-    // v row lands one ulp past a texel centre, where the device inverse lands on it (cubq-dpi120,
-    // dimg-sc-*-i2-d120f).
+    // LINEAR and CUBIC sample fitted texture-coordinate rows. An HQ effect frame with an exact
+    // device-pixel fold fits its varying over its own quad; its cubic phase retains the unfitted
+    // row. At a 64-pixel quad the X slope loses one ULP while the phase stays unchanged (r47
+    // 47373). A nonunit fold passes through another vertex transform (r47 47940 at 120 DPI).
     // A CUBIC draw into an intermediate of its own sets its planes up in that intermediate's pixels ([`CUBIC_LOCAL`]).
     let local = CUBIC_LOCAL.with(|c| c.get()).filter(|_| interpolation == 2).unwrap_or([0.0; 2]);
     let t = texmap;
-    let fit = crate::warp::plane::warp_fit_affine(&[t[0], t[1], t[2], t[3], (t[0] * local[0] + t[2] * local[1]) + t[4], (t[1] * local[0] + t[3] * local[1]) + t[5]]);
+    let row = [t[0], t[1], t[2], t[3], (t[0] * local[0] + t[2] * local[1]) + t[4], (t[1] * local[0] + t[3] * local[1]) + t[5]];
+    let fit = if interpolation == 2 && !highp && !float_target && hq_frame {
+        let (w, h) = (quad[0] as f32, quad[1] as f32);
+        let (sx, sy) = ([0, quad[0] as i64 * 256, quad[0] as i64 * 256], [0, 0, quad[1] as i64 * 256]);
+        let px = [[0.0, 0.0], [w, 0.0], [w, h]];
+        let x = crate::warp::plane::setup_triangle_attr(sx, sy, px.map(|p| (row[0] * p[0] + row[2] * p[1]) + row[4]));
+        let y = crate::warp::plane::setup_triangle_attr(sx, sy, px.map(|p| (row[1] * p[0] + row[3] * p[1]) + row[5]));
+        [x[0], y[0], x[1], y[1], x[2], y[2]]
+    } else { crate::warp::plane::warp_fit_affine(&row) };
     let texd = tex.map(|v| v as f32);
     move |x, y| {
         if x < rect[0] || y < rect[1] || x >= rect[2] || y >= rect[3] { return [0.0; 4]; }
@@ -408,7 +417,8 @@ fn bitmap_image_axis(bitmap: &Bitmap, matrix: [f32; 6], interpolation: u32, floa
             let tex = crate::sampling::Texture { data: &bitmap.premul_bgra, width: bitmap.width, height: bitmap.height };
             let (x, y) = (x - local[0], y - local[1]);
             let u = [fit[0] * x + (fit[2] * y + fit[4]), fit[1] * x + (fit[3] * y + fit[5])];
-            let [b, g, r, a] = tex.sample_hqcubic_in([crate::sampling::Extend::Transparent; 2], u, [u[0] * texd[0], u[1] * texd[1]], texd.map(|v| v as u32));
+            let phase = if hq_frame { [(row[0] * x + (row[2] * y + row[4])) * texd[0], (row[1] * x + (row[3] * y + row[5])) * texd[1]] } else { [u[0] * texd[0], u[1] * texd[1]] };
+            let [b, g, r, a] = tex.sample_hqcubic_in([crate::sampling::Extend::Transparent; 2], u, phase, texd.map(|v| v as u32));
             return [r, g, b, a];
         }
         if !highp && !float_target && interpolation == 0 {
@@ -588,6 +598,8 @@ pub struct DeviceContext {
     pub(crate) rec_open: usize,
     /// Nesting depth of command-list playback ([`Self::replay`]).
     pub(crate) replay_depth: u32,
+    /// Target DPI of the outermost playback, before recorded commands restore their recording DPI.
+    replay_target_dpi: Option<(f32, f32)>,
     /// The tags of the op playing the outermost command list back, while one plays.
     play_tags: Option<(u64, u64)>,
     /// A command list plays back at an infinite placement, which places nothing.
@@ -636,10 +648,12 @@ pub struct DeviceContext {
     pub(crate) effect_atlas: bool,
     /// With [`Self::effect_atlas`]: the atlas texel (0, 0) in the bitmap's texels, where it is not the bitmap's own corner.
     pub(crate) effect_frame: Option<[i32; 2]>,
+    /// A visible multisample effect draw has occupied this batch's intermediate atlas.
+    pub(crate) prior_msl_effect_visible: bool,
     /// With [`Self::effect_atlas`] for a HIGH_QUALITY_CUBIC draw: the output pixel at the bitmap's texel (0, 0).
     pub(crate) effect_origin: Option<[i32; 2]>,
-    /// A HIGH_QUALITY_CUBIC effect DrawImage's placement: its device rect and its slot in the frame atlas.
-    pub(crate) hq_frame: Option<([i32; 4], [i32; 2])>,
+    /// A HIGH_QUALITY_CUBIC effect DrawImage's placement: device rect, frame slot, and source frame origin.
+    pub(crate) hq_frame: Option<([i32; 4], [i32; 2], [i32; 2])>,
     /// A skewed CUBIC DrawImage of a finite output: the need its matrix transform asks of the output (in effect pixels) and
     /// the slot the output's intermediate takes over it ([`crate::effects::plan::apply`]'s request).
     /// A rotated CUBIC (or HIGH_QUALITY_CUBIC) draw of an unbounded output: its need, its cells' slot, and a HIGH_QUALITY_CUBIC
@@ -715,9 +729,11 @@ impl DeviceContext {
             atlas: SlowAtlas::default(),
             crop_fill: false,
             hq_first: Default::default(),
+            replay_target_dpi: None,
             blending: false,
             effect_atlas: false,
             effect_frame: None,
+            prior_msl_effect_visible: false,
             effect_origin: None,
             hq_frame: None,
             skew_cubic: None,
@@ -802,12 +818,17 @@ impl DeviceContext {
         match f {
             Flush::None => {}
             Flush::Target => {
+                self.prior_msl_effect_visible = false;
                 self.atlas.set.borrow_mut().close_plan();
                 self.effect_arena.flush();
             }
             // The DrawImage's own memory is not queued yet, so nothing is freed; the set it packed into closes.
-            Flush::TargetInImage => self.atlas.set.borrow_mut().close_plan(),
+            Flush::TargetInImage => {
+                self.prior_msl_effect_visible = false;
+                self.atlas.set.borrow_mut().close_plan();
+            }
             Flush::Batch => {
+                self.prior_msl_effect_visible = false;
                 self.atlas.set.borrow_mut().retire();
                 self.atlas.set.borrow_mut().clear();
                 self.effect_arena.reset();
@@ -909,6 +930,7 @@ impl DeviceContext {
     pub fn set_target_bitmap(&mut self, buf: PixelBuffer) -> Option<PixelBuffer> {
         self.wipe_if_poisoned();
         self.atlas.set.borrow_mut().close_plan();
+        self.prior_msl_effect_visible = false;
         self.effect_arena.reset();
         self.batch.end();
         self.target_replace(buf)
@@ -919,6 +941,7 @@ impl DeviceContext {
     /// the bitmap, when it stops.
     pub fn record_into(&mut self, list: &CommandList) {
         self.atlas.set.borrow_mut().close_plan();
+        self.prior_msl_effect_visible = false;
         self.effect_arena.reset();
         self.batch.end();
         // Leaving the bitmap target for a list inside a zero-area layer turns that layer's corner pixel live
@@ -944,6 +967,7 @@ impl DeviceContext {
     /// was a nested recording, else the bound bitmap (`SetTarget(bitmap)` after a list).
     pub fn stop_recording(&mut self) {
         self.atlas.set.borrow_mut().close_plan();
+        self.prior_msl_effect_visible = false;
         self.effect_arena.reset();
         // ponytail: the target set again queues its entry (+1) as at BeginDraw; not counted.
         self.batch.end();
@@ -2185,6 +2209,7 @@ impl DeviceContext {
     /// WRONG_STATE. Tags persist across pairs.
     pub fn begin_draw(&mut self) {
         crate::effects::new_batch();
+        self.prior_msl_effect_visible = false;
         self.atlas.set.borrow_mut().close_plan();
         self.effect_arena.reset();
         if self.in_draw {
@@ -2211,6 +2236,7 @@ impl DeviceContext {
     pub fn end_draw(&mut self) -> (HRESULT, u64, u64) {
         self.flush_deferred();
         crate::effects::new_batch();
+        self.prior_msl_effect_visible = false;
         self.atlas.set.borrow_mut().retire();
         self.atlas.set.borrow_mut().clear();
         self.effect_arena.reset();
@@ -2278,6 +2304,7 @@ impl DeviceContext {
     pub fn flush(&mut self) -> (HRESULT, u64, u64) {
         self.flush_deferred();
         crate::effects::new_batch();
+        self.prior_msl_effect_visible = false;
         self.atlas.set.borrow_mut().retire();
         self.atlas.set.borrow_mut().clear();
         self.effect_arena.reset();
@@ -4743,7 +4770,7 @@ impl DeviceContext {
         // 47351's ink: that pixel shader, the matrix bit for bit, the cells at the fill's atlas offset; 26 px to 0), not
         // the atlas row's blit a FillGeometry of the rect takes. So do a CUBIC image brush's (VM DDI of r46 46986's ink under
         // a CUBIC image brush of a Tile: the cubic quad over the ink's bounds, the adjugate in its constants).
-        let call = unit.crop.as_ref().is_some_and(|c| c.interp == 2) || unit.image.as_ref().is_some_and(|d| d.interp == 2);
+        let call = unit.crop.as_ref().is_some_and(|c| matches!(c.interp, 2 | 3)) || unit.image.as_ref().is_some_and(|d| d.interp == 2);
         // An image brush's cubic quad takes the frame atlas's next slot, where its planes are set up (VM DDI of r46 46986's
         // ink: the quad over the ink's 71x120 rect at x 48 of the atlas, after an earlier fill's 48-wide cells; at x 0 alone).
         let slot = unit.image.as_ref().filter(|d| d.interp == 2).and_then(|_| self.atlas_alloc((r[2] - r[0]) as i32, (r[3] - r[1]) as i32));
@@ -5678,7 +5705,21 @@ impl DeviceContext {
                     && cmds.iter().any(|c| matches!(c, RecCmd::PushLayer { layer_options, .. } if layer_options & 1 != 0)) => {
                     let o = slow_play.unwrap_or_default();
                     let o = [(o[0] * sx).round() / sx, (o[1] * sy).round() / sy];
-                    self.replay_with(cmds, rt, dpi, Some((self.inline_play_matrix(o), [0.0; 4])));
+                    // A measured list with an initialized geometric-mask layer uses its content
+                    // corner as the intermediate frame. Image sources have their own frames.
+                    let masked_init = cmds.iter().any(|c| matches!(c, RecCmd::PushLayer { layer_options, mask: Some(_), .. } if layer_options & 1 != 0));
+                    let measured = cmds.iter().all(|c| match c {
+                        RecCmd::Effect { .. } | RecCmd::DrawEffect { .. } | RecCmd::DrawImage { .. }
+                        | RecCmd::DrawImageList { .. } | RecCmd::SpriteBatch { .. } => false,
+                        RecCmd::FillRectBrush { brush, .. } | RecCmd::FillGeomBrush { brush, .. }
+                        | RecCmd::StrokeGeomBrush { brush, .. } | RecCmd::LineBrush { brush, .. } => brush.image.is_none(),
+                        _ => true,
+                    });
+                    if let Some(g) = (masked_init && measured).then(|| self.list_corner(cmds, rt, dpi)).flatten() {
+                        let mut m = self.inline_play_matrix(o);
+                        m[4] -= g[0]; m[5] -= g[1];
+                        self.replay_framed(cmds, rt, dpi, m, [g[0], g[1], tw, th]);
+                    } else { self.replay_with(cmds, rt, dpi, Some((self.inline_play_matrix(o), [0.0; 4]))); }
                 }
                 None => self.replay(cmds, rt, dpi), // replay saves/clears/restores `recording` itself
             }
@@ -6636,7 +6677,10 @@ impl DeviceContext {
     fn replay_with(&mut self, cmds: &[RecCmd], t: [f32; 6], dpi: (f32, f32), dev: Option<([f32; 6], [f32; 4])>) {
         let outer_dev = core::mem::replace(&mut self.replay_dev, dev);
         let outer_rel = self.replay_rel.take();
+        let outer_dpi = self.replay_target_dpi;
+        self.replay_target_dpi = outer_dpi.or(Some(dpi));
         self.replay_level(cmds, t, dpi);
+        self.replay_target_dpi = outer_dpi;
         self.replay_dev = outer_dev;
         self.replay_rel = outer_rel;
         crate::brush::GRAD_ORIGIN.with(|c| c.set([0.0; 2]));
@@ -8081,7 +8125,7 @@ impl DeviceContext {
             let vis = self.reach_rect();
             let copy_prim = self.state.blend == 1 && composite == 10;
             let framed = match (self.effect_atlas, self.effect_origin, self.hq_frame) {
-                (true, Some(bl), Some((quad, slot))) if interpolation == 2 && m[1] == 0.0 && m[2] == 0.0 => Some((bl, quad, slot)),
+                (true, Some(bl), Some((quad, slot, source))) if interpolation == 2 && m[1] == 0.0 && m[2] == 0.0 => Some((bl, quad, slot, source)),
                 _ => None,
             };
             let Some(buf) = ({ self.flush_deferred(); self.target.as_mut() }) else { return };
@@ -8106,7 +8150,10 @@ impl DeviceContext {
             let mut placed_rect: Option<[i32; 4]> = None;
             // The HQ placement of an effect's output is blitted onto the target from its frame-atlas slot
             // ([`bitmap::over_premul_blit_f`]).
-            let mut slot_blit = false;
+            // The cubic placement of an effect's HQ output is stored in the frame
+            // atlas before its byte source-over blit, including an unframed output.
+            let mut slot_blit = self.hq_frame.is_some() && self.effect_atlas && interpolation == 2
+                && !highp && precision <= 1;
             let realized = if placed_filter && axis {
                 let mode = if interpolation == 5 { tfx::Interp::Cubic } else { tfx::Interp::from_mode(interpolation) };
                 let m44 = [matrix[0] as f64, matrix[1] as f64, 0.0, 0.0, matrix[2] as f64, matrix[3] as f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, p[0] as f64, p[1] as f64, 0.0, 1.0];
@@ -8135,17 +8182,23 @@ impl DeviceContext {
                     let value = sample(x, y);
                     if self.buffer_precision == 0 { value } else { crate::effects::quantize_to(precision, value) }
                 })
-            } else if let Some((bl, quad, slot)) = framed.filter(|_| { slot_blit = !crate::float::is_highp(buf.desc.format) && matrix[0] > 0.0 && matrix[3] > 0.0; slot_blit }) {
+            } else if let Some((bl, quad, slot, source)) = framed.filter(|_| { slot_blit = !crate::float::is_highp(buf.desc.format) && matrix[0] > 0.0 && matrix[3] > 0.0; slot_blit }) {
                 {
                     // Under a slow-path composite the quad is cut to that composite's intermediate, from the draw's device corner
                     // (VM DDI of r46 46347's HIGH_QUALITY_CUBIC DESTINATION_ATOP draw at (61.67, 29.35): the placement quad from
                     // device 60, where its 1.5-px reach began at 59).
                     let quad = if composite != 0 { [quad[0].max(p[0].floor() as i32), quad[1].max(p[1].floor() as i32), quad[2], quad[3]] } else { quad };
-                    tfx::to_bitmap_precision(w, h, 0.0, 0.0, highp, hq_placement_sampler(bitmap, matrix, bl, quad, slot))
+                    tfx::to_bitmap_precision(w, h, 0.0, 0.0, highp, hq_placement_sampler(bitmap, matrix, bl, quad, slot, source))
                 }
             } else if axis && matrix[0] > 0.0 && matrix[3] > 0.0 && matches!(interpolation, 0 | 1 | 2 | 3 | 5)
                 && !(interpolation == 5 && (matrix[0] < 1.0 || matrix[3] < 1.0)) {
-                tfx::to_bitmap_precision(w, h, 0.0, 0.0, highp, bitmap_image_axis(bitmap, matrix, interpolation, crate::float::is_highp(buf.desc.format), composite == 9, composite == 0, copy_prim, texmap, tex_dims))
+                let output_dpi = self.replay_target_dpi.unwrap_or(self.dpi);
+                let direct_frame = self.effect_atlas && (0..2).all(|axis| {
+                    let dpi = [output_dpi.0, output_dpi.1][axis];
+                    (96.0 / dpi) * (1.0 / (96.0 * (1.0 / dpi))) == 1.0
+                });
+                let hq_quad = self.hq_frame.filter(|_| direct_frame).map(|(d, _, _)| [(d[2] - d[0]) as u32, (d[3] - d[1]) as u32]);
+                tfx::to_bitmap_precision(w, h, 0.0, 0.0, highp, bitmap_image_axis(bitmap, matrix, interpolation, crate::float::is_highp(buf.desc.format), composite == 9, composite == 0, copy_prim, texmap, tex_dims, hq_quad.unwrap_or([w, h]), hq_quad.is_some()))
             } else if interpolation == 5 && axis && matrix[0] > 0.0 && matrix[3] > 0.0
                 && (matrix[0] < 1.0 || matrix[3] < 1.0) {
                 if matrix[0] > 1.0 || matrix[3] > 1.0 {
@@ -8261,7 +8314,7 @@ impl DeviceContext {
             // atlas before it composites, where a
             // later draw's tap past its own slot reads it ([`crate::effects::plan::AtlasSet::texel`]; VM readbacks of r30
             // 42832: an effect's 12x17 placement at the frame atlas's origin, read by the next fill's cubic at column 11).
-            if let Some((d, at)) = self.hq_frame {
+            if let Some((d, at, _)) = self.hq_frame {
                 let img = std::rc::Rc::new(realized.clone());
                 FRAME_SET.with(|f| f.borrow().borrow_mut().record(1, at, [d[2] - d[0], d[3] - d[1]], std::rc::Rc::new(move |x, y| {
                     let (px, py) = (d[0] + x, d[1] + y);
@@ -8490,7 +8543,7 @@ impl DeviceContext {
                     // It places the image by its own device matrix, as SOURCE_COPY's draw does.
                     let placed = self.image_brush_matrix(offset, 10).unwrap_or(matrix);
                     tfx::to_bitmap_precision(w, h, 0.0, 0.0, false, bitmap_image_axis(bitmap, placed, interpolation, false, interpolation == 3, false, false,
-                        self.image_texmap(bitmap, offset, p, [0.0; 2], 10), self.texture_dims(bitmap)))
+                        self.image_texmap(bitmap, offset, p, [0.0; 2], 10), self.texture_dims(bitmap), [w, h], false))
                 } else if interpolation == 5 {
                     // Its quad takes the frame atlas's next slot over the image's rounded-out device bounds.
                     let (bw, bh) = (bitmap.width as f32, bitmap.height as f32);
@@ -8568,7 +8621,7 @@ impl DeviceContext {
                 // this draw), BOUNDED_SOURCE_COPY's quad included (r8 9622's 6×4, b11-c11-*); scaled,
                 // it stays this draw (fuzz b7 9993, r3 2541).
                 let axis = interpolation != 2 && matrix[..4] == [1.0, 0.0, 0.0, 1.0] && !bitmap.width.is_power_of_two();
-                let blit = bitmap_image_axis(bitmap, matrix, 1, false, false, false, false, device, [bitmap.width, bitmap.height]);
+                let blit = bitmap_image_axis(bitmap, matrix, 1, false, false, false, false, device, [bitmap.width, bitmap.height], [w, h], false);
                 // A LINEAR slow-path draw reaches half a texel past its rect; that ring goes to the frame's atlas.
                 let ring = if interpolation == 1 && !point && composite != 10 && matrix[1] == 0.0 && matrix[2] == 0.0 {
                     (0.5 * matrix[0].abs().max(matrix[3].abs())).ceil() as i32 + 1
@@ -9085,6 +9138,7 @@ impl DeviceContext {
         self.effect_arena.flush();
         self.batch.target_flushed();
         crate::effects::plan::batch_close();
+        self.prior_msl_effect_visible = false;
         self.atlas = SlowAtlas::default();
         self.point_frame_shelf();
     }
@@ -9634,13 +9688,13 @@ fn msl_edge_cover(x: f32, end: f32) -> f32 {
 }
 
 /// An effect output's HIGH_QUALITY_CUBIC placement drawn (as CUBIC) into the frame atlas: a quad over the device rect `quad`
-/// at atlas `slot`, sampling the output from its own atlas, where it sits at (2, 2). `m` places the bitmap's texels on the
+/// at atlas `slot`, sampling the output from its own atlas at `source`. `m` places the bitmap's texels on the
 /// device, its texel (0, 0) the output pixel `bl`. The vertex shader takes each corner's texcoord as the output position under
 /// the adjugate of the output's matrix, less the corner, over the texture size, plus the corner's texel there; WARP fits that
 /// texcoord's plane at the quad's position in the atlas, and the pixel shader steps back from it by the cubic phase (VM DDI of
 /// r30 42970: a sigma-0.3 blur's 19x20 placement at frame-atlas x 77, beside two crop fills' cells, 14 texels ±1 against the
 /// same quad at x 54; both exact when emulated from the shaders).
-fn hq_placement_sampler(bitmap: &Bitmap, m: [f32; 6], bl: [i32; 2], quad: [i32; 4], slot: [i32; 2]) -> impl Fn(f32, f32) -> [f32; 4] + '_ {
+fn hq_placement_sampler(bitmap: &Bitmap, m: [f32; 6], bl: [i32; 2], quad: [i32; 4], slot: [i32; 2], source: [i32; 2]) -> impl Fn(f32, f32) -> [f32; 4] + '_ {
     let phys = [(quad[0] - slot[0]) as f32, (quad[1] - slot[1]) as f32];
     let m_out = [m[0], m[1], m[2], m[3], m[4] - m[0] * bl[0] as f32, m[5] - m[3] * bl[1] as f32];
     let dims = [(bitmap.width + 4).next_power_of_two().max(512), (bitmap.height + 4).next_power_of_two().max(512)];
@@ -9648,15 +9702,15 @@ fn hq_placement_sampler(bitmap: &Bitmap, m: [f32; 6], bl: [i32; 2], quad: [i32; 
     let det = m_out[0] * m_out[3] - m_out[1] * m_out[2];
     let tex = crate::sampling::Texture { data: &bitmap.premul_bgra, width: bitmap.width, height: bitmap.height };
     // The quad's two triangles' planes, set up once (the lower holds the bottom-left corner, the upper the top-right).
-    let lower = crate::brush::bitmap_quad_at(&m_out, dims, [bl[0] - 2, bl[1] - 2], q, q[0], q[3], phys);
-    let upper = crate::brush::bitmap_quad_at(&m_out, dims, [bl[0] - 2, bl[1] - 2], q, q[2], q[1], phys);
+    let lower = crate::brush::bitmap_quad_at(&m_out, dims, source, q, q[0], q[3], phys);
+    let upper = crate::brush::bitmap_quad_at(&m_out, dims, source, q, q[2], q[1], phys);
     move |x: f32, y: f32| {
         if x < q[0] || y < q[1] || x > q[2] || y > q[3] { return [0.0; 4]; }
         let planes = if (y - q[1]) * (q[2] - q[0]) > (x - q[0]) * (q[3] - q[1]) { lower } else { upper };
         let uv = planes.map(|a| a[0] * (x - phys[0]) + (a[1] * (y - phys[1]) + a[2]));
         let phase = [(m_out[3] * x - m_out[2] * y + (m_out[2] * m_out[5] - m_out[3] * m_out[4])) / det,
             (-m_out[1] * x + m_out[0] * y + (m_out[1] * m_out[4] - m_out[0] * m_out[5])) / det];
-        let [b, g, r, a] = tex.sample_hqcubic_unclamped_at([crate::sampling::Extend::Transparent; 2], uv, phase, dims, [2, 2], &|_, _| None).map(|v| v.clamp(0.0, 1.0));
+        let [b, g, r, a] = tex.sample_hqcubic_unclamped_at([crate::sampling::Extend::Transparent; 2], uv, phase, dims, [bl[0] - source[0], bl[1] - source[1]], &|_, _| None).map(|v| v.clamp(0.0, 1.0));
         [r, g, b, a]
     }
 }

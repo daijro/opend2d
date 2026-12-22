@@ -299,6 +299,10 @@ impl AtlasSet {
         self.shelves.get(&depth).is_some_and(|s| *s != (0, 0, 0))
     }
 
+    pub(crate) fn cursor(&self, depth: u32) -> [i32; 2] {
+        self.shelves.get(&depth).map_or([0, 0], |&(x, y, _)| [x, y])
+    }
+
     /// The deferred image context closes its set (the target renders its queue, a draw begins, the target or recording
     /// changes): the graphs' atlases below the first three and their memory go; the frame atlas and the two below it keep
     /// what the brushes packed.

@@ -8,6 +8,10 @@
 
 use crate::bitmap::Bitmap;
 
+thread_local! {
+    pub(crate) static EMBOSS_INPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// An effect's output: the 8bpc premultiplied-BGRA node buffer and its top-left in input-pixel
 /// space. At 96 DPI logical pixels equal DIPs, so `(ox,oy)` is also the DIP offset for drawing.
 pub struct Output {
@@ -182,12 +186,19 @@ pub(crate) fn edge_blur(input: &Bitmap, str3: &[[f32; 3]], alpha: impl Fn(i32, i
     }).collect()
 }
 
-/// The Sobel overlay kernel over a blur ([`edge_detection`]): six LINEAR taps of the 8-bit blur `bb` (`size` texels), four a
+/// The Sobel overlay kernel over a blur ([`edge_detection`]): six taps of the 8-bit blur `bb` (`size` texels), four a
 /// third of a texel between a weight-1 and a weight-2 texel (weight 3) and two the corners, summed in the shader's order,
-/// over the 8-bit straight centre `c` and alpha `a`: the premultiplied output.
+/// over the 8-bit straight centre `c` and alpha `a`: the premultiplied output. A linked Emboss input uses point taps;
+/// the same EdgeDetection drawn alone uses linear taps (cold r46 46486 controls with output-preserving pass captures).
 pub(crate) fn sobel6_overlay(bb: &[[i32; 3]], size: [i32; 2], x: i32, y: i32, strength: f32, c: [f32; 3], a: f32) -> [f32; 4] {
     let fetch = |tx: i32, ty: i32| { let c = bb[(ty.clamp(0, size[1] - 1) * size[0] + tx.clamp(0, size[0] - 1)) as usize]; [c[0], c[1], c[2], 0] };
-    let tap = |dx: f32, dy: f32| crate::effects::sample::sample_linear_yfirst(x as f32 + 0.5 + dx, y as f32 + 0.5 + dy, false, false, false, fetch);
+    let tap = |dx: f32, dy: f32| {
+        if EMBOSS_INPUT.with(|v| v.get()) {
+            fetch((x as f32 + dx).round() as i32, (y as f32 + dy).round() as i32).map(|v| v as f32 / 255.0)
+        } else {
+            crate::effects::sample::sample_linear_yfirst(x as f32 + 0.5 + dx, y as f32 + 0.5 + dy, false, false, false, fetch)
+        }
+    };
     const T: [(f32, f32, f32, f32); 6] = [(1.0, 1.0 / 3.0, 3.0, 0.0), (-1.0, -1.0 / 3.0, -3.0, 0.0), (-1.0 / 3.0, -1.0, 0.0, 3.0),
         (1.0 / 3.0, 1.0, 0.0, -3.0), (1.0, -1.0, 1.0, 1.0), (-1.0, 1.0, -1.0, -1.0)];
     let (mut gx, mut gy) = ([0f32; 3], [0f32; 3]);
@@ -219,7 +230,7 @@ pub fn edge_detection(input: &Bitmap, strength: f32, prewitt: bool, overlay: boo
     // kernel sampling the blur for its six taps and the straight input at the centre).
     let blurred = (blur > 0.0 && w > 0 && h > 0).then(|| edge_blur(input, &str3, |x, y| premul_at(input, x, y, true)[3], blur));
     let taps = blurred.as_ref().unwrap_or(&str3);
-    // Over a blur the Sobel overlay kernel takes six LINEAR taps of the 8-bit blur, four of them a third of a texel between a
+    // Over a blur the Sobel overlay kernel takes six taps of the 8-bit blur, four of them a third of a texel between a
     // weight-1 and a weight-2 texel (weight 3), two the corners, summed in its shader's order; the centre is the straight
     // input as stored, 8-bit (VM shader dump and DDI of r46 46486's EdgeDetection at radius 5.6: the taps' offsets and
     // weights in the vertex constants, the blur and the straight input in one 512 atlas). ponytail: Prewitt and the edge-map
@@ -947,12 +958,23 @@ impl PassPlanes {
         if src.w <= 0 || src.h <= 0 || r <= l {
             return None;
         }
-        let (t, b) = (src.oy, src.oy + src.h);
+        // The source atlas holds only the window the following pass can read. Fitting a quad over
+        // the larger realized image changes a triangle slope by an ULP at a Q8 address boundary.
+        let reach = reach(taps);
+        let source = [src.ox, src.oy, src.ox + src.w, src.oy + src.h];
+        let bound = |v: i32, lo: i32, hi: i32, lower: bool| -> i32 {
+            if v == i32::MIN || v == i32::MAX { return if lower { lo } else { hi }; }
+            let edge = if lower { (v as f32 - reach).floor() } else { (v as f32 + reach).ceil() } as i32;
+            edge.clamp(lo, hi)
+        };
+        let sampled = [bound(req[0], source[0], source[2], true), bound(req[1], source[1], source[3], true),
+                       bound(req[2], source[0], source[2], false), bound(req[3], source[1], source[3], false)];
+        let (t, b) = (sampled[1], sampled[3]);
         // Off a batched composite the target keeps one texel of border above the input rows it draws (VM DDI of r30 42117's
         // σ 1.5 blur drawn CUBIC DESTINATION_ATOP at 72 dpi: the X pass framed at row -1 for rows 0..21, its Y pass at
         // (-4, -4) for the output's (-3, -3); 4 texels ±1 in the Y pass at row -6).
-        let at = [l, ((top as f32 - reach(taps)).floor() as i32).max(if FRAME_BORDER.with(|c| c.get()) { t - 1 } else { i32::MIN })];
-        let mut pl = Self::new(at, [0, t - at[1], r - l, b - at[1]], [l, t, r, b].map(|v| v as f32), [src.ox, src.oy], size, taps, 0, 1.0);
+        let at = [l, ((top as f32 - reach).floor() as i32).max(if FRAME_BORDER.with(|c| c.get()) { t - 1 } else { i32::MIN })];
+        let mut pl = Self::new(at, [0, t - at[1], r - l, b - at[1]], [l, t, r, b].map(|v| v as f32), [sampled[0], sampled[1]], size, taps, 0, 1.0);
         if let Some((t, false)) = texture {
             pl.texture = t.map(|v| v as f32);
         }
@@ -2635,7 +2657,7 @@ pub(crate) fn shadow_in(input: &Bitmap, sigma: f32, color: [f32; 4], mode: u32, 
 /// `org` is the input's device origin. `hard` is the axis-aligned HARD graph: the pre-transform clamps
 /// and keeps the transformed input rect itself (top-left rounded), and the taps read it mirrored.
 #[allow(clippy::too_many_arguments)]
-fn directional_graph(input: &Bitmap, org: [i32; 2], sigma: f32, angle_deg: f32, mode: u32, clip: Option<[i32; 4]>, hard: bool, direct: bool, framed: bool, brush: bool, atlas: bool) -> Output {
+fn directional_graph(input: &Bitmap, org: [i32; 2], sigma: f32, angle_deg: f32, mode: u32, clip: Option<[i32; 4]>, frame_clip: Option<[i32; 4]>, hard: bool, direct: bool, framed: bool, brush: bool, atlas: bool, bitmap_input: bool) -> Output {
     use super::transform::{self as t, Border, Interp, Input};
     let (k,c,thr,support,msl) = blur_params(mode);
     let s = (k / (sigma+c)).clamp(0.1,1.0);
@@ -2705,6 +2727,8 @@ fn directional_graph(input: &Bitmap, org: [i32; 2], sigma: f32, angle_deg: f32, 
     // mid-replay, ±1 on 93 of 750 texels; traced taps floored on x and rounded on y match it).
     let inp = Input::new(input,org[0],org[1]);
     let inp = if direct { inp.with_warp_rounding() } else { inp };
+    // A finite bitmap's pre-pass is fitted in its physical atlas frame before the blur reads it.
+    let pre_frame = clip.filter(|_| atlas && bitmap_input).and(frame_clip).map(|b| [-pre_origin[0], (matrix_need(post,b,0.5)[1]+1) as f32]);
     // The pre-transform resamples with MULTI_SAMPLE_LINEAR, LINEAR at SPEED.
     let mut pre = if identity {
         Buf::from_bitmap(&pack_fimg(&from_bitmap(input)).bitmap, false)
@@ -2715,6 +2739,7 @@ fn directional_graph(input: &Bitmap, org: [i32; 2], sigma: f32, angle_deg: f32, 
                 let o=[-*n0 as f32,-c[1] as f32];
                 t::affine_at_clip(&inp,matrix,interp,Border::Soft,o,false,Some([-o[0],-o[1],-o[0]+512.0,-o[1]+512.0]))
             }
+            None if pre_frame.is_some() => t::affine_at_atlas(&inp,matrix,interp,if hard {Border::Hard} else {Border::Soft},pre_frame.unwrap()),
             None => Box::new(t::affine_at(&inp,matrix,interp,if hard {Border::Hard} else {Border::Soft},pre_origin,false)),
         };
         Buf::from_bitmap(&t::to_bitmap((hi[0]-lo[0]) as u32,(hi[1]-lo[1]) as u32,lo[0] as f32,lo[1] as f32,eval),false)
@@ -2779,7 +2804,7 @@ fn directional_graph(input: &Bitmap, org: [i32; 2], sigma: f32, angle_deg: f32, 
     // A DrawImage's post into an atlas is that quad too, its blur two texels in from its own atlas's corner (VM DDI of a probe
     // of r46 46247's ANISOTROPIC draw at (45.66, 108.16): the post's vertices at the blur's output rect [-3.5, 17.5] x
     // [-7.5, 25.5], its texcoord (u + 5)/512 for the blur rect's -3, the blur pass at (2, 2); all 1392 texels bit for bit).
-    let (blurred,toff)=match &planes {
+    let (mut blurred,toff)=match &planes {
         Some((p,_,_,out)) if brush || atlas => {
             let g=2*i32::from(direct)-if brush { 0 } else { 2 };
             let at=[p.at[0]+g,p.at[1]+g];
@@ -2795,10 +2820,47 @@ fn directional_graph(input: &Bitmap, org: [i32; 2], sigma: f32, angle_deg: f32, 
         }
         _ => (blurred,[0,0]),
     };
+    // A linked colour post with no output request reads the blur through the atlas's inner rectangle. Its source quad
+    // omits the blur's one-texel edge on each side, and the post quad is clipped in the atlas frame before plane setup.
+    let linked_atlas = atlas && clip.is_none() && UPSCALE_POST.with(|c| c.borrow().is_some());
+    if linked_atlas && blurred.w > 2 && blurred.h > 2 {
+        let mut crop = Buf::new(blurred.w-2, blurred.h-2, blurred.ox+1, blurred.oy+1, false);
+        for y in 0..crop.h { for x in 0..crop.w {
+            let sx=x+1; let sy=y+1;
+            let dst=((y*crop.w+x)*4) as usize;
+            let src=((sy*blurred.w+sx)*4) as usize;
+            crop.px[dst..dst+4].copy_from_slice(&blurred.px[src..src+4]);
+        }}
+        blurred=crop;
+    }
+    let post_atlas = if atlas && clip.is_some() && planes.is_none() && !framed && !brush && !hard && !identity && !bitmap_input {
+        let mm=[matrix[0],matrix[1],0.0,0.0,matrix[2],matrix[3],0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0].map(f64::from);
+        let pb=t::matrix_output_rect([org[0],org[1],org[0]+input.width as i32,org[1]+input.height as i32],mm,if msl {Interp::MultiSampleLinear} else {Interp::Linear},Border::Soft);
+        pb.and_then(|pb| {
+            let reach=taps.last().map_or(0.0,|t|t.0);
+            let d=1.0/half;
+            let near=|v: i32| { let v=(((v as f32-0.5)-reach)-0.5)/d+0.5; let n=v.round_ties_even(); (if n-v == -0.5 {n+1.0} else {n}) as i32 };
+            let far=|v: i32| ((((v as f32+0.5)+reach)-0.5)/d+0.5-0.5).ceil() as i32;
+            let r=[near(pb[0]),pb[1],far(pb[2]),pb[3]];
+            let b=[blurred.ox,blurred.oy,blurred.ox+blurred.w,blurred.oy+blurred.h];
+            let r=[r[0].max(b[0]),r[1].max(b[1]),r[2].min(b[2]),r[3].min(b[3])];
+            (r[2]>r[0] && r[3]>r[1]).then(|| {
+                let mut crop=Buf::new(r[2]-r[0],r[3]-r[1],r[0],r[1],false);
+                for y in 0..crop.h { for x in 0..crop.w {
+                    let src=(((y+crop.oy-blurred.oy)*blurred.w+(x+crop.ox-blurred.ox))*4) as usize;
+                    let dst=((y*crop.w+x)*4) as usize;
+                    crop.px[dst..dst+4].copy_from_slice(&blurred.px[src..src+4]);
+                }}
+                blurred=crop;
+                let c=clip.unwrap();
+                (matrix_need(post,c,0.5),[c[0] as f32-1.0,c[1] as f32-1.0])
+            })
+        })
+    } else { None };
     let bm_org=[blurred.ox,blurred.oy];
     let bm=blurred.output().bitmap;
     let inp=Input::new(&bm,bm_org[0],bm_org[1]);
-    let inp=if toff!=[0,0] || ((brush || atlas) && planes.is_some()) { inp.with_texture_offset(toff).in_atlas() } else { inp };
+    let inp=if let Some((need,_))=post_atlas { inp.in_atlas().with_texture_offset([need[0]-bm_org[0],need[1]-bm_org[1]]) } else if toff!=[0,0] || ((brush || atlas) && planes.is_some()) { inp.with_texture_offset(toff).in_atlas() } else { inp };
     let origin=clip.map(|b|[-b[0] as f32,-b[1] as f32]).unwrap_or([-olo[0] as f32,-olo[1] as f32]);
     // The post is the draw into the caller's viewport (`clip`); WARP clips its triangles there before
     // fitting the texcoord planes, which moves their snapped vertices off the rotated corners.
@@ -2808,7 +2870,7 @@ fn directional_graph(input: &Bitmap, org: [i32; 2], sigma: f32, angle_deg: f32, 
     // 46247's brush: the post drawn at the need's corner; of the probe above: at the ANISOTROPIC request's, unclipped); drawn
     // straight onto the target it is the caller's viewport.
     let clip_f=clip.map(|b| if planes.is_some() && (brush || atlas) { [b[0] as f32,b[1] as f32,b[0] as f32+512.0,b[1] as f32+512.0] } else { b.map(|v| v as f32) });
-    let eval=t::projective_rect_at(&inp,m,Interp::Linear,Border::Soft,origin,clip_f);
+    let eval: Box<dyn Fn(f32,f32)->[f32;4]+'_> = if let Some((_,frame))=post_atlas { Box::new(t::projective_rect_at_frame(&inp,m,Interp::Linear,Border::Soft,[frame[0],frame[1],frame[0]+512.0,frame[1]+512.0],frame)) } else if linked_atlas { Box::new(t::projective_rect_at_frame(&inp,m,Interp::Linear,Border::Soft,[-2.0,-2.0,510.0,510.0],[-2.0,-2.0])) } else { Box::new(t::projective_rect_at(&inp,m,Interp::Linear,Border::Soft,origin,clip_f)) };
     let (w,h)=((ohi[0]-olo[0]) as u32,(ohi[1]-olo[1]) as u32);
     // A colour pass linked into the blur runs here (`UPSCALE_POST`), on the post-rotation's float sample. A Contrast's shader
     // copies the sampled alpha to the output, which keeps the 8-bit sample's truncated byte, while the colour it computes
@@ -2818,7 +2880,7 @@ fn directional_graph(input: &Bitmap, org: [i32; 2], sigma: f32, angle_deg: f32, 
         Some(f)=>{
             let pass=POST_ALPHA_PASS.with(|c| c.replace(false));
             let fl=inp.with_float_output();
-            let eval_f=t::projective_rect_at(&fl,m,Interp::Linear,Border::Soft,origin,clip_f);
+            let eval_f: Box<dyn Fn(f32,f32)->[f32;4]+'_> = if linked_atlas { Box::new(t::projective_rect_at_frame(&fl,m,Interp::Linear,Border::Soft,[-2.0,-2.0,510.0,510.0],[-2.0,-2.0])) } else { Box::new(t::projective_rect_at(&fl,m,Interp::Linear,Border::Soft,origin,clip_f)) };
             t::to_bitmap(w,h,olo[0] as f32,olo[1] as f32,|x,y| { let mut c=f(eval_f(x,y)); if pass { c[3]=eval(x,y)[3]; } c })
         }
         None=>t::to_bitmap(w,h,olo[0] as f32,olo[1] as f32,eval),
@@ -2948,7 +3010,7 @@ fn mul3x2(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
 /// DirectionalBlur: rotate/downsample, blur the horizontal axis, then inverse-rotate.
 /// The SOFT graph follows native Direct2D 10.0.26100.8875 DDI/JIT captures. HARD retains the direct kernel.
 pub fn directional_blur(input: &Bitmap, sigma: f32, angle_deg: f32, hard: bool) -> Output {
-    directional_blur_with_options(input,sigma,angle_deg,1,hard,None,[0,0],false,false,false,false)
+    directional_blur_with_options(input,sigma,angle_deg,1,hard,None,None,[0,0],false,false,false,false,false)
 }
 
 /// `at` is the input's device origin, where Direct2D anchors the graph's grids (`clip` and the output stay relative to
@@ -2958,7 +3020,7 @@ pub fn directional_blur(input: &Bitmap, sigma: f32, angle_deg: f32, hard: bool) 
 /// `framed`: its passes framed in their atlases (`directional_graph`'s); `brush`: realized for an image brush; `atlas`: its
 /// post drawn into an atlas at `clip`'s corner rather than onto the target.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn directional_blur_with_options(input: &Bitmap, sigma: f32, angle_deg: f32, mode: u32, hard: bool, clip: Option<[i32; 4]>, at: [i32; 2], direct: bool, framed: bool, brush: bool, atlas: bool) -> Output {
+pub(crate) fn directional_blur_with_options(input: &Bitmap, sigma: f32, angle_deg: f32, mode: u32, hard: bool, clip: Option<[i32; 4]>, frame_clip: Option<[i32; 4]>, at: [i32; 2], direct: bool, framed: bool, brush: bool, atlas: bool, bitmap_input: bool) -> Output {
     if sigma <= 0.0 {
         return pack_fimg(&from_bitmap(input));
     }
@@ -2968,7 +3030,9 @@ pub(crate) fn directional_blur_with_options(input: &Bitmap, sigma: f32, angle_de
     let graph = |inp: &Bitmap, org: [i32; 2], hard_axis: bool| {
         let add = |v: i32, k: usize| v.saturating_add(at[k]);
         let clip = clip.map(|c| [add(c[0], 0), add(c[1], 1), add(c[2], 0), add(c[3], 1)]);
-        let mut o = directional_graph(inp, [add(org[0], 0), add(org[1], 1)], sigma, angle_deg, mode, clip, hard_axis, direct && std::ptr::eq(inp, input), framed && !hard, brush, atlas);
+        let frame_clip = frame_clip.map(|c| [add(c[0], 0), add(c[1], 1), add(c[2], 0), add(c[3], 1)]);
+        let frame = framed && (!hard || EMBOSS_INPUT.with(|v| v.get()));
+        let mut o = directional_graph(inp, [add(org[0], 0), add(org[1], 1)], sigma, angle_deg, mode, clip, frame_clip, hard_axis, direct && std::ptr::eq(inp, input), frame, brush, atlas, bitmap_input);
         (o.ox, o.oy) = (o.ox.saturating_sub(at[0]), o.oy.saturating_sub(at[1]));
         o
     };
@@ -2980,7 +3044,7 @@ pub(crate) fn directional_blur_with_options(input: &Bitmap, sigma: f32, angle_de
     if a == 90.0 || a == 270.0 {
         // ponytail: the transposed bitmap is not the texture native reads (its axes swap), so it keeps the floored addressing;
         // the 90° probe of r47 47071's bitmap is 306 px off either way.
-        let out = directional_blur_with_options(&transpose(input), sigma, 0.0, mode, hard, clip.map(|c| [c[1], c[0], c[3], c[2]]), [at[1], at[0]], false, false, false, false);
+        let out = directional_blur_with_options(&transpose(input), sigma, 0.0, mode, hard, clip.map(|c| [c[1], c[0], c[3], c[2]]), frame_clip.map(|c| [c[1], c[0], c[3], c[2]]), [at[1], at[0]], false, false, false, false, false);
         return Output { bitmap: transpose(&out.bitmap), ox: out.oy, oy: out.ox };
     }
     if !hard {

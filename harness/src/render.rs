@@ -5424,6 +5424,63 @@ impl<'a> Runner<'a> {
                         let wss = f6.GetSystemFontCollection(false, DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE)?;
                         serde_json::json!({ "typographic": typo.GetFontFamilyModel().0, "wss": wss.GetFontFamilyModel().0 })
                     }
+                    "paint_tree" => {
+                        let bytes = std::fs::read(font)?;
+                        let f5: IDWriteFactory5 = f.cast()?;
+                        let loader = f5.CreateInMemoryFontFileLoader()?;
+                        f5.RegisterFontFileLoader(&loader)?;
+                        let file = loader.CreateInMemoryFontFileReference(&f, bytes.as_ptr() as *const _, bytes.len() as u32, None)?;
+                        let face = f.CreateFontFace(DWRITE_FONT_FACE_TYPE_TRUETYPE, &[Some(file)], 0, DWRITE_FONT_SIMULATIONS_NONE)?;
+                        let f7: IDWriteFontFace7 = face.cast()?;
+                        let gid: u32 = if let Some(cp) = text.strip_prefix("U+") {
+                            let codepoint = u32::from_str_radix(cp, 16)?;
+                            let mut glyph = [0u16; 1];
+                            face.GetGlyphIndices(&codepoint, 1, glyph.as_mut_ptr())?;
+                            glyph[0] as u32
+                        } else { text.parse()? };
+                        let reader = f7.CreatePaintReader(DWRITE_GLYPH_IMAGE_FORMATS_COLR_PAINT_TREE, DWRITE_PAINT_FEATURE_LEVEL_COLR_V1)?;
+                        let sz = std::mem::size_of::<DWRITE_PAINT_ELEMENT>() as u32;
+                        let mut el = DWRITE_PAINT_ELEMENT::default();
+                        let mut clip = D2D_RECT_F::default();
+                        let mut attrs = DWRITE_PAINT_ATTRIBUTES::default();
+                        reader.SetCurrentGlyph(gid, &mut el, sz, &mut clip, Some(&mut attrs))?;
+                        fn walk(reader: &IDWritePaintReader, el: DWRITE_PAINT_ELEMENT, sz: u32, depth: usize) -> anyhow::Result<serde_json::Value> {
+                            anyhow::ensure!(depth < 100, "paint depth");
+                            let colour = |p: DWRITE_PAINT_COLOR| serde_json::json!([p.value.r,p.value.g,p.value.b,p.value.a,p.paletteEntryIndex,p.alphaMultiplier,p.colorAttributes.0]);
+                            let data = unsafe { match el.paintType {
+                                DWRITE_PAINT_TYPE_SOLID => colour(el.paint.solid),
+                                DWRITE_PAINT_TYPE_SOLID_GLYPH => { let p=el.paint.solidGlyph; serde_json::json!([p.glyphIndex,colour(p.color)]) },
+                                DWRITE_PAINT_TYPE_LINEAR_GRADIENT => { let p=el.paint.linearGradient; serde_json::json!([p.extendMode,p.gradientStopCount,p.x0,p.y0,p.x1,p.y1,p.x2,p.y2]) },
+                                DWRITE_PAINT_TYPE_RADIAL_GRADIENT => { let p=el.paint.radialGradient; serde_json::json!([p.extendMode,p.gradientStopCount,p.x0,p.y0,p.radius0,p.x1,p.y1,p.radius1]) },
+                                DWRITE_PAINT_TYPE_SWEEP_GRADIENT => { let p=el.paint.sweepGradient; serde_json::json!([p.extendMode,p.gradientStopCount,p.centerX,p.centerY,p.startAngle,p.endAngle]) },
+                                DWRITE_PAINT_TYPE_COLOR_GLYPH => { let p=el.paint.colorGlyph; serde_json::json!([p.glyphIndex,p.clipBox.left,p.clipBox.top,p.clipBox.right,p.clipBox.bottom]) },
+                                DWRITE_PAINT_TYPE_TRANSFORM => { let p=el.paint.transform; serde_json::json!([p.m11,p.m12,p.m21,p.m22,p.dx,p.dy]) },
+                                DWRITE_PAINT_TYPE_COMPOSITE => serde_json::json!(el.paint.composite.mode.0),
+                                DWRITE_PAINT_TYPE_GLYPH => serde_json::json!(el.paint.glyph.glyphIndex),
+                                DWRITE_PAINT_TYPE_LAYERS => serde_json::json!(el.paint.layers.childCount),
+                                _ => serde_json::Value::Null,
+                            }};
+                            let mut stops = Vec::new();
+                            if matches!(el.paintType, DWRITE_PAINT_TYPE_LINEAR_GRADIENT | DWRITE_PAINT_TYPE_RADIAL_GRADIENT | DWRITE_PAINT_TYPE_SWEEP_GRADIENT) {
+                                let count = unsafe { el.paint.linearGradient.gradientStopCount };
+                                let mut positions = vec![D2D1_GRADIENT_STOP::default(); count as usize];
+                                let mut colours = vec![DWRITE_PAINT_COLOR::default(); count as usize];
+                                unsafe { reader.GetGradientStops(0, &mut positions)?; reader.GetGradientStopColors(0, &mut colours)? };
+                                stops = positions.iter().zip(colours).map(|(p,c)| serde_json::json!([p.position,colour(c)])).collect();
+                            }
+                            let mut children = Vec::new();
+                            let mut child = DWRITE_PAINT_ELEMENT::default();
+                            if unsafe { reader.MoveToFirstChild(&mut child, sz) }.is_ok() {
+                                loop {
+                                    children.push(walk(reader, child, sz, depth + 1)?);
+                                    if unsafe { reader.MoveToNextSibling(&mut child, sz) }.is_err() { break; }
+                                }
+                                unsafe { reader.MoveToParent()? };
+                            }
+                            Ok(serde_json::json!({"type":el.paintType.0,"data":data,"stops":stops,"children":children}))
+                        }
+                        serde_json::json!({"glyph":gid,"clip":[clip.left,clip.top,clip.right,clip.bottom],"attributes":attrs.0,"tree":walk(&reader,el,sz,0)?})
+                    }
                     "paint_reader" => {
                         // IDWriteFontFace7::CreatePaintReader + IDWritePaintReader traversal over a COLR v1
                         // glyph (`font` is loaded via the in-memory loader; gid from the cmap of 'a').

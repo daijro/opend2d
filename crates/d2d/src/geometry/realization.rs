@@ -105,7 +105,7 @@ impl DeviceContext {
         } else {
             let a = brush.color[3] * op;
             let src = [brush.color[2] * a * 255.0, brush.color[1] * a * 255.0, brush.color[0] * a * 255.0, a * 255.0]; // BGRA
-            fill_feather_mask(&mut buf, geom, &m, blend, self.aa_width(), tolerance, cull, modifier, |_, _| src);
+            fill_feather_mask(&mut buf, geom, &m, blend, self.aa_width(), tolerance, cull, modifier, false, |_, _| src);
         }
         self.set_target_bitmap(buf);
     }
@@ -182,7 +182,8 @@ impl DeviceContext {
         };
         // ponytail: an opaque gradient/bitmap brush takes native's direct path (no A8 intermediate); it
         // shares the mask path here, which only differs where feather triangles overlap.
-        fill_feather_mask(&mut buf, geom, &m, blend, self.aa_width(), tolerance, cull, modifier, |x, y| match (&hq, &aniso) {
+        let filtered_bitmap = hq.is_some() || aniso.is_some();
+        fill_feather_mask(&mut buf, geom, &m, blend, self.aa_width(), tolerance, cull, modifier, filtered_bitmap, |x, y| match (&hq, &aniso) {
             (Some(f), _) => f(x, y),
             (None, Some((p, b, frame))) => p.source_at_rect_impl(x, y, true, Some(*b), *frame, false, true),
             (None, None) => brush.brush.source_at_frac(x, y),
@@ -614,6 +615,7 @@ fn fill_feather_mask(
     tolerance: f32,
     cull: warp::Cull,
     modifier: f32,
+    filtered_bitmap: bool,
     mut src: impl FnMut(f32, f32) -> [f32; 4],
 ) {
     const TILE: usize = 512;
@@ -624,9 +626,20 @@ fn fill_feather_mask(
     }
     let mf = m.map(|v| v as f32);
     let corners = [[l, t], [r, t], [l, b], [r, b]].map(|[x, y]| [x * mf[0] + y * mf[2] + mf[4], x * mf[1] + y * mf[3] + mf[5]]);
-    let lo = |k: usize| corners.iter().fold(f32::INFINITY, |a, p| a.min(p[k])) - 1.0;
-    let hi = |k: usize| corners.iter().fold(f32::NEG_INFINITY, |a, p| a.max(p[k])) + 1.0;
-    let clip = [lo(0).max(0.0), lo(1).max(0.0), hi(0).min(w as f32), hi(1).min(h as f32)];
+    let bound_lo = |k: usize| corners.iter().fold(f32::INFINITY, |a, p| a.min(p[k]));
+    let bound_hi = |k: usize| corners.iter().fold(f32::NEG_INFINITY, |a, p| a.max(p[k]));
+    let lo = |k: usize| bound_lo(k) - 1.0;
+    let hi = |k: usize| bound_hi(k) + 1.0;
+    let mut clip = [lo(0).max(0.0), lo(1).max(0.0), hi(0).min(w as f32), hi(1).min(h as f32)];
+    // Filtered bitmap brushes redirect through the realization's transformed bounds. The
+    // redirect clip uses the unexpanded bounds; the A8 feather draw still uses its one-pixel
+    // loose bounds inside that clip.
+    if filtered_bitmap {
+        clip[0] = clip[0].max(bound_lo(0).floor());
+        clip[1] = clip[1].max(bound_lo(1).floor());
+        clip[2] = clip[2].min(bound_hi(0).ceil());
+        clip[3] = clip[3].min(bound_hi(1).ceil());
+    }
     if !(clip[2] > clip[0] && clip[3] > clip[1]) {
         return;
     }
@@ -1079,7 +1092,8 @@ fn sweep_interior(rings: &[(u32, usize)], contours: &[Vec<[f64; 2]>], ids: &[Vec
                 .find(|&&(ci, vix)| c.len() > 1 && edge(k, ci, vix))
                 .or_else(|| c.iter().find(|&&(ci, _)| unique.contains(&ci)))
                 .or_else(|| c.iter().find(|&&(ci, _)| cands.iter().all(|o| o.iter().any(|&(oc, _)| oc == ci))))
-                .unwrap_or(&c[0])
+                // An unanchored shared point belongs to the last emitted ring's copy.
+                .unwrap_or_else(|| c.last().unwrap())
                 .1
         });
         area += tri_area(t);

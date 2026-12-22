@@ -47,6 +47,8 @@ pub struct GdiMeasure<'a> {
     otl_ppem: i32,
     /// DIPs per shaping unit, `em / (px_per_du · upem)` (≈ 1/ppd).
     dip_per_px: f32,
+    /// Em-derived conversion for the emitted glyph run; fit/trim keeps the direct grid reciprocal.
+    glyph_dip_per_px: f32,
     /// VDMX ascent/descent in DIPs, or `None` when the font has no VDMX entry (use natural metrics).
     vmetrics: Option<(f32, f32)>,
     /// Native's text layout rounds the glyph advance to the pixel grid only when it finds the layout
@@ -92,7 +94,8 @@ impl<'a> GdiMeasure<'a> {
         // the two differ by one float step at some fractional sizes and trim boundaries.
         let dip_per_px = if classic && xf.is_some() && !vertical { 1.0 / grid_ppd } else { em / (px_per_du * upem as f32) };
         let fit = xf.is_none_or(transform_scale_factor);
-        Some(Self { metric, hmtx, font: fr, coords, ppd: grid_ppd, y_ppem, upem, px_per_du, otl_ppem, dip_per_px, vmetrics, fit })
+        let glyph_dip_per_px = em / (px_per_du * upem as f32);
+        Some(Self { metric, hmtx, font: fr, coords, ppd: grid_ppd, y_ppem, upem, px_per_du, otl_ppem, dip_per_px, glyph_dip_per_px, vmetrics, fit })
     }
 
     /// GDI advance of a shaped glyph in DIPs, in shaping units: the glyph's compatible advance
@@ -125,6 +128,18 @@ impl<'a> GdiMeasure<'a> {
         px as f32 * self.dip_per_px
     }
 
+    pub fn glyph_advance(&self, glyph_id: u16, shaped_advance_du: i32, scale: f32, bold: bool) -> f32 {
+        // Layout fitting and glyph placement retain separately rounded pixel-to-DIP scales.
+        // A large transformed GDI run can differ by one f32 step per glyph even though its
+        // line's cluster widths still use the direct grid reciprocal.
+        let layout = self.advance(glyph_id, shaped_advance_du, scale, bold);
+        if self.fit && self.dip_per_px != self.glyph_dip_per_px {
+            (layout / self.dip_per_px).round() * self.glyph_dip_per_px
+        } else {
+            layout
+        }
+    }
+
     /// GDI vertical advance in DIPs of a design-unit advance (an upright glyph in vertical text). As
     /// [`Self::advance`]: whole pixels at the device ppem, back to design units, then whole pixels at the
     /// actual em (VM r25: Yu Gothic UI 2048/2048 at em 3.82 → 4 px). `bold_px` is the bold simulation's pixel.
@@ -135,14 +150,23 @@ impl<'a> GdiMeasure<'a> {
     /// GetGdiCompatibleGlyphAdvances sideways under [0,1,-1,0]: Malgun Gothic, whose prep inhibits them under ppem 9, 2304
     /// units at ppem 8 for its 8.5 px; DirectWrite's glyph origins of r50 51568, its Hangul 9 px apart at em 6.77 and 108
     /// DPI).
-    pub fn vadvance(&self, advance_du: i32, bold_px: f32) -> f32 {
+    pub fn vadvance(&self, glyph_id: u16, advance_du: i32, bold_px: f32) -> f32 {
         let device_em = self.metric.device_em;
         if device_em <= 0.0 {
             return 0.0;
         }
+        // A glyph whose compatible width collapses to zero also contributes no vertical layout advance,
+        // even when its fallback vertical metric is nonzero. This matters at one device pixel per em:
+        // two flag indicators with the same vertical metric can have widths of one and zero pixels.
+        if self.metric.advance_du(glyph_id, false) == 0 {
+            return 0.0;
+        }
         let upem = self.upem as f64;
         let exact = advance_du as f64 * device_em / upem;
-        let px = if self.metric.inst.programs_inhibited() { (exact + 0.5).floor() } else { (exact - 0.5).ceil() };
+        // The vertical phantom first lands on the 26.6 grid. A value just above a half pixel
+        // can become an exact half there, which the active metric pass rounds down.
+        let fixed = (exact * 64.0 + 0.5).floor() * (1.0 / 64.0);
+        let px = if self.metric.inst.programs_inhibited() { (exact + 0.5).floor() } else { (fixed - 0.5).ceil() };
         let du = ((px + bold_px as f64) * upem / device_em).round();
         round_half_up(du as f32 * self.px_per_du) as f32 * self.dip_per_px
     }

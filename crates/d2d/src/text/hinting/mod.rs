@@ -715,9 +715,15 @@ impl<'a> Instance<'a> {
     /// `child`: a transformed component's own per-axis scaling, which its points (and phantoms) are scaled with in
     /// place of the glyph's; the program still runs on the glyph's CVT and ppem.
     fn hint_simple(&self, gid: GlyphId, s: &SimpleGlyph<'a>, phantom_fu: [Point; 4], compatible_advance: Option<i32>, child: Option<&[math::Scaling; 2]>) -> Hinted {
+        // Large simple outlines take the same fixed-multiply branch as component outlines. Its signed
+        // half ties round away from zero, unlike the small-scale division branch.
+        let outline_scale = [
+            math::Scaling::new(self.em16[0], self.upem << 16),
+            math::Scaling::new(self.em16[1], self.upem << 16),
+        ];
         let sc = |x: i32, y: i32| match child {
             Some([kx, ky]) => Point::new(kx.scale(x), ky.scale(y)),
-            None => Point::new(math::scale(x, self.x_scale), math::scale(y, self.y_scale)),
+            None => Point::new(outline_scale[0].scale(x), outline_scale[1].scale(y)),
         };
         let n = s.num_points();
         // Variable-font instancing: `gvar`-interpolate the contour + phantom points in font units

@@ -189,10 +189,9 @@ impl<'a> Builder<'a> {
                         extend: extend_mode(line.extend()),
                         cx: p.center_x().to_i16() as f32,
                         cy: p.center_y().to_i16() as f32,
-                        // ponytail: raw OpenType angle in degrees (value × 180). Whether native applies
-                        // the +180 render offset here is VM-pending; the raw angle is the literal value.
-                        start: p.start_angle().to_f32() * 180.0,
-                        end: p.end_angle().to_f32() * 180.0,
+                        // The reader's angle origin is half a turn from the font's angle origin.
+                        start: p.start_angle().to_f32() * 180.0 + 180.0,
+                        end: p.end_angle().to_f32() * 180.0 + 180.0,
                     },
                     parent,
                     stops,
@@ -222,10 +221,11 @@ impl<'a> Builder<'a> {
             }
             Paint::Composite(p) => {
                 let idx = self.push(Kind::Composite { mode: p.composite_mode() as i32 }, parent, Vec::new());
-                // Children in draw order: backdrop first, then source (same order the core composites).
                 let backdrop = self.build(p.backdrop_paint().ok()?, Some(idx), depth + 1)?;
                 let source = self.build(p.source_paint().ok()?, Some(idx), depth + 1)?;
-                self.nodes[idx].children = vec![backdrop, source];
+                // DirectWrite's reader reports the source as the first child and the backdrop (destination) as the
+                // second; Skia's DirectWrite back end reads them in that order.
+                self.nodes[idx].children = vec![source, backdrop];
                 Some(idx)
             }
             Paint::Transform(p) => {
@@ -256,6 +256,14 @@ struct State {
     palette: Vec<DWRITE_COLOR_F>,
     tree: Vec<Node>,
     cursor: usize,
+    /// 1 / unitsPerEm of the current glyph's font. DirectWrite reports paint coordinates in ems with
+    /// y pointing down; the COLR table stores font units with y pointing up.
+    em: f32,
+}
+
+/// A COLR clip box (font units, y up) in DirectWrite's convention (ems, y down).
+fn rect_to_em(r: D2D_RECT_F, em: f32) -> D2D_RECT_F {
+    D2D_RECT_F { left: r.left * em, top: -r.bottom * em, right: r.right * em, bottom: -r.top * em }
 }
 
 #[implement(IDWritePaintReader)]
@@ -277,6 +285,7 @@ pub(crate) fn new_reader(bytes: Arc<Vec<u8>>, index: u32) -> IDWritePaintReader 
             palette: Vec::new(),
             tree: Vec::new(),
             cursor: 0,
+            em: 1.0 / 2048.0,
         }),
     }
     .into()
@@ -315,6 +324,7 @@ impl State {
     fn element(&self, i: usize) -> DWRITE_PAINT_ELEMENT {
         let node = &self.tree[i];
         let stop_count = node.stops.len() as u32;
+        let em = self.em;
         let (paintType, paint) = match node.kind {
             Kind::Layers => (DWRITE_PAINT_TYPE_LAYERS, DWRITE_PAINT_ELEMENT_0 { layers: DWRITE_PAINT_ELEMENT_0_0 { childCount: node.children.len() as u32 } }),
             Kind::Solid { palette_index, alpha } => (DWRITE_PAINT_TYPE_SOLID, DWRITE_PAINT_ELEMENT_0 { solid: self.paint_color(palette_index, alpha) }),
@@ -324,19 +334,19 @@ impl State {
             ),
             Kind::Linear { extend, x0, y0, x1, y1, x2, y2 } => (
                 DWRITE_PAINT_TYPE_LINEAR_GRADIENT,
-                DWRITE_PAINT_ELEMENT_0 { linearGradient: DWRITE_PAINT_ELEMENT_0_2 { extendMode: extend, gradientStopCount: stop_count, x0, y0, x1, y1, x2, y2 } },
+                DWRITE_PAINT_ELEMENT_0 { linearGradient: DWRITE_PAINT_ELEMENT_0_2 { extendMode: extend, gradientStopCount: stop_count, x0: x0 * em, y0: -y0 * em, x1: x1 * em, y1: -y1 * em, x2: x2 * em, y2: -y2 * em } },
             ),
             Kind::Radial { extend, x0, y0, r0, x1, y1, r1 } => (
                 DWRITE_PAINT_TYPE_RADIAL_GRADIENT,
-                DWRITE_PAINT_ELEMENT_0 { radialGradient: DWRITE_PAINT_ELEMENT_0_3 { extendMode: extend, gradientStopCount: stop_count, x0, y0, radius0: r0, x1, y1, radius1: r1 } },
+                DWRITE_PAINT_ELEMENT_0 { radialGradient: DWRITE_PAINT_ELEMENT_0_3 { extendMode: extend, gradientStopCount: stop_count, x0: x0 * em, y0: -y0 * em, radius0: r0 * em, x1: x1 * em, y1: -y1 * em, radius1: r1 * em } },
             ),
             Kind::Sweep { extend, cx, cy, start, end } => (
                 DWRITE_PAINT_TYPE_SWEEP_GRADIENT,
-                DWRITE_PAINT_ELEMENT_0 { sweepGradient: DWRITE_PAINT_ELEMENT_0_4 { extendMode: extend, gradientStopCount: stop_count, centerX: cx, centerY: cy, startAngle: start, endAngle: end } },
+                DWRITE_PAINT_ELEMENT_0 { sweepGradient: DWRITE_PAINT_ELEMENT_0_4 { extendMode: extend, gradientStopCount: stop_count, centerX: cx * em, centerY: -cy * em, startAngle: start, endAngle: end } },
             ),
             Kind::Glyph { glyph } => (DWRITE_PAINT_TYPE_GLYPH, DWRITE_PAINT_ELEMENT_0 { glyph: DWRITE_PAINT_ELEMENT_0_5 { glyphIndex: glyph } }),
-            Kind::ColorGlyph { glyph, clip } => (DWRITE_PAINT_TYPE_COLOR_GLYPH, DWRITE_PAINT_ELEMENT_0 { colorGlyph: DWRITE_PAINT_ELEMENT_0_6 { glyphIndex: glyph, clipBox: clip } }),
-            Kind::Transform { m } => (DWRITE_PAINT_TYPE_TRANSFORM, DWRITE_PAINT_ELEMENT_0 { transform: DWRITE_MATRIX { m11: m[0], m12: m[1], m21: m[2], m22: m[3], dx: m[4], dy: m[5] } }),
+            Kind::ColorGlyph { glyph, clip } => (DWRITE_PAINT_TYPE_COLOR_GLYPH, DWRITE_PAINT_ELEMENT_0 { colorGlyph: DWRITE_PAINT_ELEMENT_0_6 { glyphIndex: glyph, clipBox: rect_to_em(clip, em) } }),
+            Kind::Transform { m } => (DWRITE_PAINT_TYPE_TRANSFORM, DWRITE_PAINT_ELEMENT_0 { transform: DWRITE_MATRIX { m11: m[0], m12: -m[1], m21: -m[2], m22: m[3], dx: m[4] * em, dy: -m[5] * em } }),
             Kind::Composite { mode } => (DWRITE_PAINT_TYPE_COMPOSITE, DWRITE_PAINT_ELEMENT_0 { composite: DWRITE_PAINT_ELEMENT_0_7 { mode: DWRITE_COLOR_COMPOSITE_MODE(mode) } }),
         };
         DWRITE_PAINT_ELEMENT { paintType, paint }
@@ -388,12 +398,13 @@ impl IDWritePaintReader_Impl for PaintReaderObj_Impl {
         st.palette = st.custom.clone().unwrap_or_else(|| cpal_palette(&font, st.palette_index));
         st.tree = builder.nodes;
         st.cursor = root;
+        st.em = 1.0 / font.head().map(|h| h.units_per_em()).unwrap_or(2048).max(1) as f32;
         let elem = st.element(root);
         let attrs = st.attributes();
         unsafe {
             write_element(paintelement, structsize, elem);
             if !clipbox.is_null() {
-                *clipbox = clip;
+                *clipbox = rect_to_em(clip, st.em);
             }
             if !glyphattributes.is_null() {
                 *glyphattributes = attrs;
@@ -486,6 +497,39 @@ impl IDWritePaintReader_Impl for PaintReaderObj_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_paint_coordinates_and_child_order() {
+        let sweep = reader("colrtest.ttf");
+        let mut el = DWRITE_PAINT_ELEMENT::default();
+        let mut clip = D2D_RECT_F::default();
+        let mut attrs = DWRITE_PAINT_ATTRIBUTES_NONE;
+        unsafe { sweep.SetCurrentGlyph(6, &mut el, SIZE, &mut clip, Some(&mut attrs)) }.unwrap();
+        unsafe { sweep.MoveToFirstChild(&mut el, SIZE) }.unwrap();
+        assert_eq!(el.paintType, DWRITE_PAINT_TYPE_SWEEP_GRADIENT);
+        let native: serde_json::Value = serde_json::from_str(include_str!("../../testdata/paint_trees_native.jsonl").lines().nth(4).unwrap()).unwrap();
+        let expected = &native["capture"]["tree"]["children"][0]["data"];
+        let got = unsafe { el.paint.sweepGradient };
+        assert_eq!([got.centerX, got.centerY, got.startAngle, got.endAngle],
+            [expected[2].as_f64().unwrap() as f32, expected[3].as_f64().unwrap() as f32,
+             expected[4].as_f64().unwrap() as f32, expected[5].as_f64().unwrap() as f32]);
+
+        let composite = reader("colrtest3.ttf");
+        unsafe { composite.SetCurrentGlyph(3, &mut el, SIZE, &mut clip, Some(&mut attrs)) }.unwrap();
+        assert_eq!(el.paintType, DWRITE_PAINT_TYPE_COMPOSITE);
+        unsafe { composite.MoveToFirstChild(&mut el, SIZE) }.unwrap();
+        assert_eq!(el.paintType, DWRITE_PAINT_TYPE_SOLID_GLYPH);
+        assert_eq!(unsafe { el.paint.solidGlyph.glyphIndex }, 2);
+
+        let font = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ref/windows/Fonts/seguiemj.ttf");
+        if let Ok(bytes) = std::fs::read(font) {
+            let emoji = new_reader(Arc::new(bytes), 0);
+            unsafe { emoji.SetCurrentGlyph(2809, &mut el, SIZE, &mut clip, Some(&mut attrs)) }.unwrap();
+            let native: serde_json::Value = serde_json::from_str(include_str!("../../testdata/paint_trees_native.jsonl").lines().nth(1).unwrap()).unwrap();
+            let expected = native["capture"]["clip"].as_array().unwrap();
+            assert_eq!([clip.left, clip.top, clip.right, clip.bottom], expected.iter().map(|v| v.as_f64().unwrap() as f32).collect::<Vec<_>>()[..]);
+        }
+    }
 
     fn reader(file: &str) -> IDWritePaintReader {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../d2d/src/text/color/testdata/");

@@ -4,22 +4,21 @@
 use super::{E_NOTIMPL, analysis, colorrun, fontfile, fonts, fonts::SystemFonts, fontset, misc, text, textanalyzer, wide_to_string};
 #[cfg(windows)] // GDI interop is Windows-only (see win/mod.rs).
 use super::gdi;
-use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use windows::Win32::Graphics::DirectWrite::*;
 use windows_core::{BOOL, Interface, PCWSTR, Ref, Result as WResult, implement};
 
 #[implement(IDWriteFactory7)]
 pub(crate) struct FactoryObj {
-    fonts: RefCell<Option<Arc<SystemFonts>>>,
+    fonts: OnceLock<Arc<SystemFonts>>,
 }
 
 impl FactoryObj {
     pub(crate) fn new() -> Self {
-        Self { fonts: RefCell::new(None) }
+        Self { fonts: OnceLock::new() }
     }
     pub(crate) fn fonts(&self) -> Arc<SystemFonts> {
-        self.fonts.borrow_mut().get_or_insert_with(SystemFonts::scan).clone()
+        self.fonts.get_or_init(SystemFonts::scan).clone()
     }
     /// The system fonts grouped under the requested family model: the cached weight-stretch-style
     /// scan by default, or a fresh typographic scan (requested rarely, not cached).

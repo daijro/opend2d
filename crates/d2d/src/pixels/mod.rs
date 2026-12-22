@@ -118,14 +118,13 @@ impl<'a> Target<'a> {
     /// and primitive blend; ignores anti-alias mode.
     pub fn clear(&mut self, premul: [u8; 4]) {
         let (w, h, stride, o) = (self.w(), self.h(), self.buf.stride, self.order);
-        for y in 0..h {
-            let row = &mut self.buf.data[y * stride..];
-            for x in 0..w {
-                let p = &mut row[x * 4..x * 4 + 4];
-                for l in 0..4 {
-                    p[o[l]] = premul[l];
-                }
-            }
+        if w == 0 || h == 0 { return; }
+        let mut raw = [0u8; 4];
+        for l in 0..4 { raw[o[l]] = premul[l]; }
+        let row_bytes = w * 4;
+        for px in self.buf.data[..row_bytes].chunks_exact_mut(4) { px.copy_from_slice(&raw); }
+        for y in 1..h {
+            self.buf.data.copy_within(0..row_bytes, y * stride);
         }
     }
 
@@ -139,6 +138,18 @@ impl<'a> Target<'a> {
             return self.fill_path(&[vec![[l, t], [r, t], [r, b], [l, b]]], FillMode::Winding, src, aa, blend, true);
         }
         let (w, h) = (self.w(), self.h());
+        if matches!(blend, Blend::SourceOver | Blend::Copy) && (blend == Blend::Copy || src[3] == 255) {
+            let order = self.order;
+            rasterize_rect(rect, aa, w, h, |x, y, cov| {
+                if cov == 64 {
+                    let i = y * self.buf.stride + x * 4;
+                    for c in 0..4 { self.buf.data[i + order[c]] = src[c]; }
+                } else {
+                    self.blend_px_rounded(x, y, src, cov, blend, true);
+                }
+            });
+            return;
+        }
         rasterize_rect(rect, aa, w, h, |x, y, cov| self.blend_px_rounded(x, y, src, cov, blend, true));
     }
 

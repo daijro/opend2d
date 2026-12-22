@@ -241,7 +241,11 @@ fn render_bitmap_glyph_run_u8(target: &mut PixelBuffer, dt: &[f64; 6], world: [f
             let p = |x: f32, y: f32| [(y * d[2] + x * d[0]) + d[4], (y * d[3] + x * d[1]) + d[5]];
             let corners = [p(0.0, 0.0), p(w, 0.0), p(w, h), p(0.0, h)];
             let row = crate::context::hw_bitmap_row([w, h], [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], d);
-            crate::bitmap::draw_bitmap_affine_precision(target, &bmp, corners, [0.0, 0.0, w, h], 1.0, 1, 0, Some(d), crate::pixels::Aa::PerPrimitive, params.blend, Some(row));
+            if params.blend == crate::pixels::Blend::Min {
+                crate::bitmap::draw_bitmap_affine_precision_feather(target, &bmp, corners, [0.0, 0.0, w, h], 1.0, 1, 0, Some(d), crate::pixels::Aa::PerPrimitive, params.blend, Some(row));
+            } else {
+                crate::bitmap::draw_bitmap_affine_precision(target, &bmp, corners, [0.0, 0.0, w, h], 1.0, 1, 0, Some(d), crate::pixels::Aa::PerPrimitive, params.blend, Some(row));
+            }
         }
     }
     true

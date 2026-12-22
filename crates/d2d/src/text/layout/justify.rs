@@ -437,6 +437,13 @@ pub fn justify_line(all: &mut [Run], visible_runs: usize, objects: &[(u32, Strin
         let mut lead = 0.0;
         if o.lead {
             lead = match (o.trail, gdi_ppd) {
+                // A two-edge terminal cluster ending in a zero-advance mark gives an exact
+                // half-pixel tie to its trailing mark. Internal clusters round the lead upward.
+                (true, Some(ppd)) if last != o.glyph && last + 1 == run.glyphs.len() && natural_adv[o.run][last] == 0.0 => {
+                    let half = a * 0.5;
+                    let px = half * ppd;
+                    if px.abs() >= 8388608.0 { half } else { px.round_ties_even() / ppd }
+                }
                 (true, Some(ppd)) => snap(a * 0.5, ppd),
                 (true, None) => a * 0.5,
                 (false, _) => a,

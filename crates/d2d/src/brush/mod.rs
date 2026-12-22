@@ -2497,10 +2497,15 @@ impl Brush {
                             // folds a CUBIC or MULTI_SAMPLE_LINEAR graph's transform into the brush for a rect, and the vertex
                             // shader forms the texcoords from that matrix (VM DDI of r30 42335's fill: the adjugate and its
                             // determinant in the VS constants; MSL crop rect probes, rotated, MIRROR and CLAMP, 21-183 px to 0).
-                            for off in [[-0.125, -0.375], [0.375, -0.125], [-0.375, 0.125], [0.125, 0.375]] {
-                                let [qx, qy] = atlas_cell_q8(row, *c, *cell_size as f32, x, y, off, cell_quad.as_ref());
-                                for (ch, a) in acc.iter_mut().enumerate() { *a += crate::sampling::norm_v128(tex.bilinear_v128(*extend, ch, qx, qy)) * 0.25; }
+                            // The redirected pass places this device rect at the intermediate origin;
+                            // its tap planes are fitted and evaluated in that frame.
+                            let frame = cell_quad.as_ref().filter(|_| crate::context::in_brush_intermediate())
+                                .map_or([0.0; 2], |(_, q, _)| [q[0], q[1]]);
+                            for off in [[0.375, -0.125], [-0.125, -0.375], [-0.375, 0.125], [0.125, 0.375]] {
+                                let [qx, qy] = atlas_cell_q8_frame(row, *c, *cell_size as f32, x, y, off, cell_quad.as_ref(), frame);
+                                for (ch, a) in acc.iter_mut().enumerate() { *a += crate::sampling::norm_v128(tex.bilinear_v128(*extend, ch, qx, qy)); }
                             }
+                            for a in &mut acc { *a *= 0.25; }
                         } else {
                             for (ox, oy) in [(-0.125, -0.375), (0.375, -0.125), (-0.375, 0.125), (0.125, 0.375)] {
                                 // Image-brush atlas (power-of-two): keep the legacy texel-space path.
@@ -4572,10 +4577,14 @@ pub(crate) fn cell_cubic_uv(row: &[f32; 6], size: u32, quad: Option<&([f32; 6], 
 /// MULTI_SAMPLE_LINEAR tap), then the power-of-two atlas's floor address (as [`bitmap_brush_q8`]). With the quad an
 /// effect image brush's draw keeps ([`cell_cubic_uv`]), the texcoord is that quad's plane instead.
 fn atlas_cell_q8(row: &[f32; 6], cell: [i32; 2], n: f32, x: f32, y: f32, off: [f32; 2], quad: Option<&([f32; 6], [f32; 4], [i32; 2])>) -> [(i32, i32); 2] {
+    atlas_cell_q8_frame(row, cell, n, x, y, off, quad, [0.0; 2])
+}
+
+fn atlas_cell_q8_frame(row: &[f32; 6], cell: [i32; 2], n: f32, x: f32, y: f32, off: [f32; 2], quad: Option<&([f32; 6], [f32; 4], [i32; 2])>, frame: [f32; 2]) -> [(i32, i32); 2] {
     if let Some((m, q, o)) = quad {
-        let p = bitmap_quad_tap_at(m, [n as u32; 2], *o, *q, x, y, [0.0; 2], off);
+        let p = bitmap_quad_tap_at(m, [n as u32; 2], *o, *q, x, y, frame, off);
         return core::array::from_fn(|k| {
-            let q = ((((p[k][0] * x + (p[k][1] * y + p[k][2])) * n) - 0.5) * 256.0).floor() as i32;
+            let q = ((((p[k][0] * (x - frame[0]) + (p[k][1] * (y - frame[1]) + p[k][2])) * n) - 0.5) * 256.0).floor() as i32;
             ((q >> 8) - cell[k], q & 255)
         });
     }
